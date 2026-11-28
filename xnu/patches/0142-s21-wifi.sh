@@ -117,6 +117,24 @@ patch -p0 <<'EOF_REDWOOD_HOSTREADY_DELAY'
 +	delay(50000);
 +	blog("host ready: waited 50 ms before posting buffers");
 EOF_REDWOOD_HOSTREADY_DELAY
+# Proven b1lte build 151 writes cmn_hdr.epoch into byte 3 of every H2D item's first
+# word, starting at 1 and rotating through 0..252. Our driver leaves that byte zero,
+# so the firmware sees no epoch in the ring requests. Keep this as the only change.
+patch -p0 <<'EOF_REDWOOD_EPOCH'
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -265,0 +266 @@
++	uint8_t epoch;                  /* B1LTE build 151: cmn_hdr.epoch */
+@@ -785,0 +787,6 @@
++	uint16_t at = r->w_ptr == 0 ? (uint16_t)(r->depth - 1) : (uint16_t)(r->w_ptr - 1);
++	uint8_t *item = r->buf + (size_t)at * r->item_len;
++
++	/* B1LTE build 151: the firmware reads cmn_hdr.epoch in byte 3 of word 0. */
++	item[3] = r->epoch;
++	r->epoch = r->epoch + 1 == 253 ? 0 : (uint8_t)(r->epoch + 1);
+@@ -857,0 +865 @@
++		r->epoch = 1;
+EOF_REDWOOD_EPOCH
 # Their printf lines (wifid's Apple80211 requests, en0's events) go to the console, which this kernel does not keep:
 # routed to sweet_wifi_printf (bsd/dev/sweet_wifi.c: the persistent log, the first 150 lines kept)
 for f in redwood_net.c redwood_apple80211.c; do
