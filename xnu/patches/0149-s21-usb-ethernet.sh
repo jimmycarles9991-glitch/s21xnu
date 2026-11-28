@@ -119,7 +119,10 @@ IONetworkStackUserClient::setProperties(OSObject *properties)
 }
 
 /* Class names SystemConfiguration matches when it lists Ethernet interfaces.
- * The Wi-Fi stand-in in 0142 defines IONetworkInterface already.
+ * addNetworkInterface -c checks the interface's first two IOService parents with
+ * IOObjectConformsTo(); use one of the launchd daemon's accepted controller
+ * classes so it can create an SCNetworkService for en1. The Wi-Fi stand-in in
+ * 0142 defines IONetworkInterface already.
  */
 class IOEthernetController : public IOService
 {
@@ -133,11 +136,11 @@ class IOEthernetInterface : public IONetworkInterface
 };
 OSDefineMetaClassAndStructors(IOEthernetInterface, IONetworkInterface);
 
-class S21USBEthernetController : public IOEthernetController
+class AppleUSBECMData : public IOEthernetController
 {
-	OSDeclareDefaultStructors(S21USBEthernetController);
+	OSDeclareDefaultStructors(AppleUSBECMData);
 };
-OSDefineMetaClassAndStructors(S21USBEthernetController, IOEthernetController);
+OSDefineMetaClassAndStructors(AppleUSBECMData, IOEthernetController);
 
 class S21USBEthernetInterface : public IOEthernetInterface
 {
@@ -212,7 +215,7 @@ sweet_s21_usbnet_iokit_start(void)
 	IOService *stack_service = NULL;
 	IOService *controller_service = NULL;
 	IONetworkStack *stack = NULL;
-	S21USBEthernetController *controller = NULL;
+	AppleUSBECMData *controller = NULL;
 	S21USBEthernetInterface *interface = NULL;
 	OSData *mac = NULL;
 	OSNumber *number = NULL;
@@ -238,7 +241,7 @@ sweet_s21_usbnet_iokit_start(void)
 	stack_service->release();
 	IOLog("S21 USBNET IOKit: IONetworkStack published under IOResources\n");
 
-	controller = OSTypeAlloc(S21USBEthernetController);
+	controller = OSTypeAlloc(AppleUSBECMData);
 	interface = OSTypeAlloc(S21USBEthernetInterface);
 	if (platform == NULL || controller == NULL || interface == NULL ||
 	    !controller->init() || !interface->init()) {
@@ -252,7 +255,7 @@ sweet_s21_usbnet_iokit_start(void)
 		mac->release();
 	}
 	controller->setProperty("IOBuiltin", true);
-	controller_service = s21_usbnet_publish(controller, platform, "S21USBEthernetController");
+	controller_service = s21_usbnet_publish(controller, platform, "AppleUSBECMData");
 	if (controller_service == NULL) {
 		interface->release();
 		IOLog("S21 USBNET IOKit: the Ethernet controller was not published\n");
