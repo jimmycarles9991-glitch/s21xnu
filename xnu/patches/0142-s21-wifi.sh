@@ -136,9 +136,10 @@ patch -p0 <<'EOF_REDWOOD_EPOCH'
 @@ -857,0 +865 @@
 +		r->epoch = 1;
 EOF_REDWOOD_EPOCH
-# Keep the doorbell readback diagnostic: it proved the legacy 0x140/0x144
-# registers are writable but did not make the firmware consume the control ring.
-# Restore Linux's rev-64 offsets so the next candidate differs by one variable.
+# Keep only the doorbell readback diagnostic. Both the legacy offset change
+# (0x140/0x144) and the b1lte magic value (0x12345678) were tested on the device
+# and are negative: the firmware still never consumes the control ring. The
+# Linux rev-64 offsets 0xa20/0xa24 and the "arbitrary value" writes of 1 stay.
 patch -p0 <<'EOF_REDWOOD_DOORBELL_DIAG'
 --- bsd/dev/redwood_bcm4375.c
 +++ bsd/dev/redwood_bcm4375.c
@@ -147,19 +148,6 @@ patch -p0 <<'EOF_REDWOOD_DOORBELL_DIAG'
 +		    h2d_mb0, h2d_mb1, pcie2_read(h2d_mb0), pcie2_read(h2d_mb1), pcie2_read(mb_int), pcie2_read(mb_mask),
 +		    idx_read(rings[RING_CTRL_COMPLETE].w_idx_addr), idx_read(rings[RING_CTRL_COMPLETE].r_idx_addr));
 EOF_REDWOOD_DOORBELL_DIAG
-# Proven b1lte build 151 writes 0x12345678 to both host doorbells (ring bell and
-# host ready). Our driver follows Linux's "any arbitrary value will do" and writes
-# 1. Change only those two written values, not the addresses or the diagnostic.
-patch -p0 <<'EOF_REDWOOD_DOORBELL_VALUE'
---- bsd/dev/redwood_bcm4375.c
-+++ bsd/dev/redwood_bcm4375.c
-@@ -753 +753 @@
--	pcie2_write(h2d_mb0, 1);        /* "any arbitrary value will do" [pcie]1074 */
-+	pcie2_write(h2d_mb0, 0x12345678); /* B1LTE build 151: PCIH2D doorbell data */
-@@ -3238 +3238 @@
--		pcie2_write(h2d_mb1, 1);
-+		pcie2_write(h2d_mb1, 0x12345678); /* B1LTE build 151: host-ready doorbell data */
-EOF_REDWOOD_DOORBELL_VALUE
 # Their printf lines (wifid's Apple80211 requests, en0's events) go to the console, which this kernel does not keep:
 # routed to sweet_wifi_printf (bsd/dev/sweet_wifi.c: the persistent log, the first 150 lines kept)
 for f in redwood_net.c redwood_apple80211.c; do
