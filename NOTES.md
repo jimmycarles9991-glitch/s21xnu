@@ -580,14 +580,24 @@ cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/openc
 - UI gates remained clean: `exec SpringBoard`, `exec backboardd`, `S21GPU: clear PASS rgba=00ff00ff`, `8 of 8 methods of EAGLContext are ours`, 16 `SWEET FB: swap`, and zero `CRASH SpringBoard`/`CRASH backboardd`/`respring`.
 - The next single variable is host_cap. Ours is `shared_version | 0x400 | 0x1000 | 0x20000 | 0x800000` = `0x821407`; the proven b1lte BCM4375 path uses `0x801407`. The extra bit is `HOSTCAP_EXTENDED_TRAP_DATA` `0x20000`.
 - Commit `2b09031` (`wifi: align BCM4375 host_cap with b1lte`) changes `xnu/patches/0142-s21-wifi.sh` only: a zero-context patch after the coherency patch removes `0x20000` from the pinned `redwood_bcm4375.c` host_cap write. Local checks PASS: `bash -n`, `git diff --check`, temp-tree run of the script, 10 `FlushPoC_DcacheRegion` calls retained, one new host_cap write with no `0x20000`, and no `VM_WIMG_WCOMB`. Pushed to `testing-mesa-port`; untracked `s20/` was not added.
-- XNU CI has **not** been requested or run for `2b09031`. Assistant must ask for explicit approval before CI; no image, push, boot, kexec, flash or partition action has happened for this candidate.
+- XNU CI was explicitly approved by the user and run on pushed head `891dae3`: run `46175782632` **PASSED** in 12m0s. Artifact `xnu-kernel` ID `15276061406`; `kernel.development.sweet` is Mach-O arm64 and SHA-256 `3ce0058e358e766bf53817653fbade198a602a6be9494dd8cbce8c8d9c6d2125` (local `SHA256SUMS -c` PASS). Kernel is at `/tmp/opencode/xnu-ci-46175782632/kernel/kernel.development.sweet`. CI buildtree confirms generated `redwood_bcm4375.c` still has 10 `FlushPoC_DcacheRegion` calls, exactly one host_cap write `shared_version | 0x400 | 0x1000 | 0x800000`, no `0x20000 | 0x800000`, and `sweet_wifi.c` maps the pool with `VM_WIMG_DEFAULT` only. No image, push, boot, kexec, flash or partition action has happened for this candidate.
+
+- User-run boot command (sniffer first, keep it running; boot in a second terminal):
+
+```sh
+cd /home/tom/Downloads && sudo ./sweet-usbnet-sniff.sh
+```
+
+```sh
+cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/opencode/xnu-ci-46175782632/kernel/kernel.development.sweet EXTRA="launchd_unsecure_cache=1 sweetwifi=4 wifi_nvram=0 bt=1 bt_baud=1000000 sweetbattpoll=2000 sweetfb_native=1" SWEETMETAL=1 GPUCOMP=1 DIAG_ARGS="glframes=1" bash ./boot-hojun-gpu.sh
+```
 
 ## Next move
 
 1. Keep `/mnt/7FEF-EA6C/ios/build/iosroot-s21-known-good-v33-gputest-no-redbar.img` SHA-256 `bdbeea3d...819b` as the current good root. No rebuild, push or boot is needed unless a new defect appears. Assistant must not push/boot/kexec/flash/partition or SSH without explicit approval.
 2. If a future swap is needed, the typed push script accepts `bdbeea3d...819b` as the active hash; use the same boot wrapper with `sweetfb_native=1`. Do not retry synthetic `375x812` or change EAGL/Mesa bytes blindly.
 3. Rendering symbol/glyph/sub-icon and white-background work is on hold until Wi-Fi works. Keep the accepted default flags, `SWEETMETAL=1 GPUCOMP=1`, `sweetfb_native=1`, quiet `DIAG_ARGS="glframes=1"`, and do not retry the retired switches or `glcopy=1`/`GPUCOMP=0`.
-4. Wi‑Fi is the active priority. The cache patch is negative and the next candidate is commit `2b09031`: host_cap `0x821407` → `0x801407` by removing `HOSTCAP_EXTENDED_TRAP_DATA` `0x20000`. Ask the user for explicit approval before running XNU CI on `2b09031`; after a green build and kernel download, the user should boot the existing accepted root with the new kernel, `sweetfb_native=1`, default rendering flags and `DIAG_ARGS="glframes=1"`, then capture the serial log. Success markers are `WLC_GET_VERSION status=0` / `WLC_GET_VERSION: 0`, `ver`, `cap`, `cur_etheraddr: 0`, CLM/country/`WLC_UP`/scan progression, and no `ioctl 1 timed out` or `W5 FAIL`. If it still stalls, the later candidates are DB0/DB1 value `0x12345678` plus b1lte-style 50 ms delay, H2D `cmn_hdr.epoch`, explicit TCM index diagnostics, and `flags2 & 0x800` / `HOSTCAP_HSCB`. Assistant must not push, boot, kexec or flash without explicit approval.
+4. Wi‑Fi is the active priority. The cache patch is negative; the host_cap candidate is committed as `2b09031`, XNU CI run `46175782632` is green, and kernel SHA-256 `3ce0058e...c6d2125` is downloaded. The user should boot the existing accepted root with that kernel, `sweetfb_native=1`, default rendering flags and `DIAG_ARGS="glframes=1"`, then capture the serial log. Success markers are `WLC_GET_VERSION status=0` / `WLC_GET_VERSION: 0`, `ver`, `cap`, `cur_etheraddr: 0`, CLM/country/`WLC_UP`/scan progression, and no `ioctl 1 timed out` or `W5 FAIL`. If it still stalls, the later candidates are DB0/DB1 value `0x12345678` plus b1lte-style 50 ms delay, H2D `cmn_hdr.epoch`, explicit TCM index diagnostics, and `flags2 & 0x800` / `HOSTCAP_HSCB`. Assistant must not push, boot, kexec or flash without explicit approval.
 5. Backups kept on host: `iosroot-s21-wifibt-v1.img.pre-asset-copy` (`76600e35...daf`) and `iosroot-s21-wifibt-v1.pre-asset-copy.fixed.img` (`f08673f2...d854`). Do not delete those without an explicit fresh instruction.
 
 ## Active device state
