@@ -107,16 +107,38 @@ patch -p0 <<'EOF_REDWOOD_HOST_CAP'
 -		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x20000 | 0x800000);
 +		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x800000);
 EOF_REDWOOD_HOST_CAP
-# b1lte build 151 waited 50 ms after host-ready before posting control buffers and
-# sending the first ioctl. Ours posts immediately; give the firmware the same turn.
-patch -p0 <<'EOF_REDWOOD_HOSTREADY_DELAY'
+# Linux attaches msgbuf (posting rx/event/ioctl-response buffers) in
+# brcmf_proto_attach() before brcmf_bus_started() calls brcmf_pcie_preinit(), which
+# enables the mailbox and writes h2d_mailbox_1. Our driver sent host-ready first and
+# posted buffers afterwards. Move only that ordering; keep the existing 50 ms wait.
+patch -p0 <<'EOF_REDWOOD_HOSTREADY_AFTER_BUFFERS'
 --- bsd/dev/redwood_bcm4375.c
 +++ bsd/dev/redwood_bcm4375.c
-@@ -3228,0 +3229,3 @@
-+	/* B1LTE build 151: let the firmware accept host-ready before we post buffers. */
+@@ -3220,0 +3221,11 @@
++	lck_mtx_lock(&ring_lock);
++	if (!buffers()) {
++		lck_mtx_unlock(&ring_lock);
++		return;
++	}
++	lck_mtx_unlock(&ring_lock);
++	blog("rings and buffers up: %zu KB of the pool used", pool_used >> 10);
++	/* Linux brcmf_msgbuf_attach() posts rx/event/ioctl-response buffers before
++	 * brcmf_bus_started() calls brcmf_pcie_preinit() to send host-ready. Do the
++	 * same here: the firmware must have somewhere to put answers before it is
++	 * told the host is ready. */
+@@ -3228,0 +3240,3 @@
++	/* B1LTE build 151: let the firmware accept host-ready before the first ioctl. */
 +	delay(50000);
-+	blog("host ready: waited 50 ms before posting buffers");
-EOF_REDWOOD_HOSTREADY_DELAY
++	blog("host ready: waited 50 ms after posting buffers");
+@@ -3230,7 +3243,0 @@
+-	lck_mtx_lock(&ring_lock);
+-	if (!buffers()) {
+-		lck_mtx_unlock(&ring_lock);
+-		return;
+-	}
+-	lck_mtx_unlock(&ring_lock);
+-	blog("rings and buffers up: %zu KB of the pool used", pool_used >> 10);
+EOF_REDWOOD_HOSTREADY_AFTER_BUFFERS
 # Proven b1lte build 151 writes cmn_hdr.epoch into byte 3 of every H2D item's first
 # word, starting at 1 and rotating through 0..252. Our driver leaves that byte zero,
 # so the firmware sees no epoch in the ring requests. This was the only change in
