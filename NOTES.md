@@ -500,6 +500,7 @@ Expected outcome is uncertain: best case stable/faster with mostly correct icons
 - Active root is `/mnt/7FEF-EA6C/ios/build/iosroot-s21-known-good-v33-gputest-no-redbar.img` SHA-256 `bdbeea3d7b53cea975c096a3bdfb97a140b5442b4934f908000ef0eef8ac819b` by user push/boot flow. Host `sha256sum -c` PASS; `.sha256` matches. No assistant push/boot/kexec/flash/partition/SSH happened.
 - Deleted from `/mnt/7FEF-EA6C/ios/build`: progress-bar image `293c53ed...33077` (and `.sha256`), superseded red-bar-but-working image `a8aa0b9e...ed2196` (and `.sha256`), and stale `.sha256` files for already-missing `c7c76f13...d2f8`, `3d57c794...da7d7` and `53efb90a...f29`. Kept: the accepted `bdbeea3d...819b` image plus `.sha256`, source backup lineage `76600e35...daf`, and the backup-derived fixed image `f08673f2...d854` plus `.sha256`. Bootloaders, recovery, modem, persist, Android and partition backups were untouched.
 - `/home/tom/Downloads/push-and-swap-fresh.sh` updated outside git to accept active hash `bdbeea3d...819b` in addition to the earlier known roots; `bash -n` PASS.
+- Cleanup and acceptance notes committed as `4503d8c` on `testing-mesa-port` and pushed to `origin`; untracked `s20/` was not added. This short notes-only follow-up records that commit hash.
 
 ## Next move
 
