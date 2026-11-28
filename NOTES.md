@@ -522,6 +522,7 @@ Expected outcome is uncertain: best case stable/faster with mostly correct icons
 - The fetch-off vibrant fallback did not run: `a program of ours ... (a colour matrix over a copy of what is behind): made` is absent. Only `(as they are)` and `(through a table)` programs were made. Same in the baseline log. So the white CC backgrounds were not caused by `gl_LastFragData` in this capture, likely because CC was not opened during the log; do not claim the fallback was disproved for CC interaction.
 - Only small-picture variants were actually used: `V29: drawing program 78 with variant 80` and `program 29 with variant 31` (each duplicated by the UDP mirror). Alpha-only variants were made for programs 44/74/82 but never drawn (`0` uses). Byte-order lines still classify surfaces 20-24 (28x65, 28x95, 28x28, 6x85, 6x6) as RGBA client pictures. These are the best current candidates for the missing small sub-icons/glyphs.
 - Next single A/B: `glcolorfix=0` with `GPUCOMP=1`, same accepted image/kernel/`sweetfb_native=1`, and ask the user to open Control Center, App Library/search and Home Screen search after boot so the log contains those draws. Keep `glfetch` off the command line (default on). If still unresolved, next test `glorder=0`; if still unresolved, `glgroup=0`; do not do `glcopy=1` first because it adds CPU-copy cost.
+- Negative `glfetch=0` A/B notes committed as `16323b7` on `testing-mesa-port`; untracked `s20/` was not added. This short line records that commit hash.
 
 ## Next move
 
