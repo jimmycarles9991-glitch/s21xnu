@@ -107,6 +107,16 @@ patch -p0 <<'EOF_REDWOOD_HOST_CAP'
 -		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x20000 | 0x800000);
 +		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x800000);
 EOF_REDWOOD_HOST_CAP
+# b1lte build 151 waited 50 ms after host-ready before posting control buffers and
+# sending the first ioctl. Ours posts immediately; give the firmware the same turn.
+patch -p0 <<'EOF_REDWOOD_HOSTREADY_DELAY'
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -3228,0 +3229,3 @@
++	/* B1LTE build 151: let the firmware accept host-ready before we post buffers. */
++	delay(50000);
++	blog("host ready: waited 50 ms before posting buffers");
+EOF_REDWOOD_HOSTREADY_DELAY
 # Their printf lines (wifid's Apple80211 requests, en0's events) go to the console, which this kernel does not keep:
 # routed to sweet_wifi_printf (bsd/dev/sweet_wifi.c: the persistent log, the first 150 lines kept)
 for f in redwood_net.c redwood_apple80211.c; do
