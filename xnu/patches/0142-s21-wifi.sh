@@ -42,6 +42,62 @@ done
 for f in redwood_net.h redwood_sta.h redwood_input.h; do
 	cp "$jesvi_tmp/$f" bsd/sys/
 done
+# ios-b1lte build 152 diagnosed zeroed BCM4375 messages as an alias between a
+# write-combined pool mapping and coherent DMA. Keep the pool cacheable and clean
+# every buffer we hand to or receive from the firmware (sweet_wifi.c maps it).
+patch -p0 <<'EOF_REDWOOD_COHERENCY'
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -50,0 +51 @@
++extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm64/caches_asm.s; B1LTE build 152 */
+@@ -65 +66 @@
+-	vm_offset_t pool_virt;          /* ... its first pool_mapped bytes, write-combined */
++	vm_offset_t pool_virt;          /* ... its first pool_mapped bytes, cacheable; explicit FlushPoC */
+@@ -474,0 +476,3 @@
++	/* B1LTE build 152: the device reads this pool through a coherent PCIe, so clean
++	 * the zeroed bytes to the point of coherency before handing the address over. */
++	FlushPoC_DcacheRegion((vm_offset_t)(pool + at), size);
+@@ -723,0 +728,2 @@
++	/* B1LTE build 152: read indices the firmware wrote through the cacheable pool. */
++	FlushPoC_DcacheRegion((vm_offset_t)(idxbuf + addr), dma_idx_sz);
+@@ -736,0 +743,3 @@
++	if (dma_idx_sz != 0) {
++		FlushPoC_DcacheRegion((vm_offset_t)(idxbuf + addr), dma_idx_sz);
++	}
+@@ -763,0 +773,10 @@
++/* B1LTE build 152: ring_reserve() has already advanced w_ptr; clean the slot it
++ * just filled before publishing the index and ringing the doorbell. */
++static void
++ring_flush_written(struct ring *r)
++{
++	uint16_t at = r->w_ptr == 0 ? (uint16_t)(r->depth - 1) : (uint16_t)(r->w_ptr - 1);
++
++	FlushPoC_DcacheRegion((vm_offset_t)(r->buf + (size_t)at * r->item_len), r->item_len);
++}
++
+@@ -766,0 +786 @@
++	ring_flush_written(r);
+@@ -1208,0 +1229,3 @@
++				if (len != 0) {
++					FlushPoC_DcacheRegion((vm_offset_t)(ctl_buf[i] + rx_dataoffset), len);
++				}
+@@ -1231,0 +1255,3 @@
++			if (len != 0 && off + len <= RX_BUF_SIZE) {
++				FlushPoC_DcacheRegion((vm_offset_t)(rx_buf[i] + off), len);
++			}
+@@ -1331 +1357,5 @@
+-				process(r->buf + (size_t)(r->r_ptr + k) * r->item_len);
++				uint8_t *item = r->buf + (size_t)(r->r_ptr + k) * r->item_len;
++
++				/* B1LTE build 152: D2H items arrive through the cacheable pool. */
++				FlushPoC_DcacheRegion((vm_offset_t)item, r->item_len);
++				process(item);
+@@ -1528,0 +1559,2 @@
++	/* B1LTE build 152: the firmware must see the ioctl payload, not a stale line. */
++	FlushPoC_DcacheRegion((vm_offset_t)ioctl_in, CTL_BUF_SIZE);
+@@ -1559,0 +1592 @@
++		FlushPoC_DcacheRegion((vm_offset_t)ctl_buf[i], CTL_BUF_SIZE);
+EOF_REDWOOD_COHERENCY
 # Their printf lines (wifid's Apple80211 requests, en0's events) go to the console, which this kernel does not keep:
 # routed to sweet_wifi_printf (bsd/dev/sweet_wifi.c: the persistent log, the first 150 lines kept)
 for f in redwood_net.c redwood_apple80211.c; do
@@ -757,7 +813,9 @@ dma_pool(void)
 	}
 	bus.pool_phys = POOL_PHYS;
 	bus.pool_mapped = POOL_SIZE;
-	bus.pool_virt = ml_io_map_unmappable((vm_offset_t)POOL_PHYS, (vm_size_t)POOL_SIZE, VM_WIMG_WCOMB);
+	/* B1LTE build 152: cacheable, with explicit FlushPoC in redwood_bcm4375.c.
+	 * A write-combined alias of the cacheable pool gave zeroed messages both ways. */
+	bus.pool_virt = ml_io_map_unmappable((vm_offset_t)POOL_PHYS, (vm_size_t)POOL_SIZE, VM_WIMG_DEFAULT);
 	wlog("W3 %s: pool %llx size %llx mapped %lx: %u granted, %u refused (first answer %llx)", bad ? "FAIL" : "PASS",
 	    POOL_PHYS, POOL_SIZE, (unsigned long)bus.pool_virt, ok, bad, first);
 	return bad || !bus.pool_virt ? -1 : 0;
