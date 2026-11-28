@@ -637,7 +637,8 @@ cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/openc
 - Source commit `5f51dc1` (`wifi: test BCM4375 legacy doorbell data`) is committed on `testing-mesa-port`; push is pending with this notes commit. Untracked `s20/` was not added.
 - `xnu/patches/0142-s21-wifi.sh` keeps only the timeout readback diagnostic from the retired offset patch, restores Linux's rev-64 offsets `0xa20`/`0xa24`, and changes only the two doorbell writes from `1` to `0x12345678`: `ring_bell()` DB0 and the `SH_HOSTRDY_DB1` DB1 write. Proven b1lte build 151 uses `0x12345678` for both; Linux used `1` with the same offsets.
 - Local checks PASS: `bash -n`, `git diff --check`, fresh temp-tree run with `MACHINE_CONFIG=SWEET` at `/tmp/opencode/wifi-dbvalue-check.SGO5wc`. Generated `redwood_bcm4375.c` differs from the pre-doorbell baseline (`/tmp/opencode/wifi-pre-doorbell-check.8qWcg8`) by exactly the two value lines plus the diagnostic; against the verified CI doorbell source it differs by exactly three lines (two value lines plus restoring `0xa20`/`0xa24`). Markers: `doorbells at ...` diagnostic 1, `pcie2_write(h2d_mb0, 0x12345678)` 1, `pcie2_write(h2d_mb1, 0x12345678)` 1, `pcie2_write(h2d_mb*, 1)` 0, `host_cap 0x801407` source line retained, epoch and 50 ms delay markers retained.
-- No image swap, push to device, boot, kexec, flash, partition or SSH has happened for this candidate. Future XNU CI requires fresh explicit user approval.
+- User explicitly approved fresh XNU CI. `workflow_dispatch --ref testing-mesa-port` on head `b25b554` started run `46184322625` (`https://github.com/jimmycarles9991-glitch/s21xnu/actions/runs/46184322625`); a `gh run watch` is following it. No kernel result or device boot yet.
+- No image swap, push to device, boot, kexec, flash, partition or SSH has happened for this candidate.
 
 ## Next move
 
