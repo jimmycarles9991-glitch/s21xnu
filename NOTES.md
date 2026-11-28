@@ -492,6 +492,7 @@ Expected outcome is uncertain: best case stable/faster with mostly correct icons
 - New host-only `tools/jindo-flag.py` writes that exact plist idempotently to a mounted image and verifies the bytes/parsed value. New host-only `tools/fix-jindo-red-bar-image.sh` copies the working image to `/mnt/7FEF-EA6C/ios/build/iosroot-s21-known-good-v33-gputest-no-redbar.img`, mounts it, runs the flag helper, fscks, re-reads Jindo/EAGL/gputest hashes from the final image, hashes and writes `.sha256`. It never pushes, boots, kexecs, flashes, partitions or SSHes. Local checks PASS: `bash -n`, `python3 -m py_compile`, fake-tree write plus idempotence, embedded heredocs compile, `git diff --check`. No patch image exists yet; user must run `sudo`.
 - `tools/build-known-good-v33-gputest-image.sh` now also calls `jindo-flag.py`, so future clean rebuilds include the override from the start. The output hash of any future rebuild will differ from `a8aa0b9e...`; no device state changed from this source edit.
 - `/home/tom/Downloads/push-and-swap-fresh.sh` was updated outside git to accept active hash `a8aa0b9e...ed2196`; `bash -n` PASS.
+- Red-bar fix and working-boot notes committed as `e7d2dec` on `testing-mesa-port` and pushed to `origin`; untracked `s20/` was not added. This short notes-only follow-up records that commit hash.
 
 ## Next move
 
