@@ -119,7 +119,8 @@ patch -p0 <<'EOF_REDWOOD_HOSTREADY_DELAY'
 EOF_REDWOOD_HOSTREADY_DELAY
 # Proven b1lte build 151 writes cmn_hdr.epoch into byte 3 of every H2D item's first
 # word, starting at 1 and rotating through 0..252. Our driver leaves that byte zero,
-# so the firmware sees no epoch in the ring requests. Keep this as the only change.
+# so the firmware sees no epoch in the ring requests. This was the only change in
+# that candidate; the boot was still negative.
 patch -p0 <<'EOF_REDWOOD_EPOCH'
 --- bsd/dev/redwood_bcm4375.c
 +++ bsd/dev/redwood_bcm4375.c
@@ -135,6 +136,21 @@ patch -p0 <<'EOF_REDWOOD_EPOCH'
 @@ -857,0 +865 @@
 +		r->epoch = 1;
 EOF_REDWOOD_EPOCH
+# Proven b1lte build 151 on the same BCM4375 rev 5 / PCIe2 rev 64 writes its host
+# doorbells at the legacy offsets 0x140/0x144. Our driver follows Linux's rev-64
+# table and uses 0xa20/0xa24; the first ioctl still times out with the epoch patch.
+# Change only those two addresses, and log the doorbell readback on timeout.
+patch -p0 <<'EOF_REDWOOD_DOORBELL'
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -1587,0 +1588,3 @@
++		blog("doorbells at %#x/%#x read %#x/%#x; mailbox int/mask %#x/%#x; completion w/r %u/%u",
++		    h2d_mb0, h2d_mb1, pcie2_read(h2d_mb0), pcie2_read(h2d_mb1), pcie2_read(mb_int), pcie2_read(mb_mask),
++		    idx_read(rings[RING_CTRL_COMPLETE].w_idx_addr), idx_read(rings[RING_CTRL_COMPLETE].r_idx_addr));
+@@ -1829 +1832 @@
+-		mb_int = 0xc30, mb_mask = 0xc34, h2d_mb0 = 0xa20, h2d_mb1 = 0xa24;
++		mb_int = 0xc30, mb_mask = 0xc34, h2d_mb0 = 0x140, h2d_mb1 = 0x144;
+EOF_REDWOOD_DOORBELL
 # Their printf lines (wifid's Apple80211 requests, en0's events) go to the console, which this kernel does not keep:
 # routed to sweet_wifi_printf (bsd/dev/sweet_wifi.c: the persistent log, the first 150 lines kept)
 for f in redwood_net.c redwood_apple80211.c; do
