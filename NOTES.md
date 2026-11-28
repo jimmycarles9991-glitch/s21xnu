@@ -666,12 +666,24 @@ cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/openc
 - Local checks PASS: `bash -n`, `git diff --check`, fresh `MACHINE_CONFIG=SWEET` temp-tree generation at `/tmp/opencode/wifi-hostready-order-check.7pjnTP`. Generated `redwood_bcm4375.c` differs from the pre-candidate baseline `/tmp/opencode/wifi-retire-dbvalue-check.eXukjl` only by the intended reordering block. Generated order is `rings and buffers up` then `host ready: waited 50 ms after posting buffers` then `setup()`.
 - Any future XNU CI needs fresh explicit user approval. Use one candidate per boot; user starts the sniffer first. Success needs `WLC_GET_VERSION: 0`, `ver`, `cap`, `cur_etheraddr: 0`, CLM/country/`WLC_UP`/scan progression, no `ioctl 1 timed out`/`W5 FAIL`, and unchanged SpringBoard/backboardd/EAGL gates.
 
+### Host-ready ordering CI verified (2026-11-28 20:45)
+
+- User explicitly approved fresh XNU CI. Run `46187017018` on head `1ba0685` **PASSED** in 11m13s: `https://github.com/jimmycarles9991-glitch/s21xnu/actions/runs/46187017018`. Artifacts: `xnu-kernel` ID `15280780362`, `xnu-buildtree` ID `15280251712`.
+- `/tmp/opencode/xnu-ci-46187017018/kernel/kernel.development.sweet` is Mach-O 64-bit arm64, local `SHA256SUMS -c` PASS, SHA-256 `dcd5b89d47435551ccb08801e8fe1046fdbbd7869140bec9fc3710d3a47f9b78`.
+- CI buildtree generated `bsd/dev/redwood_bcm4375.c` is byte-identical to `/tmp/opencode/wifi-hostready-order-check.7pjnTP/bsd/dev/redwood_bcm4375.c`. Markers: `rings and buffers up` line 3238, Linux-order comment line 3239, DB1 write line 3249, `host ready: waited 50 ms after posting buffers` line 3253. No device action has happened for this candidate.
+- User-run sniffer then boot command:
+
+```sh
+cd /home/tom/Downloads && sudo ./sweet-usbnet-sniff.sh
+cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/opencode/xnu-ci-46187017018/kernel/kernel.development.sweet EXTRA="launchd_unsecure_cache=1 sweetwifi=4 wifi_nvram=0 bt=1 bt_baud=1000000 sweetbattpoll=2000 sweetfb_native=1" SWEETMETAL=1 GPUCOMP=1 DIAG_ARGS="glframes=1" bash ./boot-hojun-gpu.sh
+```
+
 ## Next move
 
 1. Keep `/mnt/7FEF-EA6C/ios/build/iosroot-s21-known-good-v33-gputest-no-redbar.img` SHA-256 `bdbeea3d...819b` as the current good root. No rebuild, push or boot is needed unless a new defect appears. Assistant must not push/boot/kexec/flash/partition or SSH without explicit approval.
 2. If a future swap is needed, the typed push script accepts `bdbeea3d...819b` as the active hash; use the same boot wrapper with `sweetfb_native=1`. Do not retry synthetic `375x812` or change EAGL/Mesa bytes blindly.
 3. Rendering symbol/glyph/sub-icon and white-background work is on hold until Wi-Fi works. Keep the accepted default flags, `SWEETMETAL=1 GPUCOMP=1`, `sweetfb_native=1`, quiet `DIAG_ARGS="glframes=1"`, and do not retry the retired switches or `glcopy=1`/`GPUCOMP=0`.
-4. Wi‑Fi is the active priority. The Linux-port comparison is complete and the host-ready-after-buffers candidate is committed as `0c02dcd` with local checks PASS. Ask for fresh explicit XNU CI approval before starting it; keep one candidate per boot and the user starts the sniffer first. Cache coherency, host_cap alignment, the 50 ms post-host-ready delay, H2D `cmn_hdr.epoch`, the doorbell offset change `0xa20`/`0xa24` → `0x140`/`0x144`, and the DB value `1` → `0x12345678` all remain negative for the first ioctl. Assistant must not push, boot, kexec or flash without explicit approval.
+4. Wi‑Fi is the active priority. The host-ready-after-buffers candidate is committed as `0c02dcd`; XNU CI `46187017018` passed and the kernel is verified at `/tmp/opencode/xnu-ci-46187017018/kernel/kernel.development.sweet`. User must start the sniffer first, then boot this one candidate; assistant must not push, boot, kexec or flash without explicit approval. Cache coherency, host_cap alignment, the 50 ms post-host-ready delay, H2D `cmn_hdr.epoch`, the doorbell offset change `0xa20`/`0xa24` → `0x140`/`0x144`, and the DB value `1` → `0x12345678` all remain negative for the first ioctl.
 5. Backups kept on host: `iosroot-s21-wifibt-v1.img.pre-asset-copy` (`76600e35...daf`) and `iosroot-s21-wifibt-v1.pre-asset-copy.fixed.img` (`f08673f2...d854`). Do not delete those without an explicit fresh instruction.
 
 ## Active device state
