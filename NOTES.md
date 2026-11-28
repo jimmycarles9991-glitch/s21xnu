@@ -561,6 +561,17 @@ Expected outcome is uncertain: best case stable/faster with mostly correct icons
 - Local checks passed: `bash -n`, `git diff --check`, and a temp-tree run of `0142-s21-wifi.sh` with pinned local sources. The generated `redwood_bcm4375.c` matches the candidate byte-for-byte and `sweet_wifi.c` contains no `VM_WIMG_WCOMB`. This still needs XNU CI and a user boot; no device action has been taken.
 - Committed and pushed as `27bc21a` on `testing-mesa-port`; untracked `s20/` was not added. Handoff commit `6570a73` followed.
 - XNU CI run `46173367926` (`workflow_dispatch` on `6570a73`) PASSED in 13m48s. Artifact `xnu-kernel` ID `15275335753`; `kernel.development.sweet` SHA-256 `b1f990b8b2eaa8a6f55a28e85a0834c6c3465580a20205ef603cbfc58097b1ca`. CI buildtree confirms generated `redwood_bcm4375.c` has 10 `FlushPoC_DcacheRegion` calls and `sweet_wifi.c` maps the pool with `VM_WIMG_DEFAULT` only. No device boot yet.
+- Exact user commands for this boot (sniffer first, keep it running; boot in a second terminal):
+
+```sh
+cd /home/tom/Downloads && sudo ./sweet-usbnet-sniff.sh
+```
+
+```sh
+cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/opencode/xnu-ci-46173367926/kernel/kernel.development.sweet EXTRA="launchd_unsecure_cache=1 sweetwifi=4 wifi_nvram=0 bt=1 bt_baud=1000000 sweetbattpoll=2000 sweetfb_native=1" SWEETMETAL=1 GPUCOMP=1 DIAG_ARGS="glframes=1" bash ./boot-hojun-gpu.sh
+```
+
+- The downloaded kernel path was checked locally: SHA-256 matches the artifact, and all `boot-hojun-gpu.sh` preflight markers pass (`hsg4 pmc: v2`, `S21 USB: ue0`, touch/HID markers, `_sweet_console_muted`, UFS extent cap 8192, `mali_pages`).
 
 ## Next move
 
