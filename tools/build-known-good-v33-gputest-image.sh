@@ -6,6 +6,8 @@
 #     byte-identical in the known-good image)
 #   - com.s21.gputest cached/standalone launchd job with PAINT_ONCE and the
 #     proven jetsam override
+#   - the /var/preferences Jindo override that removes the cosmetic
+#     rdar:45025538 red status-bar strip at native 360x800 points
 #
 # This deliberately does NOT start from the fresh IPSW root.  The fresh root
 # reached only the Apple progress bar on 2026-11-27/28; the pre-asset-copy
@@ -34,6 +36,7 @@ BASE_SHA=76600e35d06fa53a50d357d64affa6d90897a133694f5905945a5caa3b466daf
 EAGL_SHA=b8b79eb8a2bbaf06427d92b11840e5a37d1157b4c4b280b72a7fc15e316d6b0a
 GPU_TEST_SHA=a00d00ff4584e7b637d2c13619244895c3debae8fded33ffb9063ef7c6f3b6ea
 KNOWN_OLD_EAGL_SHA=d4f8b1a88b647ee4b6266676069d8e85ba6168d3eef802a976ef43b918e3e998
+JINDO_SHA=43f5bcaa928a01d242266726398f698bcc16dea9bb119de87b951aae0bac1d38
 
 die() { echo "STOP: $*" >&2; exit 1; }
 hash() { sha256sum "$1" | awk '{print $1}'; }
@@ -93,14 +96,15 @@ if not clock or clock.get('ProgramArguments') != ['/usr/bin/malinop']:
 print('BASE_LAUNCHD_PASS')
 PY
 
-echo "installing V33 EAGL and com.s21.gputest"
+echo "installing V33 EAGL, com.s21.gputest and the Jindo flag"
 install -m 644 "$MESA/libs21eagl.dylib" "$MNT/usr/bin/libs21eagl.dylib"
 chown 0:0 "$MNT/usr/bin/libs21eagl.dylib"
 need_hash "$MNT/usr/bin/libs21eagl.dylib" "$EAGL_SHA"
 python3 "$REPO/tools/s21-gputest-job.py" "$MNT"
+python3 "$REPO/tools/jindo-flag.py" "$MNT"
 
-python3 - "$MNT" <<'PY'
-import os, plistlib, sys
+python3 - "$MNT" "$JINDO_SHA" <<'PY'
+import hashlib, os, plistlib, sys
 root = sys.argv[1]
 KEY = '/System/Library/LaunchDaemons/com.s21.gputest.plist'
 JOB = {
@@ -136,6 +140,11 @@ for rel in ('System/Library/LaunchDaemons/com.apple.jetsamproperties.D22.plist',
 bb = [j for j in jobs.values() if isinstance(j, dict) and j.get('Label') == 'com.apple.backboardd']
 if not bb or bb[0].get('EnvironmentVariables', {}).get('DYLD_INSERT_LIBRARIES') != '/usr/bin/libs21eagl.dylib':
     raise SystemExit('STOP: backboardd EAGL shim was disturbed')
+with open(os.path.join(root, 'private/var/preferences/FeatureFlags/Domain/SpringBoard.plist'), 'rb') as f:
+    jindo = f.read()
+if (hashlib.sha256(jindo).hexdigest() != sys.argv[2]
+        or plistlib.loads(jindo) != {'Jindo': {'Enabled': False}}):
+    raise SystemExit('STOP: Jindo red-bar flag wrong')
 print('KNOWN_GOOD_V33_GPUTEST_PASS')
 PY
 
