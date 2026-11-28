@@ -98,6 +98,15 @@ patch -p0 <<'EOF_REDWOOD_COHERENCY'
 @@ -1559,0 +1592 @@
 +		FlushPoC_DcacheRegion((vm_offset_t)ctl_buf[i], CTL_BUF_SIZE);
 EOF_REDWOOD_COHERENCY
+# The proven b1lte BCM4375 path writes host_cap = version | 0x400 | 0x1000 | 0x800000.
+# Ours also set 0x20000 (HOSTCAP_EXTENDED_TRAP_DATA); align it with the working path.
+patch -p0 <<'EOF_REDWOOD_HOST_CAP'
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -1928 +1960 @@
+-		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x20000 | 0x800000);
++		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x800000);
+EOF_REDWOOD_HOST_CAP
 # Their printf lines (wifid's Apple80211 requests, en0's events) go to the console, which this kernel does not keep:
 # routed to sweet_wifi_printf (bsd/dev/sweet_wifi.c: the persistent log, the first 150 lines kept)
 for f in redwood_net.c redwood_apple80211.c; do
