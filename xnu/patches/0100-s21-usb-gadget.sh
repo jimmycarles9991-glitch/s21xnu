@@ -49,6 +49,8 @@ cat > bsd/dev/sweet_s21gadget.c <<'EOF'
 #include <netinet/in.h>
 #include <net/if_media.h>
 #include <net/dlil.h>
+#include <net/route.h>
+#include <net/route_private.h>
 #include <sys/kern_event.h>
 
 
@@ -606,6 +608,46 @@ ud_if_detach(ifnet_t ifp __unused)
 {
 }
 
+/* configd never creates an SC service for our en1, so it never installs a
+ * default route. Add one in-kernel and re-add it periodically: configd can
+ * remove routes while it reconfigures addresses. Bounded logging keeps this
+ * from feeding the live console log. */
+static int  ud_route_err = -1;
+static uint32_t ud_route_attempts;
+
+static int
+ud_add_default_route(void)
+{
+	struct sockaddr_in dst, gw, mask;
+	int err;
+
+	if (ud.ifp == NULL) {
+		return -1;
+	}
+	bzero(&dst, sizeof(dst));
+	dst.sin_len = sizeof(dst);
+	dst.sin_family = AF_INET;
+	dst.sin_addr.s_addr = htonl(0);
+	bzero(&gw, sizeof(gw));
+	gw.sin_len = sizeof(gw);
+	gw.sin_family = AF_INET;
+	gw.sin_addr.s_addr = htonl(0xc0a80701);    /* 192.168.7.1 */
+	bzero(&mask, sizeof(mask));
+	mask.sin_len = sizeof(mask);
+	mask.sin_family = AF_INET;
+	mask.sin_addr.s_addr = htonl(0);
+
+	err = rtrequest(RTM_ADD, (struct sockaddr *)&dst, (struct sockaddr *)&gw,
+	    (struct sockaddr *)&mask, RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
+	if (err != ud_route_err || ud_route_attempts < 3 || (ud_route_attempts % 6) == 0) {
+		ulog("S21 USBNET: default route 0.0.0.0/0 via 192.168.7.1 %s (err %d, attempt %u)\n",
+		    err == 0 ? "installed" : "not installed", err, ud_route_attempts);
+	}
+	ud_route_err = err;
+	ud_route_attempts++;
+	return err;
+}
+
 /* en1, 192.168.7.2/24 (the host side is 192.168.7.1). Named en1 and marked
  * as USB so configd/SCNetworkInterfaceCopyAll can match an Ethernet service.
  */
@@ -692,6 +734,7 @@ ud_if_create(void)
 	}
 	ifnet_set_flags(ud.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
 	ulog("S21 USBNET: %s 192.168.7.2/24 %s (err %d)\n", name, err ? "NOT configured" : "up", err);
+	ud_add_default_route();
 }
 
 static void
@@ -784,7 +827,11 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 			dwc_wr(GEVNTCOUNT, count);
 		}
-		if ((++ticks % 30000) == 0) {
+		ticks++;
+		if ((ticks % 10000) == 0) {
+			ud_add_default_route();
+		}
+		if ((ticks % 30000) == 0) {
 			ulog("S21 USBNET: en1 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
 		}
 		ud_sleep_ms(1);
