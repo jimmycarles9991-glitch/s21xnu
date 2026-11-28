@@ -483,6 +483,7 @@ mali_recover(const char *why)
 int sweet_s21keys_start(void);
 int sweet_s21_battery_start(void);
 int sweet_scaler_start(void);   /* 0145: AppleM2ScalerCSCDriver stand-in (SweetMali.cpp) */
+int sweet_s21_usbnet_iokit_start(void);   /* 0149: configd-visible en1 (SweetMali.cpp) */
 static inline void gov_job(void);   /* idle clock governor, below mali_dvfs() */
 static volatile uint64_t mali_busy_abs;   /* GPU job time since boot (start to completion), for the load governor */
 
@@ -1364,6 +1365,7 @@ sweet_mali_boot(void)
 	(void)sweet_s21keys_start();   /* S21 side keys (0125) */
 	(void)sweet_s21_battery_start();   /* iOS battery from the MAX77705 gauge (0127), sweetbattery=2 */
 	(void)sweet_scaler_start();        /* CoreAnimation needs an IOSurfaceAccelerator for video frames (0145) */
+	(void)sweet_s21_usbnet_iokit_start();  /* configd-visible en1 over USB (0149), s21usb=3/4 */
 	mali_selftest();
 	mali_selftest_heap();
 	mali_log("ready, left powered (pool used %u of %u pages)", mali.pool_next, mali.pool_pages);

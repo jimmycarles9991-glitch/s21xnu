@@ -3,7 +3,7 @@
 # dxb runs patches/*.sh from the XNU source root before applying *.patch, in name order,
 # so this runs after 0099-s21-usb-probe.sh (which creates bsd/dev/sweet_s21usb.c).
 #
-# Adds bsd/dev/sweet_s21gadget.c: DWC3 device mode at 0x10e00000, CDC-ECM "ue0"
+# Adds bsd/dev/sweet_s21gadget.c: DWC3 device mode at 0x10e00000, CDC-ECM "en1"
 # (192.168.7.2/24) and the live console log as UDP to 192.168.7.1:5140. Ported from
 # the Qualcomm driver in patches 0073-0081 (which this tree still carries; its probe
 # also runs, so boot with sweetusb=0 to keep it off the Exynos bus).
@@ -19,7 +19,7 @@ set -euo pipefail
 
 cat > bsd/dev/sweet_s21gadget.c <<'EOF'
 /*
- * S21+ (Exynos 2100) USB gadget: DWC3 device mode, CDC-ECM ue0 and live
+ * S21+ (Exynos 2100) USB gadget: DWC3 device mode, CDC-ECM en1 and live
  * console log over UDP. Generated from the ios-sweet Qualcomm driver
  * (patches 0073-0081) for the S21 build; DWC3 at 0x10e00000.
  */
@@ -38,6 +38,7 @@ cat > bsd/dev/sweet_s21gadget.c <<'EOF'
 #include <sys/kpi_mbuf.h>
 #include <sys/kpi_socket.h>
 #include <sys/sockio.h>
+#include <net/bpf.h>
 #include <net/if.h>
 #include <net/if_types.h>
 #include <net/ethernet.h>
@@ -64,7 +65,7 @@ usb_rd(vm_offset_t base, uint32_t off)
 }
 
 /*
- * Step 3 (s21usb=3/4): DWC3 device mode on the Exynos 2100: CDC-ECM "ue0"
+ * Step 3 (s21usb=3/4): DWC3 device mode on the Exynos 2100: CDC-ECM "en1"
  * 192.168.7.2/24 plus the live console log as UDP to 192.168.7.1:5140.
  * Ported from the Qualcomm sweet_usb.c (patches 0073-0081); the PHY is
  * powered by s21usb_init() (t2s_usbphy.c sequence) or is still up from
@@ -321,7 +322,7 @@ ud_string(unsigned idx, uint8_t *out)
 
 static void ud_rx_arm(void);
 static void ud_tx_kick_locked(void);
-static void ud_link_event(bool up);
+static void ud_link_event(uint32_t code);
 
 /* NETWORK_CONNECTION notification: the host brings its link up on it. */
 static void
@@ -402,7 +403,7 @@ ud_setup(void)
 			ud.data_alt = (uint8_t)value;
 			if (value == 1 && ud.configured) {
 				ud_notify_connected();
-				ud_link_event(true);
+				ud_link_event(KEV_DL_LINK_ON);
 			}
 		}
 	} else if (req == 10) {         /* GET_INTERFACE */
@@ -430,7 +431,7 @@ ud_setup(void)
 	}
 }
 
-/* ---- network interface (ue0) ---- */
+/* ---- network interface (en1) ---- */
 
 static void
 ud_rx_arm(void)
@@ -462,6 +463,7 @@ ud_rx_done(void)
 			void *frame_header = mbuf_data(m);
 			mbuf_pkthdr_setrcvif(m, ud.ifp);
 			mbuf_pkthdr_setheader(m, frame_header);
+			bpf_tap_in(ud.ifp, DLT_EN10MB, m, frame_header, ETHER_HDR_LEN);
 			mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
 			(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
 			stats.packets_in = 1;
@@ -511,6 +513,7 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 		return 0;
 	}
+	bpf_tap_out(ifp, DLT_EN10MB, m, NULL, 0);
 	ifnet_stat_increment_out(ifp, 1, mbuf_pkthdr_len(m), 0);
 	ud.txq[(ud.txq_head + ud.txq_count) % UD_TXQ] = m;
 	ud.txq_count++;
@@ -520,16 +523,30 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
 }
 
 /*
- * Link state for configd (KernelEventMonitor reads SIOCGIFMEDIA and the
- * KEV_DL_LINK_ON/OFF events; IPMonitor does not route through a service
- * whose interface has no active link).
+ * Link state for configd. A bare dlil_post_msg() with no net_event_data is
+ * not enough: KernelEventMonitor matches the event to an interface by its
+ * family/unit/name. Build the same message the stock Ethernet drivers post.
  */
 static void
-ud_link_event(bool up)
+ud_link_event(uint32_t code)
 {
-	if (ud.ifp != NULL) {
-		dlil_post_msg(ud.ifp, KEV_DL_SUBCLASS, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF, NULL, 0, FALSE);
+	_Alignas(struct kern_event_msg) char message[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
+	struct kern_event_msg *header = (struct kern_event_msg *)message;
+	struct net_event_data *about = (struct net_event_data *)(header + 1);
+
+	if (ud.ifp == NULL) {
+		return;
 	}
+	header->total_size = sizeof(message);
+	header->vendor_code = KEV_VENDOR_APPLE;
+	header->kev_class = KEV_NETWORK_CLASS;
+	header->kev_subclass = KEV_DL_SUBCLASS;
+	header->event_code = code;
+	about->if_family = ifnet_family(ud.ifp);
+	about->if_unit = ifnet_unit(ud.ifp);
+	strlcpy(about->if_name, ifnet_name(ud.ifp), IFNAMSIZ);
+	(void)ifnet_event(ud.ifp, header);
+	ulog("S21 USBNET: %s link %s\n", ifnet_name(ud.ifp), code == KEV_DL_LINK_ON ? "up" : "down");
 }
 
 static errno_t
@@ -559,6 +576,23 @@ ud_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		return 0;
 	case SIOCSIFFLAGS:
+		/* A USB cable has no separate "running" switch: it runs whenever it is up. */
+		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		return 0;
+	case SIOCGIFDEVMTU: {
+		struct ifreq *ifr = (struct ifreq *)data;
+		ifr->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
+		ifr->ifr_devmtu.ifdm_max = ETHERMTU;
+		ifr->ifr_devmtu.ifdm_min = IF_MINMTU;
+		return 0;
+	}
+	case SIOCSIFMTU: {
+		struct ifreq *ifr = (struct ifreq *)data;
+		if (ifr->ifr_mtu > ETHERMTU || ifr->ifr_mtu < IF_MINMTU) {
+			return EINVAL;
+		}
+		return ifnet_set_mtu(ifp, ifr->ifr_mtu);
+	}
 	case SIOCADDMULTI:
 	case SIOCDELMULTI:
 		return 0;
@@ -572,11 +606,19 @@ ud_if_detach(ifnet_t ifp __unused)
 {
 }
 
-/* ue0, 192.168.7.2/24 (the host side is 192.168.7.1). */
+/* en1, 192.168.7.2/24 (the host side is 192.168.7.1). Named en1 and marked
+ * as USB so configd/SCNetworkInterfaceCopyAll can match an Ethernet service.
+ */
 static void
 ud_if_create(void)
 {
 	struct ifnet_init_eparams init;
+	struct ifreq ifr;
+	struct ifaliasreq ifra;
+	struct sockaddr_in *a;
+	socket_t so = NULL;
+	errno_t err;
+	char name[IFNAMSIZ];
 	static lck_grp_t *grp;
 
 	grp = lck_grp_alloc_init("sweet_usb", LCK_GRP_ATTR_NULL);
@@ -585,12 +627,13 @@ ud_if_create(void)
 	bzero(&init, sizeof(init));
 	init.ver = IFNET_INIT_CURRENT_VERSION;
 	init.len = sizeof(init);
-	init.flags = IFNET_INIT_LEGACY;
+	init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
 	init.uniqueid = "sweet-usb-ecm";
 	init.uniqueid_len = sizeof("sweet-usb-ecm") - 1;
-	init.name = "ue";
-	init.unit = 0;
+	init.name = "en";
+	init.unit = 1;
 	init.family = IFNET_FAMILY_ETHERNET;
+	init.subfamily = IFNET_SUBFAMILY_USB;
 	init.type = IFT_ETHER;
 	init.output = ud_if_output;
 	init.demux = ether_demux;
@@ -603,32 +646,36 @@ ud_if_create(void)
 	init.broadcast_addr = etherbroadcastaddr;
 	init.broadcast_len = ETHER_ADDR_LEN;
 	if (ifnet_allocate_extended(&init, &ud.ifp) != 0) {
-		ulog("S21 USB: ifnet_allocate failed\n");
+		ulog("S21 USBNET: ifnet_allocate failed\n");
 		ud.ifp = NULL;
 		return;
 	}
+	(void)ifnet_set_capabilities_enabled(ud.ifp, 0, -1);
+	(void)ifnet_set_offload(ud.ifp, 0);
 	ifnet_set_addrlen(ud.ifp, ETHER_ADDR_LEN);
-	ifnet_set_hdrlen(ud.ifp, sizeof(struct ether_header));
+	ifnet_set_hdrlen(ud.ifp, ETHER_HDR_LEN);
 	ifnet_set_mtu(ud.ifp, ETHERMTU);
 	ifnet_set_baudrate(ud.ifp, 480000000);
 	ifnet_set_flags(ud.ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
 	if (ifnet_attach(ud.ifp, NULL) != 0) {
-		ulog("S21 USB: ifnet_attach failed\n");
+		ulog("S21 USBNET: ifnet_attach failed\n");
 		ud.ifp = NULL;
 		return;
 	}
 	ifnet_set_lladdr(ud.ifp, ud_phone_mac, ETHER_ADDR_LEN);
+	bpfattach(ud.ifp, DLT_EN10MB, ETHER_HDR_LEN);
+	snprintf(name, sizeof(name), "%s%u", ifnet_name(ud.ifp), ifnet_unit(ud.ifp));
 
-	errno_t err = proto_plumb(PF_INET, ud.ifp);
-	socket_t so = NULL;
+	err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
 	if (err == 0) {
-		err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
-	}
-	if (err == 0) {
-		struct ifaliasreq ifra;
+		bzero(&ifr, sizeof(ifr));
+		strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+		errno_t attach_err = sock_ioctl(so, SIOCPROTOATTACH, &ifr);
+		ulog("S21 USBNET: SIOCPROTOATTACH(%s) %d\n", name, attach_err);
+
 		bzero(&ifra, sizeof(ifra));
-		snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "ue0");
-		struct sockaddr_in *a = (struct sockaddr_in *)&ifra.ifra_addr;
+		strlcpy(ifra.ifra_name, name, sizeof(ifra.ifra_name));
+		a = (struct sockaddr_in *)&ifra.ifra_addr;
 		a->sin_len = sizeof(*a);
 		a->sin_family = AF_INET;
 		a->sin_addr.s_addr = htonl(0xc0a80702);         /* 192.168.7.2 */
@@ -644,7 +691,7 @@ ud_if_create(void)
 		sock_close(so);
 	}
 	ifnet_set_flags(ud.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
-	ulog("S21 USB: ue0 192.168.7.2/24 %s (err %d)\n", err ? "NOT configured" : "up", err);
+	ulog("S21 USBNET: %s 192.168.7.2/24 %s (err %d)\n", name, err ? "NOT configured" : "up", err);
 }
 
 static void
@@ -665,6 +712,7 @@ ud_event(uint32_t ev)
 			ulog("S21 USB: connected, speed %u\n", speed);
 		} else if (type == 0) {
 			ulog("S21 USB: disconnect\n");
+			ud_link_event(KEV_DL_LINK_OFF);
 		}
 		return;
 	}
@@ -737,7 +785,7 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
 			dwc_wr(GEVNTCOUNT, count);
 		}
 		if ((++ticks % 30000) == 0) {
-			ulog("S21 USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+			ulog("S21 USBNET: en1 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
 		}
 		ud_sleep_ms(1);
 	}
