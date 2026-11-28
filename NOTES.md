@@ -559,6 +559,7 @@ Expected outcome is uncertain: best case stable/faster with mostly correct icons
 - Proven code is in `/home/tom/Downloads/ios-b1lte/xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp`: ring submit flush at line 1411, D2H item flush at 1521, ioctl request/response flush at 1597-1626, and the cacheable contiguous DMA allocation at 2480-2491. Journals: `docs/journal/build-b1l-151.md` and `build-b1l-152.md`.
 - Prepared the matching change in `xnu/patches/0142-s21-wifi.sh`: map the S21 DMA pool with `VM_WIMG_DEFAULT` instead of `VM_WIMG_WCOMB`, and apply a zero-context patch to the SHA-pinned `redwood_bcm4375.c` after download. The patch flushes pool zeroing, submitted ring slots and indices, D2H completion items, control/RX buffers, and the ioctl request/response buffers.
 - Local checks passed: `bash -n`, `git diff --check`, and a temp-tree run of `0142-s21-wifi.sh` with pinned local sources. The generated `redwood_bcm4375.c` matches the candidate byte-for-byte and `sweet_wifi.c` contains no `VM_WIMG_WCOMB`. This still needs XNU CI and a user boot; no device action has been taken.
+- Committed and pushed as `27bc21a` on `testing-mesa-port`; untracked `s20/` was not added. XNU CI run ID is pending.
 
 ## Next move
 
