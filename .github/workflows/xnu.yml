@@ -111,6 +111,13 @@ jobs:
           xcrun nm -gU dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -q '_s21_eagl_env'
           xcrun nm -gU dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -q '_s21_eagl_dyld_flags'
 
+      - name: Verify Candidate C runtime publisher installer
+        run: |
+          grep -q '0150-s21usbnet-install' dxb/xnu/bsd/dev/sweet_mali.c
+          grep -q 's21usbnet_runtime_install' dxb/xnu/bsd/dev/sweet_mali.c
+          grep -q 'S21 USBNET install: verified' dxb/xnu/bsd/dev/sweet_mali.c
+          xcrun nm -gU dxb/fakeroot/System/Library/Kernels/kernel.development.sweet | grep -q '_s21usbnet_runtime_install'
+
       - name: Verify S21 IOSurface format and client pixels
         run: |
           grep -q "s->pixelFormat = 'BGRA';" dxb/xnu/iokit/Kernel/arm/SweetSurface.cpp
