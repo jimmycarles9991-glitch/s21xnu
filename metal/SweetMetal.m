@@ -4036,6 +4036,55 @@ static void sm_line_test(void)
 	sm_draw_lines = 0;
 	slog("SweetMTL: perf linetest: line %u px (status %x), triangle %u px (status %x)", res[0], st[0], res[1], st[1]);
 }
+/* Run one vtprobe mode and replay its small log into the kept buffer.  The app tour inlined this twice;
+ * sweetvt=1/now/web needs the same evidence without the tour or its scripted touches.  Default-off. */
+static void sm_vtprobe_run(const char *mode, int ticks, int shot_a, int shot_b, bool webwin)
+{
+	if (access("/usr/local/bin/vtprobe", X_OK)) {
+		slog("SweetMTL: perf vt %s: no executable", mode); sm_late("perf vt %s: no executable", mode); return;
+	}
+	if (webwin && (access("/usr/local/share/vt/page.html", R_OK) || getenv("SWEET_NO_WEB"))) {
+		slog("SweetMTL: perf vt web: page.html missing or SWEET_NO_WEB set");
+		sm_late("perf vt web: page.html missing or SWEET_NO_WEB set"); return;
+	}
+	unlink("/private/var/tmp/vtprobe.txt");
+	pid_t vp = 0; char *va[] = { "vtprobe", (char *)mode, NULL }; extern char **environ;
+	if (webwin) sm_webwin = 1;
+	int sr = posix_spawn(&vp, "/usr/local/bin/vtprobe", NULL, NULL, va, environ);
+	int st = 0, done = 0;
+	for (int i = 0; i < ticks && sr == 0 && !done; i++) {
+		usleep(500000);
+		if (i == shot_a) sm_tour_shot(56);
+		if (i == shot_b) sm_tour_shot(57);
+		if (waitpid(vp, &st, WNOHANG) == vp) done = 1;
+	}
+	if (sr == 0 && !done) {
+		if (!webwin) {
+			/* where it hangs: the first 8 threads' stacks (image+offset), then kill */
+			mach_port_name_t vt = 0;
+			if (!task_for_pid(mach_task_self(), vp, &vt) && vt) {
+				thread_act_array_t th = NULL; mach_msg_type_number_t tc = 0;
+				if (!task_threads(vt, &th, &tc)) {
+					for (mach_msg_type_number_t i = 0; i < tc && i < 8; i++) { char w[24]; snprintf(w, sizeof w, "vthang T%u", i); sm_gap_line(w, vt, th[i], 0); }
+					for (mach_msg_type_number_t i = 0; i < tc; i++) mach_port_deallocate(mach_task_self(), th[i]);
+					vm_deallocate(mach_task_self(), (vm_address_t)th, tc * sizeof *th);
+				}
+			}
+		}
+		kill(vp, SIGKILL);
+	}
+	if (webwin) {
+		sm_webwin = 0;
+		sm_late("webwin totals: draws %u, pf500 textures %u, pf500 binds %u, functions %u, pipelines %u, views %u", sm_ww_draws, sm_ww_yuvtex, sm_ww_yuvbind, sm_ww_fn, sm_ww_pipe, sm_ww_views);
+	}
+	slog("SweetMTL: perf vt %s spawn %d pid %d %s status %#x", mode, sr, vp, done ? "exited" : "HUNG", st);
+	if (sr == 0 && !done) slog("SweetMTL: perf vt %s killed after %d s", mode, ticks / 2);
+	FILE *f = fopen("/private/var/tmp/vtprobe.txt", "r");
+	char ln[200]; int nn = 0, lim = webwin ? 90 : 40;
+	while (f && fgets(ln, sizeof ln, f) && nn < lim) { ln[strcspn(ln, "\n")] = 0; sm_late("perf %s", ln); nn++; }
+	if (f) fclose(f);
+	if (!nn) sm_late("perf vt %s: no output", mode);
+}
 static void sm_app_tour(void)
 {
 	sm_line_test();
@@ -4090,62 +4139,16 @@ static void sm_app_tour(void)
 	slog("SweetMTL: perf attrfill: %u attributes filled since boot, %u in line draws", sm_fill_n, sm_fill_lines);
 	if (getenv("SWEET_CC_PASSES")) for (char *ln = sm_cc_buf; ln && *ln;) { char *nl = strchr(ln, '\n'); if (nl) *nl = 0; slog("SweetMTL: %s", ln); ln = nl ? nl + 1 : NULL; }
 	for (char *ln = sm_ccl_buf; ln && *ln;) { char *nl = strchr(ln, '\n'); if (nl) *nl = 0; slog("SweetMTL: %s", ln); ln = nl ? nl + 1 : NULL; }
-	/* video (YouTube does not play): /usr/local/bin/vtprobe now (VideoToolbox / AVAssetReader / AVPlayer on an H.264 clip),
-	 * up to 60 s, its lines from /private/var/tmp/vtprobe.txt logged as kept "perf vt" lines */
-	if (!access("/usr/local/bin/vtprobe", X_OK)) {
-		unlink("/private/var/tmp/vtprobe.txt");
-		pid_t vp = 0; char *va[] = { "vtprobe", "now", NULL }; extern char **environ;
-		int sr = posix_spawn(&vp, "/usr/local/bin/vtprobe", NULL, NULL, va, environ);
-		int st = 0, done = 0;
-		for (int i = 0; i < 120 && sr == 0 && !done; i++) { usleep(500000); if (waitpid(vp, &st, WNOHANG) == vp) done = 1; }
-		if (sr == 0 && !done) {
-			/* where it hangs: the first 8 threads' stacks (image+offset), then kill */
-			mach_port_name_t vt = 0;
-			if (!task_for_pid(mach_task_self(), vp, &vt) && vt) {
-				thread_act_array_t th = NULL; mach_msg_type_number_t tc = 0;
-				if (!task_threads(vt, &th, &tc)) {
-					for (mach_msg_type_number_t i = 0; i < tc && i < 8; i++) { char w[24]; snprintf(w, sizeof w, "vthang T%u", i); sm_gap_line(w, vt, th[i], 0); }
-					for (mach_msg_type_number_t i = 0; i < tc; i++) mach_port_deallocate(mach_task_self(), th[i]);
-					vm_deallocate(mach_task_self(), (vm_address_t)th, tc * sizeof *th);
-				}
-			}
-			kill(vp, SIGKILL);
-		}
-		slog("SweetMTL: perf vt spawn %d pid %d %s status %#x", sr, vp, done ? "exited" : "HUNG (killed after 60 s)", st);
-		FILE *f = fopen("/private/var/tmp/vtprobe.txt", "r");
-		char ln[200]; int nn = 0;
-		while (f && fgets(ln, sizeof ln, f) && nn < 40) { ln[strcspn(ln, "\n")] = 0; sm_late("perf %s", ln); nn++; }
-		if (f) fclose(f);
-		if (!nn) sm_late("perf vt: no output");
-	}
+	/* video (YouTube does not play): VideoToolbox / AVAssetReader / AVPlayer on an H.264 clip, up to 60 s */
+	sm_vtprobe_run("now", 120, -1, -1, false);
 	/* thumbnail run208: module 1 spans x 89..544, y 380..820 of 1125x2436, the Focus module starts at y ~1132 */
 	sm_tour_crop(30, 60, 350, 180, 120);
 	sm_tour_crop(31, 80, 1095, 180, 100);
 	slog("SweetMTL: perf cc drops since boot: many %u room %u type %u instanced %u", sm_drop_many, sm_drop_room, sm_drop_type, sm_drop_inst);
 	sm_drag(540, 2392, 540, 1000, 24); sleep(3);
-	/* web video (user: "YouTube does not play" with Wi-Fi up): `vtprobe web` serves page.html + MP4 + HLS on 127.0.0.1
-	 * only and opens it in Safari; shots 56 (20 s) and 57 (45 s) show the page, its lines are logged as "perf vt: web" */
+	/* web video: page.html + progressive MP4 + HLS on loopback, opened in Safari; shots 56/57 at 20/45 s */
 	if (!access("/usr/local/bin/vtprobe", X_OK) && !access("/usr/local/share/vt/page.html", R_OK) && !getenv("SWEET_NO_WEB")) {
-		unlink("/private/var/tmp/vtprobe.txt");
-		pid_t vp = 0; char *va[] = { "vtprobe", "web", NULL }; extern char **environ;
-		sm_webwin = 1;
-		int sr = posix_spawn(&vp, "/usr/local/bin/vtprobe", NULL, NULL, va, environ);
-		int st = 0, done = 0;
-		for (int i = 0; i < 150 && sr == 0 && !done; i++) {
-			usleep(500000);
-			if (i == 40) sm_tour_shot(56);
-			if (i == 90) sm_tour_shot(57);
-			if (waitpid(vp, &st, WNOHANG) == vp) done = 1;
-		}
-		if (sr == 0 && !done) kill(vp, SIGKILL);
-		sm_webwin = 0;
-		sm_late("webwin totals: draws %u, pf500 textures %u, pf500 binds %u, functions %u, pipelines %u, views %u", sm_ww_draws, sm_ww_yuvtex, sm_ww_yuvbind, sm_ww_fn, sm_ww_pipe, sm_ww_views);
-		sm_late("perf vt web spawn %d pid %d %s status %#x", sr, vp, done ? "exited" : "HUNG (killed after 75 s)", st);
-		FILE *f = fopen("/private/var/tmp/vtprobe.txt", "r");
-		char ln[200]; int nn = 0;
-		while (f && fgets(ln, sizeof ln, f) && nn < 90) { ln[strcspn(ln, "\n")] = 0; sm_late("perf %s", ln); nn++; }
-		if (f) fclose(f);
-		if (!nn) sm_late("perf vt web: no output");
+		sm_vtprobe_run("web", 150, 40, 90, true);
 		sm_drag(540, 2392, 540, 1000, 24); sleep(3);
 	}
 }
@@ -4232,6 +4235,18 @@ static void *sm_watchdog(void *arg)
 			 * sweetlong=1 runs the whole script (Settings, scroll, home, Safari) */
 			static long due; static uint32_t rc; static int stable, longrun = -1;
 			if (longrun < 0) { char ba[1024] = {0}; size_t bl = sizeof(ba) - 1; longrun = sysctlbyname("kern.bootargs", ba, &bl, NULL, 0) == 0 && strstr(ba, "sweetlong=1") ? 1 : 0; }
+			/* boot-arg sweetvt=1 (or now/web): run the decode and/or Safari-video probes after the home shot, with no
+			 * app tour, scripted touches, or reboot to recovery.  Default off; only backboardd drives the probe. */
+			static int vtmode = -1;
+			if (vtmode < 0) {
+				vtmode = 0;
+				char ba[1024] = {0}; size_t bl = sizeof(ba) - 1;
+				if (sysctlbyname("kern.bootargs", ba, &bl, NULL, 0) == 0) {
+					const char *q = strstr(ba, "sweetvt=");
+					if (q && q[8] != '0') vtmode = !strncmp(q + 8, "web", 3) ? 2 : 1;
+				}
+				if (vtmode && !strcmp(getprogname(), "backboardd")) slog("SweetMTL: sweetvt=%d diagnostic after home shot", vtmode);
+			}
 			/* idle = at most 3 commits over the last two 10 s ticks (the lock screen still redraws now and then) */
 			{ static uint32_t h1, h2; stable = (c - h2 <= 3) ? 2 : 0; h2 = h1; h1 = c; (void)rc; }
 			{ static const uint32_t mk[] = { 5, 20, 40, 50, 60 }; static int nmk; struct timespec t2; clock_gettime(CLOCK_MONOTONIC, &t2);
@@ -4257,7 +4272,12 @@ static void *sm_watchdog(void *arg)
 				else if (st == 1) {
 					sm_thumb(tx.bo->cpu, (uint32_t)tx.width, (uint32_t)tx.height, (uint32_t)tx.bytesPerRow, 0x100 | 22);   /* home screen (wallpaper), full rgb565 */
 					static int apps = -1; if (apps < 0) { char ba[1024] = {0}; size_t bl = sizeof(ba) - 1; apps = sysctlbyname("kern.bootargs", ba, &bl, NULL, 0) == 0 && strstr(ba, "sweetapps=1") ? 1 : 0; }
-					if (apps) { sm_app_tour(); step = 5; due = 0; }
+					if (vtmode && !strcmp(getprogname(), "backboardd")) {
+						if (vtmode != 2) sm_vtprobe_run("now", 120, -1, -1, false);
+						if (vtmode != 1) sm_vtprobe_run("web", 150, 40, 90, true);
+						step = 6;   /* no further touches, no reboot to recovery */
+					}
+					else if (apps) { sm_app_tour(); step = 5; due = 0; }
 					else if (longrun) { kern_return_t k = sm_tap(174, 571); slog("SweetMTL: step tap Settings kr=%x", k); sm_describe = 4; } }
 				else if (st == 2) {
 					sm_thumb(tx.bo->cpu, (uint32_t)tx.width, (uint32_t)tx.height, (uint32_t)tx.bytesPerRow, 18);   /* Settings as opened (small) */

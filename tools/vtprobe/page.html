@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>S21 video probe</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; padding: 12px; background: #eef2f7; color: #102030;
+         font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  .row { display: flex; gap: 10px; align-items: flex-start; }
+  .card { flex: 1; min-width: 0; background: white; border-radius: 10px; padding: 10px;
+          box-shadow: 0 1px 3px #0002; }
+  .card h2 { font-size: 16px; margin: 0 0 6px; }
+  video { width: 100%; height: auto; background: #000; border-radius: 6px; }
+  .bar { margin: 10px 0; padding: 8px 10px; border-radius: 8px; background: #102030; color: #fff; }
+  button { font-size: 15px; padding: 6px 10px; margin: 4px 4px 0 0; }
+  #state { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>S21 Safari / video probe</h1>
+<div class="bar" id="state">page: loading</div>
+<div class="row">
+  <div class="card">
+    <h2>Progressive MP4</h2>
+    <video id="mp4" src="test.mp4" autoplay muted playsinline controls preload="auto"></video>
+    <button type="button" onclick="play('mp4')">play MP4</button>
+  </div>
+  <div class="card">
+    <h2>HLS fMP4</h2>
+    <video id="hls" src="stream.m3u8" muted playsinline controls preload="auto"></video>
+    <button type="button" onclick="play('hls')">play HLS</button>
+  </div>
+</div>
+<script>
+function log(s) {
+  var i = new Image();
+  i.src = '/log?m=' + encodeURIComponent(s);
+}
+function say(s) {
+  document.getElementById('state').textContent = s;
+  log(s);
+}
+function play(id) {
+  var v = document.getElementById(id);
+  if (v.paused) { var p = v.play(); if (p && p.catch) p.catch(function(e) { log(id + ':playreject ' + e.name); }); }
+}
+function wire(id) {
+  var v = document.getElementById(id), last = 0;
+  ['loadstart','loadedmetadata','loadeddata','canplay','canplaythrough','play','playing',
+   'stalled','waiting','seeking','seeked','error','ended'].forEach(function(e) {
+    v.addEventListener(e, function() {
+      log(id + ':' + e + ' rs=' + v.readyState + ' t=' + v.currentTime.toFixed(2) +
+          ' ' + v.videoWidth + 'x' + v.videoHeight + ' paused=' + v.paused);
+    });
+  });
+  v.addEventListener('error', function() {
+    var e = v.error;
+    log(id + ':error code=' + (e ? e.code : -1) + ' msg=' + (e ? e.message : '-'));
+  });
+  v.addEventListener('timeupdate', function() {
+    var n = Date.now();
+    if (n - last >= 3000) {
+      last = n;
+      log(id + ':tick ' + v.currentTime.toFixed(2) + '/' + (isFinite(v.duration) ? v.duration.toFixed(2) : 'inf') +
+          ' rate=' + v.playbackRate + ' paused=' + v.paused);
+    }
+  });
+}
+wire('mp4');
+wire('hls');
+say('page: ready ' + innerWidth + 'x' + innerHeight + ' dpr=' + devicePixelRatio);
+setTimeout(function() { play('hls'); }, 7000);
+setTimeout(function() {
+  var a = document.getElementById('mp4'), b = document.getElementById('hls');
+  say('summary mp4=' + a.currentTime.toFixed(2) + '/' + a.readyState +
+      ' hls=' + b.currentTime.toFixed(2) + '/' + b.readyState);
+}, 45000);
+</script>
+</body>
+</html>
