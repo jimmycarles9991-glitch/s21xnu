@@ -780,6 +780,7 @@ cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/openc
 
 - User explicitly asked to rename the accepted root before building the new copy. On 2026-11-29 the host file `/mnt/7FEF-EA6C/ios/build/iosroot-s21-known-good-v33-gputest-no-redbar.img` was renamed to `/mnt/7FEF-EA6C/ios/build/s2116.7.16working.img`, with its `.sha256` renamed and rewritten with the new path. Post-rename `sha256sum -c` PASS and SHA-256 remains `bdbeea3d7b53cea975c096a3bdfb97a140b5442b4934f908000ef0eef8ac819b`. No device action occurred.
 - User then approved the host-only DNS-root build. `/home/tom/Downloads/build-usbnet-dns-root.sh` was updated to use the renamed source; `tools/fix-jindo-red-bar-image.sh` default output was also updated. The new build output remains `/mnt/7FEF-EA6C/ios/build/iosroot-s21-usbnet-dns.img`; it was still absent at this handoff. Assistant has not run the sudo build; push/swap still needs a separate typed `SWAP_FRESH` confirmation.
+- Local validation after cleanup: `bash -n` PASS on the Downloads root script, script SHA-256 `ec15762805dbff92c21fe1b888babe0eb295aed5cf635aff7de0f7b4bcdda227`, accepted-root `sha256sum -c` PASS, DNS image absent as expected, `git diff --check` PASS. Cleanup commit `8238d6d73a1435af73ff24cf95237c16e0ab9310` was pushed to `origin/testing-mesa-port`; untracked `s20/` was not added. This notes-only follow-up records that commit hash.
 
 ## Next move
 
