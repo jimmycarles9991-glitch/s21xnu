@@ -4451,18 +4451,80 @@ static bool sm_is_poster(const char *pn) { return pn && !strcmp(pn, "AegirPoster
 
 /* Which processes get our Metal device. sweetmetal=2: the render server only (app content is composited by
  * backboardd; SpringBoard's own Metal users such as SiriUICore crashed on shaders we cannot translate, run44);
- * sweetmetal=4: every process. */
+ * sweetmetal=3: a narrow allow-list of app/weather/map/chrono clients, leaving the accepted GLES/EAGL UI path
+ * alone; sweetmetal=4: every process. */
+static bool sm_boot_arg_has(const char *ba, const char *arg)
+{
+	size_t n = strlen(arg);
+
+	if (!ba) {
+		return false;
+	}
+	for (const char *p = ba; *p; ) {
+		while (*p == ' ') {
+			p++;
+		}
+		if (!*p) {
+			break;
+		}
+		const char *end = p;
+		while (*end && *end != ' ') {
+			end++;
+		}
+		if ((size_t)(end - p) == n && !strncmp(p, arg, n)) {
+			return true;
+		}
+		p = end;
+	}
+	return false;
+}
+
 static bool sm_process_allowed(void)
 {
 	static int all = -1;
 	if (all < 0) {
 		char ba[1024] = {0}; size_t bl = sizeof(ba) - 1;
 		bool ok = sysctlbyname("kern.bootargs", ba, &bl, NULL, 0) == 0;
-		all = ok && strstr(ba, "sweetmetal=4") ? 2 : ok && strstr(ba, "sweetmetal=2") ? 1 : 0;
+		int mode = 0;
+
+		if (ok) {
+			if (sm_boot_arg_has(ba, "sweetmetal=4")) {
+				mode = 2;
+			} else if (sm_boot_arg_has(ba, "sweetmetal=2")) {
+				mode = 1;
+			} else if (sm_boot_arg_has(ba, "sweetmetal=3")) {
+				mode = 3;
+			}
+		}
+		all = mode;
 	}
 	const char *pn = getprogname();
+	if (!pn) {
+		return false;
+	}
+	if (!strcmp(pn, "malitest")) {
+		return true;
+	}
+	if (all == 2) {
+		return true;
+	}
 	/* PosterBoard: refused, it left the home screen's wallpaper images all zero (opaque black rectangle, runs 128-135) */
-	return pn && (!strcmp(pn, "malitest") || (all >= 1 && (!strcmp(pn, "backboardd") || sm_is_poster(pn) || !strcmp(pn, "PosterBoard"))) || all == 2);
+	if (all == 1 && (!strcmp(pn, "backboardd") || sm_is_poster(pn) || !strcmp(pn, "PosterBoard"))) {
+		return true;
+	}
+	if (all == 3) {
+		static const char *const allow[] = {
+			"Weather", "WeatherWidget", "WeatherPoster", "WeatherIntents",
+			"com.apple.MapKit.SnapshotService", "GeneralMapsWidget",
+			"WorldClockWidget", "FitnessWidget", "chronod"
+		};
+		for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {
+			if (!strcmp(pn, allow[i])) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 static IMP sm_orig_nextDrawable, sm_orig_setPF;

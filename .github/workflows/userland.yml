@@ -1,6 +1,7 @@
 name: userland
 on:
   workflow_dispatch:
+  workflow_call:
 jobs:
   build:
     runs-on: macos-15-intel
