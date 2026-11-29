@@ -1279,7 +1279,8 @@ if inc_extra not in s:
     s = s.replace(inc_anchor, inc_anchor + inc_extra, 1)
 
 decl_anchor = 'extern void s21_plog(const char *line);\n'
-decl = 'int s21usbnet_runtime_install(void);   /* 0150 */\n'
+decl = ('int s21usbnet_runtime_install(void);   /* 0150 */\n'
+        'extern struct vnode *rootvnode;        /* 0150; declared in sys/vnode_internal.h */\n')
 if decl not in s:
     if decl_anchor not in s:
         raise SystemExit('0150: extern anchor missing')
