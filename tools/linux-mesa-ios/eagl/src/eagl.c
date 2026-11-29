@@ -66,7 +66,8 @@
  * fetch_offered), glgroup=0 leaves vibrant layers inside groups as they were (see group_draw_begin()), glprecision=0 leaves the shaders' "lowp" and "mediump" as they are (see all_highp), glenv=NAME=VALUE puts that into the environment for the library to find
  * (its own switches: FD_MESA_DEBUG=sysmem, say), vblur=0 blurs nothing whose radius varies and
  * vblur=2 paints such blurs by their masks instead (see vblur_on), glframes=1 writes a line for
- * every frame (see frame_end()).
+ * every frame (see frame_end()), glscan=1 restores the full per-pixel icon/wallpaper source scan
+ * and its old line (the V33 colour probe does not need it and stays on with glcolorprobe=1/2).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -247,6 +248,7 @@ static int icon_rgb_fix = 1;            /* boot-arg glcolorfix=0 turns off both 
 static int folder_variant_fix = 1;      /* boot-arg glfolder=0 disables the V30 100-200 square-icon variant */
 static int client_rgba_fix = 1;         /* boot-arg glorder=0 restores the V31 byte-order guess */
 static int icon_probe_on = 0;           /* glcolorprobe=1: 180px icons; =2: any size, plus attached-mask bytes */
+static int icon_scan_on;                /* glscan=1: old full per-pixel source scan/log; off by default */
 static unsigned icon_probe_textures, icon_probe_draws_logged;   /* bounded so diagnostics do not stall the UI */
 static int surface_finish = 2;          /* 0=fence flush, 1=glFinish, 2=bounded wait then finish on timeout */
 static int surface_hash_fast = 1;       /* boot-arg glhash=0 restores a full checksum even when the seed moved */
@@ -1118,6 +1120,10 @@ surface_to_texture(struct eagl *e, struct image *image)
 		return;
 	}
 	IOSurfaceRef surface = image->surface;
+
+	if (image->shared) {
+		return;
+	}
 	bool planar = IOSurfaceGetPlaneCount(surface) > 0;
 	size_t row = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, image->plane) : IOSurfaceGetBytesPerRow(surface);
 	unsigned pixel = bytes_a_pixel(image->format, image->type);
@@ -1132,9 +1138,6 @@ surface_to_texture(struct eagl *e, struct image *image)
 	    ((icon_probe_on == 1 && image->width == 180 && image->height == 180) ||
 	     (icon_probe_on >= 2 && image->width > 0 && image->height > 0));
 
-	if (image->shared) {
-		return;
-	}
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
 		say("hakios-gl: an IOSurface cannot be locked\n");
 		return;
@@ -1199,26 +1202,30 @@ surface_to_texture(struct eagl *e, struct image *image)
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
 	if (!image->target && ((image->width == image->height && image->width >= 100 && image->width <= 200) || image->width >= 900)) {
-		/* (Galaxy S7 port) an icon's picture, or one of a wallpaper's size: is there anything in it when it becomes a texture? */
+		/* (Galaxy S7 port) an icon's picture, or one of a wallpaper's size: the old scan asked
+		 * whether anything was in it as it became a texture. Keep the bounded probe budget and
+		 * its centre pixel, but skip the full scan/log unless glscan=1 was asked for. */
 		static unsigned told, told_large;
 
 		if (image->width >= 900 ? told_large++ < 16 : told++ < 40) {
-			size_t lit = 0, opaque = 0;
-
-			for (GLsizei y = 0; y < image->height; y++) {
-				const uint8_t *p = base + row * (size_t)y;
-
-				for (GLsizei x = 0; x < image->width; x++, p += pixel) {
-					lit += (p[0] | p[1] | p[2]) != 0;
-					opaque += pixel == 4 && p[3] != 0;
-				}
-			}
 			const uint8_t *middle = base + row * (size_t)(image->height / 2) + (size_t)(image->width / 2) * pixel;
 
-			say("hakios-gl: icon: texture %u filled from surface %u (seed %u, format %#x/%#x, %zu bytes a row): %zu of %d pixels "
-			    "lit, %zu not clear; the middle %02x %02x %02x %02x\n", image->texture, IOSurfaceGetID(surface),
-			    IOSurfaceGetSeed(surface), image->format, image->type, row, lit, image->width * image->height, opaque,
-			    middle[0], middle[1], middle[2], middle[3]);
+			if (icon_scan_on) {
+				size_t lit = 0, opaque = 0;
+
+				for (GLsizei y = 0; y < image->height; y++) {
+					const uint8_t *p = base + row * (size_t)y;
+
+					for (GLsizei x = 0; x < image->width; x++, p += pixel) {
+						lit += (p[0] | p[1] | p[2]) != 0;
+						opaque += pixel == 4 && p[3] != 0;
+					}
+				}
+				say("hakios-gl: icon: texture %u filled from surface %u (seed %u, format %#x/%#x, %zu bytes a row): %zu of %d pixels "
+				    "lit, %zu not clear; the middle %02x %02x %02x %02x\n", image->texture, IOSurfaceGetID(surface),
+				    IOSurfaceGetSeed(surface), image->format, image->type, row, lit, image->width * image->height, opaque,
+				    middle[0], middle[1], middle[2], middle[3]);
+			}
 			if (probe_now) {
 				uint8_t raw[4] = { 0, 0, 0, 0 }, source[4] = { 0, 0, 0, 0 }, gpu[4] = { 0, 0, 0, 0 };
 
@@ -1621,6 +1628,7 @@ frame_end(struct eagl *e, bool finished)
 	static unsigned unfollowed;
 	uint64_t before, waited, after;
 	unsigned copied = 0, in_place = 0;
+	bool mirror_blit = false;
 
 	clear_now(e);
 	before = now_us();
@@ -1629,11 +1637,14 @@ frame_end(struct eagl *e, bool finished)
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
 			e->images[i].synced_pending = true;
 			in_place++;
-			glFlush();                              /* (also after a glFinish: the copy is new since) */
+			mirror_blit = true;
 		}
 		if (e->images[i].target && e->images[i].drawn && e->images[i].shared) {
 			in_place++;
 		}
+	}
+	if (mirror_blit) {
+		glFlush();                              /* one submission for all mirror blits; the wait/fence below is unchanged */
 	}
 	if (in_place != 0 && !finished && wait_for_frames) {
 		glFinish();             /* the display's driver reads the surface as soon as it is told of it */
@@ -5285,6 +5296,7 @@ install(void)
 		icon_rgb_fix = strstr(arguments, "glcolorfix=0") == NULL;
 		folder_variant_fix = strstr(arguments, "glfolder=0") == NULL;
 		client_rgba_fix = strstr(arguments, "glorder=0") == NULL;
+		icon_scan_on = strstr(arguments, "glscan=1") != NULL;
 		if ((argument = strstr(arguments, "glcolorprobe=")) != NULL) {
 			icon_probe_on = (int)strtoul(argument + 13, NULL, 10);
 		}
@@ -5312,8 +5324,8 @@ install(void)
 		frame_lines = strstr(arguments, "glframes=1") != NULL;
 		swizzle_identity = strstr(arguments, "glswizzle=1") != NULL;
 		say("hakios-gl: V33 diagnostics: glshaders=%d glcensus=%d glframes=%d glcolorfix=%d glfolder=%d glorder=%d "
-		    "glcolorprobe=%d glfinish=%d glhashfast=%d glswizzle=%d\n", all_shaders, census_on, frame_lines, icon_rgb_fix,
-		    folder_variant_fix, client_rgba_fix, icon_probe_on, surface_finish, surface_hash_fast, swizzle_identity);
+		    "glcolorprobe=%d glscan=%d glfinish=%d glhashfast=%d glswizzle=%d\n", all_shaders, census_on, frame_lines, icon_rgb_fix,
+		    folder_variant_fix, client_rgba_fix, icon_probe_on, icon_scan_on, surface_finish, surface_hash_fast, swizzle_identity);
 		latency_lines = strstr(arguments, "touch_lat=1") != NULL;
 		if ((argument = strstr(arguments, "glslow=")) != NULL) {
 			slow_calls_us = strtoull(argument + 7, NULL, 10);
