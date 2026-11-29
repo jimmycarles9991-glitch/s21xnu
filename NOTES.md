@@ -922,6 +922,7 @@ cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/openc
 - User explicitly approved one userland-only CI run. `gh workflow run userland.yml --ref testing-mesa-port -f combined=false` started run `46260133909` (https://github.com/jimmycarles9991-glitch/s21xnu/actions/runs/46260133909) on head `ad2dc09`; `build` **passed in 53s**, `mesa`/`xnu` were skipped. Assistant ran no device, sniffer, DHCP, SSH, push, swap, kexec or boot command.
 - Artifact `/home/tom/.cache/s21xnu-ci-46260133909/s21usbnet`: 70,528 bytes, Mach-O 64-bit arm64, SHA-256 `d86a4acacc1a02e8e86391ed9ce72b683a213057f10a2478c1c047161f950e00`. Strings include `s21global`, both diagnostic lines, `State:/Network/Global/IPv4` and `PrimaryService`. CI `codesign -d --entitlements -` again printed all three required keys true: `SCDynamicStore-write-access`, `SCPreferences-write-access`, `platform-application`.
 - `xnu/patches/0150-s21usbnet-install.sh` `B64`/`WANT` were regenerated from that verified binary with `tools/update-s21usbnet-blob.py`; `--check` PASS, `bash -n` PASS, `git diff --check` PASS, and the generated C payload passed stubbed `clang -target arm64-apple-darwin22 -fsyntax-only -Wall -Wextra -w` (old embedded hash `0399517c...a011f` is now replaced by `d86a4aca...950e00`). No XNU CI, Mesa CI, image build, deploy, push, swap or boot has been approved or run for this reachability candidate.
+- These two steps are committed/pushed as `3d5f153` (embedded blob) and `1de0b87` (handoff).
 
 ## Next move
 
