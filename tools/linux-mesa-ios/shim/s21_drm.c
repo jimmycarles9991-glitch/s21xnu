@@ -1302,9 +1302,17 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
       return 0;
    }
 
+   if (request == DRM_IOCTL_PANFROST_MADVISE) {
+      struct drm_panfrost_madvise *m = arg;
+      /* Mesa treats retained=0 from WILLNEED as a failed BO-cache refill and
+       * frees the cached BO instead of reusing it. SUBMIT is synchronous here,
+       * so every backed BO is still retained. */
+      m->retained = 1;
+      return 0;
+   }
+
    if (request == DRM_IOCTL_PANFROST_WAIT_BO ||
        request == DRM_IOCTL_PANFROST_SYNC_BO ||
-       request == DRM_IOCTL_PANFROST_MADVISE ||
        request == DRM_IOCTL_PANFROST_JM_CTX_CREATE ||
        request == DRM_IOCTL_PANFROST_JM_CTX_DESTROY)
       return 0;   /* SUBMIT is synchronous, all other selectors are optional */

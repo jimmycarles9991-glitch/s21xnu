@@ -46,6 +46,19 @@ test_params(int fd)
    assert(errno == EINVAL);
 }
 
+/* Mesa rejects a BO-cache refill when a WILLNEED MADVISE leaves retained=0. */
+static void
+test_madvise_retained(int fd)
+{
+   struct drm_panfrost_madvise m = {
+      .handle = 1,
+      .madv = PANFROST_MADV_WILLNEED,
+      .retained = 0,
+   };
+   assert(drmIoctl(fd, DRM_IOCTL_PANFROST_MADVISE, &m) == 0);
+   assert(m.retained == 1);
+}
+
 static uint32_t
 create_bo(int fd, uint32_t size, uint32_t flags, uint64_t *gpu_va)
 {
@@ -461,6 +474,7 @@ main(void)
    assert(s21_host_opens() == 1);
 
    test_params(fd);
+   test_madvise_retained(fd);
    test_small_bo_submit_and_map(fd);
    test_small_bo_16k_alignment(fd);
    test_va_table_growth(fd);
