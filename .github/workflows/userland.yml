@@ -19,11 +19,19 @@ jobs:
           mkdir -p out
           for f in userland/*.c; do
             n=$(basename "$f" .c)
+            [ "$n" = s21usbnet ] && continue
             xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -fblocks -framework IOKit \
               -I$G -I$M/src/panfrost/lib -I$M/src/panfrost -I$M/include -I$M/src -I$M/src/panfrost/include -I$M/src/compiler \
               "$f" -o "out/$n"
             codesign -f -s - "out/$n"
           done
+          # s21usbnet needs SystemConfiguration and the SCDynamicStore write
+          # entitlement; build and sign it separately from the generic tools.
+          xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall \
+            -framework CoreFoundation -framework SystemConfiguration \
+            userland/s21usbnet.c -o out/s21usbnet
+          codesign -f -s - --entitlements userland/s21usbnet.entitlements out/s21usbnet
+          codesign -d --entitlements - out/s21usbnet
           for f in userland/*.m; do
             n=$(basename "$f" .m)
             xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -fobjc-arc \
