@@ -32,9 +32,12 @@ s += r'''
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 
@@ -186,6 +189,71 @@ s21_usbnet_publish(IOService *service, IOService *provider, const char *name)
 	return service;
 }
 
+/* configd's PreferencesMonitor treats a built-in interface with
+ * HiddenConfiguration and NetworkConfigurationOverrides as an Apple
+ * pre-configured service (anonbeat1 0092 / Bergamota 0110). Build those
+ * properties before registerService() so it creates the en1 service itself:
+ * manual IPv4, router, and the host DNS relay with public fallbacks.
+ */
+static OSArray *
+s21_usbnet_strings(const char *first, const char *second, const char *third)
+{
+	OSArray *array = OSArray::withCapacity(3);
+	const char *items[3] = { first, second, third };
+
+	if (array == NULL) {
+		return NULL;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		if (items[i] == NULL) {
+			continue;
+		}
+		OSString *value = OSString::withCString(items[i]);
+		if (value == NULL) {
+			array->release();
+			return NULL;
+		}
+		array->setObject(value);
+		value->release();
+	}
+	return array;
+}
+
+static void
+s21_usbnet_set_overrides(IOService *interface)
+{
+	OSDictionary *overrides = OSDictionary::withCapacity(2);
+	OSDictionary *ipv4 = OSDictionary::withCapacity(4);
+	OSDictionary *dns = OSDictionary::withCapacity(1);
+	OSArray *addresses = s21_usbnet_strings("192.168.7.2", NULL, NULL);
+	OSArray *masks = s21_usbnet_strings("255.255.255.0", NULL, NULL);
+	OSArray *servers = s21_usbnet_strings("192.168.7.1", "1.1.1.1", "8.8.8.8");
+	OSString *method = OSString::withCString("Manual");
+	OSString *router = OSString::withCString("192.168.7.1");
+
+	if (overrides != NULL && ipv4 != NULL && dns != NULL && addresses != NULL &&
+	    masks != NULL && servers != NULL && method != NULL && router != NULL) {
+		ipv4->setObject("ConfigMethod", method);
+		ipv4->setObject("Addresses", addresses);
+		ipv4->setObject("SubnetMasks", masks);
+		ipv4->setObject("Router", router);
+		dns->setObject("ServerAddresses", servers);
+		overrides->setObject("IPv4", ipv4);
+		overrides->setObject("DNS", dns);
+		interface->setProperty("NetworkConfigurationOverrides", overrides);
+	} else {
+		IOLog("S21 USBNET IOKit: could not build NetworkConfigurationOverrides\n");
+	}
+	OSSafeReleaseNULL(overrides);
+	OSSafeReleaseNULL(ipv4);
+	OSSafeReleaseNULL(dns);
+	OSSafeReleaseNULL(addresses);
+	OSSafeReleaseNULL(masks);
+	OSSafeReleaseNULL(servers);
+	OSSafeReleaseNULL(method);
+	OSSafeReleaseNULL(router);
+}
+
 /* This kernel is built with the macOS SDK's NO_KEXTD, so StartIOKitMatching()
  * holds a busy count until kernelmanagerd checks in. iOS has no such daemon;
  * without this call the registry never goes quiet and configd's interface
@@ -255,6 +323,7 @@ sweet_s21_usbnet_iokit_start(void)
 		mac->release();
 	}
 	controller->setProperty("IOBuiltin", true);
+	controller->setProperty("SelfNamed", true);
 	controller_service = s21_usbnet_publish(controller, platform, "AppleUSBECMData");
 	if (controller_service == NULL) {
 		interface->release();
@@ -275,10 +344,12 @@ sweet_s21_usbnet_iokit_start(void)
 	}
 	interface->setProperty("IOBuiltin", true);
 	interface->setProperty("IOPrimaryInterface", true);
+	interface->setProperty("HiddenConfiguration", true);
+	s21_usbnet_set_overrides(interface);
 	if (s21_usbnet_publish(interface, controller_service, "S21USBEthernetInterface") == NULL) {
 		IOLog("S21 USBNET IOKit: en1 was not published\n");
 	} else {
-		IOLog("S21 USBNET IOKit: en1 published (Ethernet over USB, 02:00:5e:77:ee:02)\n");
+		IOLog("S21 USBNET IOKit: en1 published (Ethernet over USB, 02:00:5e:77:ee:02, pre-configured)\n");
 	}
 	controller_service->release();
 	return 0;
