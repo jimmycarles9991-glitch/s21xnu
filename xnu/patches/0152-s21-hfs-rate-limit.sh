@@ -61,7 +61,7 @@ helpers = "\n".join([
     "",
     "\t\tif (PE_parse_boot_argn(\"s21hfsrate\", &arg, sizeof(arg)) && arg != 0)",
     "\t\t\targ = 1;",
-    "\t\tif (OSAtomicCompareAndSwap32(-1, arg, &sweet_hfs_rate_on))",
+    "\t\tif (OSCompareAndSwap((UInt32)-1, (UInt32)arg, &sweet_hfs_rate_on))",
     "\t\t\ton = arg;",
     "\t\telse",
     "\t\t\ton = (int)sweet_hfs_rate_on;",
