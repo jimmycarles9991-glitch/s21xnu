@@ -14,7 +14,7 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 SRC=${SRC:-/mnt/7FEF-EA6C/ios/build/iosroot-s21-known-good-v33-gputest.img}
-OUT=${OUT:-/mnt/7FEF-EA6C/ios/build/iosroot-s21-known-good-v33-gputest-no-redbar.img}
+OUT=${OUT:-/mnt/7FEF-EA6C/ios/build/s2116.7.16working.img}
 MNT=${MNT:-/mnt/iosroot-jindo-fix}
 REPO=${REPO:-/home/tom/s21xnu-linux-mesa}
 TMPROOT=${TMPROOT:-/tmp/opencode}
