@@ -4235,8 +4235,8 @@ static void *sm_watchdog(void *arg)
 			 * sweetlong=1 runs the whole script (Settings, scroll, home, Safari) */
 			static long due; static uint32_t rc; static int stable, longrun = -1;
 			if (longrun < 0) { char ba[1024] = {0}; size_t bl = sizeof(ba) - 1; longrun = sysctlbyname("kern.bootargs", ba, &bl, NULL, 0) == 0 && strstr(ba, "sweetlong=1") ? 1 : 0; }
-			/* boot-arg sweetvt=1 (or now/web): run the decode and/or Safari-video probes after the home shot, with no
-			 * app tour, scripted touches, or reboot to recovery.  Default off; only backboardd drives the probe. */
+			/* boot-arg sweetvt=1 (or now/web): run the decode and/or Safari-video probes from uptime, independent of
+			 * sweetstay=1 and the step script.  No app tour, scripted touches or reboot.  Default off, backboardd only. */
 			static int vtmode = -1;
 			if (vtmode < 0) {
 				vtmode = 0;
@@ -4245,8 +4245,9 @@ static void *sm_watchdog(void *arg)
 					const char *q = strstr(ba, "sweetvt=");
 					if (q && q[8] != '0') vtmode = !strncmp(q + 8, "web", 3) ? 2 : 1;
 				}
-				if (vtmode && !strcmp(getprogname(), "backboardd")) slog("SweetMTL: sweetvt=%d diagnostic after home shot", vtmode);
+				if (vtmode && !strcmp(getprogname(), "backboardd")) slog("SweetMTL: sweetvt=%d diagnostic from uptime", vtmode);
 			}
+			static int vt_done;
 			/* idle = at most 3 commits over the last two 10 s ticks (the lock screen still redraws now and then) */
 			{ static uint32_t h1, h2; stable = (c - h2 <= 3) ? 2 : 0; h2 = h1; h1 = c; (void)rc; }
 			{ static const uint32_t mk[] = { 5, 20, 40, 50, 60 }; static int nmk; struct timespec t2; clock_gettime(CLOCK_MONOTONIC, &t2);
@@ -4258,6 +4259,14 @@ static void *sm_watchdog(void *arg)
 			/* boot-arg sweetstay=1: interactive use, no scripted touches and no reboot to recovery */
 			static int stay = -1; if (stay < 0) { char ba[1024] = {0}; size_t bl = sizeof(ba) - 1; stay = sysctlbyname("kern.bootargs", ba, &bl, NULL, 0) == 0 && strstr(ba, "sweetstay=1") ? 1 : 0; }
 			if (stay) step = 6;
+			/* The standard boot wrapper sets sweetstay=1, so the step script above never runs.  Drive sweetvt from
+			 * uptime instead once there is a live CoreAnimation target; no touches and no reboot to recovery. */
+			if (vtmode && !vt_done && !strcmp(getprogname(), "backboardd") && tg && c >= 50 && ts.tv_sec >= 180) {
+				vt_done = 1;
+				slog("SweetMTL: sweetvt=%d start at %lds commits=%u", vtmode, (long)ts.tv_sec, c);
+				if (vtmode != 2) sm_vtprobe_run("now", 120, -1, -1, false);
+				if (vtmode != 1) sm_vtprobe_run("web", 150, 40, 90, true);
+			}
 			/* boot-arg sweetminunlock=<s>: do not unlock before that uptime (late-loading UI test) */
 			static long minul = -1; if (minul < 0) { char ba[1024] = {0}; size_t bl = sizeof(ba) - 1; minul = 0; if (sysctlbyname("kern.bootargs", ba, &bl, NULL, 0) == 0) { const char *q = strstr(ba, "sweetminunlock="); if (q) minul = atol(q + 15); } }
 			bool fire = step == 0 ? (((c >= 50 && stable >= 2) && ts.tv_sec >= minul) || ts.tv_sec >= 1000) : ts.tv_sec >= due;
@@ -4272,12 +4281,7 @@ static void *sm_watchdog(void *arg)
 				else if (st == 1) {
 					sm_thumb(tx.bo->cpu, (uint32_t)tx.width, (uint32_t)tx.height, (uint32_t)tx.bytesPerRow, 0x100 | 22);   /* home screen (wallpaper), full rgb565 */
 					static int apps = -1; if (apps < 0) { char ba[1024] = {0}; size_t bl = sizeof(ba) - 1; apps = sysctlbyname("kern.bootargs", ba, &bl, NULL, 0) == 0 && strstr(ba, "sweetapps=1") ? 1 : 0; }
-					if (vtmode && !strcmp(getprogname(), "backboardd")) {
-						if (vtmode != 2) sm_vtprobe_run("now", 120, -1, -1, false);
-						if (vtmode != 1) sm_vtprobe_run("web", 150, 40, 90, true);
-						step = 6;   /* no further touches, no reboot to recovery */
-					}
-					else if (apps) { sm_app_tour(); step = 5; due = 0; }
+					if (apps) { sm_app_tour(); step = 5; due = 0; }
 					else if (longrun) { kern_return_t k = sm_tap(174, 571); slog("SweetMTL: step tap Settings kr=%x", k); sm_describe = 4; } }
 				else if (st == 2) {
 					sm_thumb(tx.bo->cpu, (uint32_t)tx.width, (uint32_t)tx.height, (uint32_t)tx.bytesPerRow, 18);   /* Settings as opened (small) */
