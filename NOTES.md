@@ -1073,7 +1073,7 @@ grep -n '0x505\|0x506\|glReadPixels' LOG
 
 ## Gated combined candidate (2026-11-29, source only)
 
-- Source commit `3d578e6` is pushed on `testing-mesa-port`. This implements the user's request for one userland build plus one XNU build with boot-arg gates, so later boots can toggle fixes without rebuilding. **No CI run, image build, push, swap, sniffer, SSH, kexec or boot has been approved or run for this candidate.**
+- Source commits `3d578e6` and `fee19b2` are pushed on `testing-mesa-port`. This implements the user's request for one userland build plus one XNU build with boot-arg gates, so later boots can toggle fixes without rebuilding. The user explicitly approved the combined CI run on 2026-11-29; run ID `46276778229` was started with `gh workflow run userland.yml --ref testing-mesa-port -f combined=true`. No image build, push, swap, sniffer, SSH, kexec or boot has been approved or run for this candidate yet.
 - Userland gates and defaults:
   - `s21madvise=0` disables the `PANFROST_MADVISE retained=1` fix; **default is on** (`retained=1`). Host override `S21_MADVISE=0` uses the old ABI answer. Boot with no new arg therefore tests MADVISE alone.
   - `s21glerr=N` stops per-call `glGetError()` after frame `N`; **default 600** is the old long-warmup behaviour, `s21glerr=120` enables the staged short cutoff, `s21glerr=0` never stops.
