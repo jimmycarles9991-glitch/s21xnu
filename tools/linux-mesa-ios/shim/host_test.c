@@ -46,7 +46,8 @@ test_params(int fd)
    assert(errno == EINVAL);
 }
 
-/* Mesa rejects a BO-cache refill when a WILLNEED MADVISE leaves retained=0. */
+/* Mesa rejects a BO-cache refill when a WILLNEED MADVISE leaves retained=0.
+ * The default is the fixed path; S21_MADVISE=0 restores the old ABI answer. */
 static void
 test_madvise_retained(int fd)
 {

@@ -122,6 +122,7 @@ static struct {
    int sync_fd[S21_MAX_BO];   /* fd -> syncobj handle + 1, 0 = unused */
    int prime_fd[S21_MAX_BO];  /* BO handle - 1 -> synthetic dma-buf fd, 0 = unused */
    bool no_pair;              /* S21_NO_PAIR=1 keeps the old two-submit path */
+   bool madvise_retain;       /* s21madvise=0 restores old MADVISE behaviour (default: retained=1) */
    bool verbose;              /* drmdiag=1: V29-style hot logs plus selector-12 timings */
    bool stats_logged;
    struct s21_pending_submit pending;
@@ -198,6 +199,9 @@ read_config_locked(void)
    env = getenv("S21_NO_PAIR");
    C.no_pair = bootarg_uint(args, "S21_NO_PAIR") != 0 ||
                (env != NULL && env[0] == '1');
+   env = getenv("S21_MADVISE");
+   C.madvise_retain = strstr(args, "s21madvise=0") == NULL &&
+                      !(env != NULL && env[0] == '0');
 }
 
 enum {
@@ -673,6 +677,8 @@ s21_drm_open(void)
       C.up = true;
       s21_iokit_log(C.no_pair ? "S21DRM: pair batching disabled by S21_NO_PAIR"
                               : "S21DRM: pair batching enabled");
+      s21_iokit_log(C.madvise_retain ? "S21DRM: S21OPT madvise=1 (retained BO cache)"
+                                     : "S21DRM: S21OPT madvise=0 (old MADVISE path)");
       if (C.verbose)
          s21_iokit_log("S21DRM: drmdiag=1 hot logging enabled");
    }
@@ -1306,8 +1312,10 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
       struct drm_panfrost_madvise *m = arg;
       /* Mesa treats retained=0 from WILLNEED as a failed BO-cache refill and
        * frees the cached BO instead of reusing it. SUBMIT is synchronous here,
-       * so every backed BO is still retained. */
-      m->retained = 1;
+       * so every backed BO is still retained. s21madvise=0 keeps the old path
+       * for an A/B boot without another rebuild. */
+      if (C.madvise_retain)
+         m->retained = 1;
       return 0;
    }
 

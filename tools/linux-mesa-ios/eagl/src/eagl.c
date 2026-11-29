@@ -253,6 +253,7 @@ static unsigned icon_probe_textures, icon_probe_draws_logged;   /* bounded so di
 static int surface_finish = 2;          /* 0=fence flush, 1=glFinish, 2=bounded wait then finish on timeout */
 static int surface_hash_fast = 1;       /* boot-arg glhash=0 restores a full checksum even when the seed moved */
 static int swizzle_identity = 0;        /* boot-arg glswizzle=1: identity swizzle on EAGL-owned textures */
+static unsigned glerror_stop_frame = 600; /* s21glerr=N: stop per-call glGetError() after frame N; 0 keeps it on */
 static unsigned group_covered, group_laid, group_flattened;    /* (glframes=1) this frame's */
 
 /* A texture that stands for an IOSurface. */
@@ -1741,10 +1742,10 @@ frame_end(struct eagl *e, bool finished)
 		summary(e);
 	}
 	census_report();
-	/* Stop per-call glGetError() after early warmup. The accepted logs show no
-	 * EAGL slot errors after the first frames; keeping this on to frame 600
-	 * only adds GL calls and serial log risk during the busiest startup. */
-	if (e->frames == 120 && e->errors == 0) {
+	/* Stop per-call glGetError() after early warmup only when s21glerr=N was
+	 * supplied. The default 600 keeps the accepted long-warmup behaviour, so
+	 * this can be A/B-tested in the same image without another rebuild. */
+	if (glerror_stop_frame != 0 && e->frames == glerror_stop_frame && e->errors == 0) {
 		check_errors = 0;
 	}
 	e->last_draws = e->draws;
@@ -5326,9 +5327,16 @@ install(void)
 		census_on = strstr(arguments, "glcensus=1") != NULL;
 		frame_lines = strstr(arguments, "glframes=1") != NULL;
 		swizzle_identity = strstr(arguments, "glswizzle=1") != NULL;
+		glerror_stop_frame = 600;
+		if ((argument = strstr(arguments, "s21glerr=")) != NULL) {
+			glerror_stop_frame = (unsigned)strtoul(argument + 9, NULL, 10);
+		}
 		say("hakios-gl: V33 diagnostics: glshaders=%d glcensus=%d glframes=%d glcolorfix=%d glfolder=%d glorder=%d "
 		    "glcolorprobe=%d glscan=%d glfinish=%d glhashfast=%d glswizzle=%d\n", all_shaders, census_on, frame_lines, icon_rgb_fix,
 		    folder_variant_fix, client_rgba_fix, icon_probe_on, icon_scan_on, surface_finish, surface_hash_fast, swizzle_identity);
+		say("S21OPT: userland madvise=%d glerrstop=%u hfsratearg=%d\n",
+		    strstr(arguments, "s21madvise=0") == NULL, glerror_stop_frame,
+		    strstr(arguments, "s21hfsrate=1") != NULL);
 		latency_lines = strstr(arguments, "touch_lat=1") != NULL;
 		if ((argument = strstr(arguments, "glslow=")) != NULL) {
 			slow_calls_us = strtoull(argument + 7, NULL, 10);
