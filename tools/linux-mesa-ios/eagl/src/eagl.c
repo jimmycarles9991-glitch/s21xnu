@@ -1741,7 +1741,10 @@ frame_end(struct eagl *e, bool finished)
 		summary(e);
 	}
 	census_report();
-	if (e->frames == 600 && e->errors == 0) {
+	/* Stop per-call glGetError() after early warmup. The accepted logs show no
+	 * EAGL slot errors after the first frames; keeping this on to frame 600
+	 * only adds GL calls and serial log risk during the busiest startup. */
+	if (e->frames == 120 && e->errors == 0) {
 		check_errors = 0;
 	}
 	e->last_draws = e->draws;
