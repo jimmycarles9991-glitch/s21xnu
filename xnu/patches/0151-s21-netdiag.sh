@@ -101,9 +101,9 @@ s21_cputop_diag_on(void)
 \t\t\t\tif (d_pct >= 200) {
 \t\t\t\t\tchar kn[180];
 \t\t\t\t\tint knlen = snprintf(kn, sizeof(kn),
-\t\t\t\t\t    "dvfs kernel_task: %llu%% %llums in %llus total %u%%",
+\t\t\t\t\t    "dvfs kernel_task: %llu%% %llums in %llus",
 \t\t\t\t\t    (unsigned long long)d_pct, (unsigned long long)(d_ns / 1000000ULL),
-\t\t\t\t\t    (unsigned long long)(win_ns / 1000000000ULL), tot_pct);
+\t\t\t\t\t    (unsigned long long)(win_ns / 1000000000ULL));
 \t\t\t\t\tif (knlen > 0 && knlen < (int)sizeof(kn)) {
 \t\t\t\t\t\tsweet_mali_log_str(kn);
 \t\t\t\t\t\tct_lines++;
