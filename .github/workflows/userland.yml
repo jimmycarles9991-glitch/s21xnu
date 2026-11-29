@@ -1,6 +1,11 @@
 name: userland
 on:
   workflow_dispatch:
+    inputs:
+      combined:
+        description: In this one run also build XNU and verify Mesa (2026-11-29 combined candidate)
+        type: string
+        default: "false"
   workflow_call:
 jobs:
   build:
@@ -55,3 +60,21 @@ jobs:
         with:
           name: ios-tools
           path: out/
+
+  # One workflow_dispatch run can build all three artifact sets from this ref.
+  # `gh workflow run userland.yml --ref testing-mesa-port -f combined=true`.
+  # The default dispatch stays userland-only.
+  xnu:
+    if: ${{ inputs.combined == 'true' }}
+    uses: ./.github/workflows/xnu.yml
+    with:
+      macos_version: "13.5"
+      kernel_config: "DEVELOPMENT"
+      machine_config: "SWEET"
+      keep_going: "true"
+
+  mesa:
+    if: ${{ inputs.combined == 'true' }}
+    uses: ./.github/workflows/linux-mesa-ios.yml
+    with:
+      build_probe_app: "false"
