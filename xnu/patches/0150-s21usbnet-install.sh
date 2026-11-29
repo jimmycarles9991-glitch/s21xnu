@@ -6,12 +6,15 @@
 #
 # Gate: s21usb=3/4 (USB Ethernet gadget) and s21usbnet!=0. The original binary
 # is saved once as /usr/bin/s21-gpu-test.s21usbnet.bak before the first install.
+# The installer must run before bsd_utaskbootstrap()/launchd execs the job; the
+# copy in sweet_mali_boot() remains as a later proof/idempotence log.
 # Re-running is idempotent: the target is only rewritten when its FNV-1a does
 # not match the embedded payload.
 set -euo pipefail
 
 [[ "${MACHINE_CONFIG:-}" == SWEET ]] || exit 0
 [[ -f bsd/dev/sweet_mali.c ]] || exit 1
+[[ -f bsd/kern/bsd_init.c ]] || exit 1
 
 python3 - <<'PY'
 import base64
@@ -1263,35 +1266,10 @@ got = hashlib.sha256(blob).hexdigest()
 if got != WANT:
     raise SystemExit('0150: embedded s21usbnet hash mismatch: %s' % got)
 
+MARKER_INIT = MARKER + ' early'
 p = 'bsd/dev/sweet_mali.c'
 s = open(p).read()
-if MARKER in s:
-    raise SystemExit(0)
-
-inc_anchor = '#include <sys/param.h>\n'
-inc_extra = ('#include <sys/errno.h>\n'
-             '#include <sys/fcntl.h>\n'
-             '#include <sys/vnode.h>\n'
-             '#include <kern/kalloc.h>\n')
-if inc_extra not in s:
-    if inc_anchor not in s:
-        raise SystemExit('0150: sweet_mali.c include anchor missing')
-    s = s.replace(inc_anchor, inc_anchor + inc_extra, 1)
-
-decl_anchor = 'extern void s21_plog(const char *line);\n'
-decl = ('int s21usbnet_runtime_install(void);   /* 0150 */\n'
-        'extern struct vnode *rootvnode;        /* 0150; declared in sys/vnode_internal.h */\n')
-if decl not in s:
-    if decl_anchor not in s:
-        raise SystemExit('0150: extern anchor missing')
-    s = s.replace(decl_anchor, decl_anchor + decl, 1)
-
-call_anchor = '\t(void)sweet_s21_usbnet_iokit_start();  /* configd-visible en1 over USB (0149), s21usb=3/4 */\n'
-call = '\t(void)s21usbnet_runtime_install();  /* 0150: entitled en1 publisher in gputest slot */\n'
-if call not in s:
-    if call_anchor not in s:
-        raise SystemExit('0150: USB IOKit call anchor missing')
-    s = s.replace(call_anchor, call_anchor + call, 1)
+mali_done = MARKER in s
 
 rows = []
 for i in range(0, len(blob), 16):
@@ -1444,12 +1422,70 @@ s21usbnet_runtime_install(void)
 }
 """
 
-end_anchor = '#endif /* ARM64_BOARD_CONFIG_SWEET */'
-if end_anchor not in s:
-    raise SystemExit('0150: final guard anchor missing')
-s = s.replace(end_anchor, code + '\n' + end_anchor, 1)
-open(p, 'w').write(s)
-print('0150: embedded %d-byte s21usbnet (%s) into sweet_mali.c' % (len(blob), got))
+if not mali_done:
+ inc_anchor = '#include <sys/param.h>\n'
+ inc_extra = ('#include <sys/errno.h>\n'
+              '#include <sys/fcntl.h>\n'
+              '#include <sys/vnode.h>\n'
+              '#include <kern/kalloc.h>\n')
+ if inc_extra not in s:
+     if inc_anchor not in s:
+         raise SystemExit('0150: sweet_mali.c include anchor missing')
+     s = s.replace(inc_anchor, inc_anchor + inc_extra, 1)
+
+ decl_anchor = 'extern void s21_plog(const char *line);\n'
+ decl = ('int s21usbnet_runtime_install(void);   /* 0150 */\n'
+         'extern struct vnode *rootvnode;        /* 0150; declared in sys/vnode_internal.h */\n')
+ if decl not in s:
+     if decl_anchor not in s:
+         raise SystemExit('0150: extern anchor missing')
+     s = s.replace(decl_anchor, decl_anchor + decl, 1)
+
+ call_anchor = '\t(void)sweet_s21_usbnet_iokit_start();  /* configd-visible en1 over USB (0149), s21usb=3/4 */\n'
+ call = '\t(void)s21usbnet_runtime_install();  /* 0150: entitled en1 publisher in gputest slot */\n'
+ if call not in s:
+     if call_anchor not in s:
+         raise SystemExit('0150: USB IOKit call anchor missing')
+     s = s.replace(call_anchor, call_anchor + call, 1)
+
+
+ end_anchor = '#endif /* ARM64_BOARD_CONFIG_SWEET */'
+ if end_anchor not in s:
+     raise SystemExit('0150: final guard anchor missing')
+ s = s.replace(end_anchor, code + '\n' + end_anchor, 1)
+ open(p, 'w').write(s)
+ print('0150: embedded %d-byte s21usbnet (%s) into sweet_mali.c' % (len(blob), got))
+else:
+ print('0150: sweet_mali.c already patched')
+
+
+
+
+pi = 'bsd/kern/bsd_init.c'
+t = open(pi).read()
+if MARKER_INIT not in t:
+ ext_anchor = 'extern int      (*mountroot)(void);\n'
+ ext = ('#if defined(ARM64_BOARD_CONFIG_SWEET)\n'
+        'extern int s21usbnet_runtime_install(void);  /* 0150 */\n'
+        '#endif\n')
+ if ext not in t:
+     if ext_anchor not in t:
+         raise SystemExit('0150: bsd_init.c extern anchor missing')
+     t = t.replace(ext_anchor, ext_anchor + ext, 1)
+ call_anchor = '\tbsd_init_kprintf("calling bsd_utaskbootstrap\\n");\n'
+ call = ('#if defined(ARM64_BOARD_CONFIG_SWEET)\n'
+         '\t/* 0150-s21usbnet-install early: before launchd bootstrap */\n'
+         '\t(void)s21usbnet_runtime_install();\n'
+         '#endif\n'
+         '\n' + call_anchor)
+ if call not in t:
+     if call_anchor not in t:
+         raise SystemExit('0150: bsd_init.c bootstrap anchor missing')
+     t = t.replace(call_anchor, call, 1)
+ open(pi, 'w').write(t)
+ print('0150: early installer hook added to bsd_init.c')
+else:
+ print('0150: bsd_init.c already patched')
 PY
 
 echo "0150: runtime publisher installer staged"
