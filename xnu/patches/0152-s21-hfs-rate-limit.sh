@@ -1,7 +1,9 @@
 #!/bin/bash
 # dxb runs patches/*.sh from the XNU source root before applying *.patch.
-# S21: boot-arg-gated HFS runtime-corruption log/mark storm reduction.
+# S21: boot-arg-gated HFS runtime-corruption handling on sweet.
 # s21hfsrate=1 keeps the first 8 and every 64th message per site.
+# s21hfslink=1 clears invalid B-tree node links instead of panicking on writeback;
+# the corruption is still logged and still forces fsck on next mount.
 set -e
 
 python3 - <<'PY'
@@ -22,10 +24,11 @@ def sub_once(text, pattern, repl, flags=0):
     return text
 
 decls = (
-    "\n/* S21: boot-arg-gated runtime-corruption logging (s21hfsrate=1). */\n"
+    "\n/* S21: boot-arg-gated runtime-corruption handling (sweet only). */\n"
     "int sweet_hfs_rate_enabled(void);\n"
     "int sweet_hfs_bt_note(void);\n"
     "int sweet_hfs_mark_note(void);\n"
+    "int sweet_hfs_link_sanitize_enabled(void);\n"
 )
 pattern = (
     r"(int  hfs_swap_BTNode \(BlockDescriptor \*src, vnode_t vp, "
@@ -50,6 +53,8 @@ helpers = "\n".join([
     "static volatile SInt32 sweet_hfs_mark_notes;",
     "static volatile SInt32 sweet_hfs_rate_announced;",
     "static volatile SInt32 sweet_hfs_rate_on = -1;",
+    "static volatile SInt32 sweet_hfs_link_announced;",
+    "static volatile SInt32 sweet_hfs_link_on = -1;",
     "",
     "int",
     "sweet_hfs_rate_enabled(void)",
@@ -92,10 +97,31 @@ helpers = "\n".join([
     "\tn = OSIncrementAtomic(&sweet_hfs_mark_notes);",
     "\treturn n <= 8 || (n % 64) == 0;",
     "}",
+    "",
+    "int",
+    "sweet_hfs_link_sanitize_enabled(void)",
+    "{",
+    "\tint on = (int)sweet_hfs_link_on;",
+    "",
+    "\tif (on < 0) {",
+    "\t\tint arg = 0;",
+    "",
+    "\t\tif (PE_parse_boot_argn(\"s21hfslink\", &arg, sizeof(arg)) && arg != 0)",
+    "\t\t\targ = 1;",
+    "\t\tif (OSCompareAndSwap((UInt32)-1, (UInt32)arg, &sweet_hfs_link_on))",
+    "\t\t\ton = arg;",
+    "\t\telse",
+    "\t\t\ton = (int)sweet_hfs_link_on;",
+    "\t}",
+    "\tif (on && OSIncrementAtomic(&sweet_hfs_link_announced) == 1)",
+    "\t\tprintf(\"S21OPT: hfslink=1\\n\");",
+    "\treturn on;",
+    "}",
     "#else",
     "int sweet_hfs_rate_enabled(void) { return 0; }",
     "int sweet_hfs_bt_note(void) { return 1; }",
     "int sweet_hfs_mark_note(void) { return 1; }",
+    "int sweet_hfs_link_sanitize_enabled(void) { return 0; }",
     "#endif",
     "",
 ])
@@ -166,11 +192,120 @@ def repl_detail(m):
                 "vfs_statfs(vnode_mount(vp))->f_mntfromname);")
 es = sub_once(es, pattern, repl_detail)
 
+def literal_once(text, old, new):
+    n = text.count(old)
+    assert n == 1, (n, old[:100])
+    return text.replace(old, new, 1)
+
+# Host-to-disk writeback used to panic on a bad node link.  With s21hfslink=1,
+# clear just the link, report the corruption and force fsck on next mount.
+old = (
+    "\t\tif (srcDesc->fLink >= btcb->totalNodes) {\n"
+    "\t\t\tpanic(\"hfs_UNswap_BTNode: invalid forward link (0x%08X)\\n\", srcDesc->fLink);\n"
+    "\t\t\terror = fsBTInvalidHeaderErr;\n"
+    "\t\t\tgoto fail;\n"
+    "\t\t}\n"
+)
+new = (
+    "\t\tif (srcDesc->fLink >= btcb->totalNodes) {\n"
+    "\t\t\tif (sweet_hfs_link_sanitize_enabled()) {\n"
+    "\t\t\t\tprintf(\"S21: hfs_UNswap_BTNode: invalid forward link (0x%08X) node=%lld totalNodes=0x%08X; clearing link\\n\",\n"
+    "\t\t\t\t       srcDesc->fLink, src->blockNum, (unsigned)btcb->totalNodes);\n"
+    "\t\t\t\tif (sweet_hfs_mark_note())\n"
+    "\t\t\t\t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n"
+    "\t\t\t\tsrcDesc->fLink = 0;\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\tpanic(\"hfs_UNswap_BTNode: invalid forward link (0x%08X)\\n\", srcDesc->fLink);\n"
+    "\t\t\t\terror = fsBTInvalidHeaderErr;\n"
+    "\t\t\t\tgoto fail;\n"
+    "\t\t\t}\n"
+    "\t\t}\n"
+)
+es = literal_once(es, old, new)
+
+old = (
+    "\t\tif ((src->blockNum != 0) && (srcDesc->fLink == (u_int32_t) src->blockNum)) {\n"
+    "\t\t\tpanic (\"hfs_UNswap_BTNode: invalid forward link (0x%08x == 0x%08x)\\n\", \n"
+    "\t\t\t\t\tsrcDesc->fLink, (u_int32_t) src->blockNum);\n"
+    "\t\t\terror = fsBTInvalidHeaderErr;\n"
+    "\t\t\tgoto fail;\n"
+    "\t\t}\n"
+)
+new = (
+    "\t\tif ((src->blockNum != 0) && (srcDesc->fLink == (u_int32_t) src->blockNum)) {\n"
+    "\t\t\tif (sweet_hfs_link_sanitize_enabled()) {\n"
+    "\t\t\t\tprintf(\"S21: hfs_UNswap_BTNode: forward link self-reference (0x%08X == 0x%08X); clearing link\\n\",\n"
+    "\t\t\t\t       srcDesc->fLink, (u_int32_t)src->blockNum);\n"
+    "\t\t\t\tif (sweet_hfs_mark_note())\n"
+    "\t\t\t\t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n"
+    "\t\t\t\tsrcDesc->fLink = 0;\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\tpanic (\"hfs_UNswap_BTNode: invalid forward link (0x%08x == 0x%08x)\\n\", \n"
+    "\t\t\t\t\t\tsrcDesc->fLink, (u_int32_t) src->blockNum);\n"
+    "\t\t\t\terror = fsBTInvalidHeaderErr;\n"
+    "\t\t\t\tgoto fail;\n"
+    "\t\t\t}\n"
+    "\t\t}\n"
+)
+es = literal_once(es, old, new)
+
+old = (
+    "\t\tif (srcDesc->bLink >= btcb->totalNodes) {\n"
+    "\t\t\tpanic(\"hfs_UNswap_BTNode: invalid backward link (0x%08X)\\n\", srcDesc->bLink);\n"
+    "\t\t\terror = fsBTInvalidHeaderErr;\n"
+    "\t\t\tgoto fail;\n"
+    "\t\t}\n"
+)
+new = (
+    "\t\tif (srcDesc->bLink >= btcb->totalNodes) {\n"
+    "\t\t\tif (sweet_hfs_link_sanitize_enabled()) {\n"
+    "\t\t\t\tprintf(\"S21: hfs_UNswap_BTNode: invalid backward link (0x%08X) node=%lld totalNodes=0x%08X; clearing link\\n\",\n"
+    "\t\t\t\t       srcDesc->bLink, src->blockNum, (unsigned)btcb->totalNodes);\n"
+    "\t\t\t\tif (sweet_hfs_mark_note())\n"
+    "\t\t\t\t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n"
+    "\t\t\t\tsrcDesc->bLink = 0;\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\tpanic(\"hfs_UNswap_BTNode: invalid backward link (0x%08X)\\n\", srcDesc->bLink);\n"
+    "\t\t\t\terror = fsBTInvalidHeaderErr;\n"
+    "\t\t\t\tgoto fail;\n"
+    "\t\t\t}\n"
+    "\t\t}\n"
+)
+es = literal_once(es, old, new)
+
+old = (
+    "\t\tif ((src->blockNum != 0) && (srcDesc->bLink == (u_int32_t) src->blockNum)) {\n"
+    "\t\t\tpanic (\"hfs_UNswap_BTNode: invalid backward link (0x%08x == 0x%08x)\\n\", \n"
+    "\t\t\t\t\tsrcDesc->bLink, (u_int32_t) src->blockNum);\n"
+    "\t\t\terror = fsBTInvalidHeaderErr;\n"
+    "\t\t\tgoto fail;\n"
+    "\t\t}\n"
+)
+new = (
+    "\t\tif ((src->blockNum != 0) && (srcDesc->bLink == (u_int32_t) src->blockNum)) {\n"
+    "\t\t\tif (sweet_hfs_link_sanitize_enabled()) {\n"
+    "\t\t\t\tprintf(\"S21: hfs_UNswap_BTNode: backward link self-reference (0x%08X == 0x%08X); clearing link\\n\",\n"
+    "\t\t\t\t       srcDesc->bLink, (u_int32_t)src->blockNum);\n"
+    "\t\t\t\tif (sweet_hfs_mark_note())\n"
+    "\t\t\t\t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n"
+    "\t\t\t\tsrcDesc->bLink = 0;\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\tpanic (\"hfs_UNswap_BTNode: invalid backward link (0x%08x == 0x%08x)\\n\", \n"
+    "\t\t\t\t\t\tsrcDesc->bLink, (u_int32_t) src->blockNum);\n"
+    "\t\t\t\terror = fsBTInvalidHeaderErr;\n"
+    "\t\t\t\tgoto fail;\n"
+    "\t\t\t}\n"
+    "\t\t}\n"
+)
+es = literal_once(es, old, new)
+
 vs = vfsops.read_text()
 vs = sub_once(vs, r"(\tu_int32_t cmdflags;\n\n)",
               lambda m: m.group(1) +
               "\t(void)sweet_hfs_rate_enabled(); "
-              "/* prints S21OPT once when s21hfsrate=1 */\n\n")
+              "/* prints S21OPT once when s21hfsrate=1 */\n"
+              "\t(void)sweet_hfs_link_sanitize_enabled(); "
+              "/* prints S21OPT once when s21hfslink=1 */\n\n")
 
 for msg in (
     "hfs_mark_inconsistent: Runtime corruption detected on %s, fsck will be forced on next mount.",
