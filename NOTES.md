@@ -877,6 +877,7 @@ cd /home/tom/Downloads && REPO=/home/tom/s21xnu-linux-mesa KERNEL_SRC=/tmp/openc
 2. Phase 2 second, because it addresses the device freeze but needs a new kernel CI and one soak-like boot.
 3. Phase 3 third, because rendering/perf changes need a clean baseline after 1 and 2.
 4. One candidate per boot; user starts sniffer first; fresh explicit approval before every CI run and boot; user controls all device, DHCP, SSH, push, swap, kexec and image actions. Do not combine phases unless the user explicitly accepts attribution loss.
+- Combined CI run `46250974627` (https://github.com/jimmycarles9991-glitch/s21xnu/actions/runs/46250974627) started 2026-11-29T10:10:16Z on head `e181f19` via `gh workflow run userland.yml --ref testing-mesa-port -f combined=true`. Last view: `build` (userland/SweetMetal) **success**, `xnu / build` and `mesa / build` still in progress. No artifact has been downloaded or verified yet. No boot, image swap, device push, sniffer, DHCP, SSH or kexec has happened for this run.
 
 ## Next move
 
