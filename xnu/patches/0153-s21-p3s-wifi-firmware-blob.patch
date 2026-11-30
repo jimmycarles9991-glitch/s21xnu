@@ -1,0 +1,162 @@
+S21 Ultra (p3s): Wi-Fi firmware from a blob in the iOS tail of userdata.
+
+sweetwififw=<partition-relative block> makes redwood_adsp_fw_file() look in a blob
+written from Android (S21-baremetal wifi_fw_write.py) before /usr/local/etc/wifi:
+header "S21XNU-WIFI-FW1", entries name/first block/bytes/sha256, each file checked
+by SHA-256. sweet_ufs_read_tail() reads it only inside the ufsmapw window.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e31ba30..2630783 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -402,6 +402,12 @@ ufs_sync_cache(void)
+ 	return ufs_scsi(cdb, sizeof(cdb), 0);
+ }
+ 
++/*
++ * 0153: read from the iOS tail of the partition for other kernel parts (the p3s Wi-Fi firmware blob), outside the
++ * map. Only inside the ufsmapw_lo..ufsmapw_hi window (partition-relative 4 KiB blocks), read-only.
++ */
++int sweet_ufs_read_tail(uint64_t pblk, void *dst, uint64_t len);
++
+ static int
+ ufs_find_partition(const char *want)
+ {
+@@ -3027,6 +3033,37 @@ sweet_ufs_init(void)
+ 	return 0;
+ }
+ 
++int
++sweet_ufs_read_tail(uint64_t pblk, void *dst, uint64_t len)
++{
++	uint64_t lo = 0, hi = 0, nblk = (len + UFS_BLOCK - 1) / UFS_BLOCK, done = 0;
++	int error = 0;
++
++	if (!su.ready || !len) {
++		return ENXIO;
++	}
++	if (!PE_parse_boot_argn("ufsmapw_lo", &lo, sizeof(lo)) || !PE_parse_boot_argn("ufsmapw_hi", &hi, sizeof(hi)) ||
++	    pblk < lo || pblk >= hi || nblk > hi - pblk) {
++		SULOG("SWEET UFS: read_tail refused block 0x%llx +%llu (window 0x%llx..0x%llx)\n", pblk, nblk, lo, hi);
++		return EPERM;
++	}
++	while (done < len) {
++		uint64_t chunk = MIN(len - done, (uint64_t)BOUNCE_SIZE);
++		uint32_t n = (uint32_t)((chunk + UFS_BLOCK - 1) / UFS_BLOCK);
++		lck_mtx_lock(&sweet_ufs_lock);
++		error = ufs_read_blocks(su.first_block + pblk + done / UFS_BLOCK, n);
++		if (!error) {
++			memcpy((uint8_t *)dst + done, (const void *)(su.dma + DMA_BOUNCE), chunk);
++		}
++		lck_mtx_unlock(&sweet_ufs_lock);
++		if (error) {
++			return error;
++		}
++		done += chunk;
++	}
++	return 0;
++}
++
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+ int sweet_ufs_rootdev(dev_t *dev);
+ 
+diff --git a/bsd/dev/sweet_wifi.c b/bsd/dev/sweet_wifi.c
+index c85482b..e23c6d6 100644
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -36,6 +36,7 @@
+ #include <vm/memory_types.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
++#include <libkern/crypto/sha2.h>
+ #include <stdarg.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+@@ -153,10 +154,87 @@ redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_
+ }
+ 
+ #define WF_MAX (4U * 1024 * 1024)
++/*
++ * 0153 (p3s): the firmware files may also come from a blob in the iOS tail of userdata, written from Android by
++ * lab/s21xnu-p3s/wifi/wifi_fw_write.py (S21-baremetal): boot-arg sweetwififw=<partition-relative 4 KiB block>, read
++ * through sweet_ufs_read_tail (only inside the ufsmapw window). Block 0 of the blob: "S21XNU-WIFI-FW1\0", u32 count,
++ * then from byte 32 one 96-byte entry per file: name[48] (NUL-terminated), u32 first block (after the header block),
++ * u32 bytes, sha256[32], 8 spare. Each file is checked against its SHA-256 before use; the vendor files stay off the
++ * root and out of the repositories.
++ */
++#define WF_BLOB_MAGIC "S21XNU-WIFI-FW1"
++extern int sweet_ufs_read_tail(uint64_t pblk, void *dst, uint64_t len);
++
++static const uint8_t *
++wf_blob_file(const char *name, uint64_t *size)
++{
++	uint64_t blk = 0;
++	uint8_t *hdr, *data = NULL;
++	uint32_t count, first = 0, bytes = 0;
++	uint8_t want[32], got[32];
++	bool found = false;
++
++	if (!PE_parse_boot_argn("sweetwififw", &blk, sizeof(blk)) || !blk) {
++		return NULL;
++	}
++	hdr = kalloc_data(4096, Z_WAITOK | Z_ZERO);
++	if (hdr == NULL) {
++		return NULL;
++	}
++	if (sweet_ufs_read_tail(blk, hdr, 4096) != 0 || memcmp(hdr, WF_BLOB_MAGIC, sizeof(WF_BLOB_MAGIC)) != 0) {
++		wlog("fw blob: none at block %llu", blk);
++		kfree_data(hdr, 4096);
++		return NULL;
++	}
++	memcpy(&count, hdr + 16, sizeof(count));
++	for (uint32_t i = 0; i < count && 32 + (i + 1) * 96 <= 4096; i++) {
++		const uint8_t *e = hdr + 32 + i * 96;
++		if (strnlen((const char *)e, 48) < 48 && strcmp((const char *)e, name) == 0) {
++			memcpy(&first, e + 48, sizeof(first));
++			memcpy(&bytes, e + 52, sizeof(bytes));
++			memcpy(want, e + 56, sizeof(want));
++			found = true;
++			break;
++		}
++	}
++	kfree_data(hdr, 4096);
++	if (!found || bytes == 0 || bytes > WF_MAX || first == 0) {
++		wlog("fw blob: no %s", name);
++		return NULL;
++	}
++	data = kalloc_data(bytes, Z_WAITOK);
++	if (data == NULL) {
++		return NULL;
++	}
++	if (sweet_ufs_read_tail(blk + first, data, bytes) != 0) {
++		wlog("fw blob: %s: read error", name);
++		kfree_data(data, bytes);
++		return NULL;
++	}
++	SHA256_CTX ctx;
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, data, bytes);
++	SHA256_Final(got, &ctx);
++	if (memcmp(got, want, sizeof(got)) != 0) {
++		wlog("fw blob: %s: sha256 mismatch", name);
++		kfree_data(data, bytes);
++		return NULL;
++	}
++	wlog("fw blob: %s %u bytes from block %llu, sha256 ok", name, bytes, blk + first);
++	*size = bytes;
++	return data;
++}
++
+ const uint8_t *redwood_adsp_fw_file(const char *name, uint64_t *size);
+ const uint8_t *
+ redwood_adsp_fw_file(const char *name, uint64_t *size)
+ {
++	{
++		const uint8_t *b = wf_blob_file(name, size);
++		if (b != NULL) {
++			return b;
++		}
++	}
+ 	char path[96];
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
