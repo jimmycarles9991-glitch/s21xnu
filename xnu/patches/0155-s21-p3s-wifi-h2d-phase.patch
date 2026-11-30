@@ -1,0 +1,71 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 73533b6..13be0cd 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -266,8 +266,18 @@ struct ring {
+ 	uint16_t depth, item_len;
+ 	uint16_t w_ptr, r_ptr;
+ 	uint32_t w_idx_addr, r_idx_addr;
++	uint8_t phase;                  /* 0155: the H2D phase bit for the items written now (0x80 or 0) */
+ };
+ 
++/*
++ * 0155: bcmdhd's ring->current_phase (dhd_msgbuf.c): the BCM4389's firmware checks the phase bit in each H2D item's
++ * cmn_msg_hdr.flags (BCMPCIE_CMNHDR_PHASE_BIT_INIT 0x80 on the first pass, flipped each time the write index wraps)
++ * and traps on "Phase mismatch ... Expected:0x80 received:0x00". The BCM4375 path keeps 0 (h2d_phase false).
++ */
++#define H2D_PHASE_INIT          0x80
++#define HOSTCAP_H2D_VALID_PHASE 0x100
++static bool h2d_phase;
++
+ static const struct redwood_bcm_bus *bus;
+ static volatile uint8_t *regs, *tcm, *cfg;
+ static uint32_t tcm_size;               /* how much of BAR2 is mapped */
+@@ -945,6 +955,10 @@ ring_reserve(struct ring *r)
+ 
+ 			r->w_ptr = r->w_ptr + 1 == r->depth ? 0 : r->w_ptr + 1;
+ 			bzero(at, r->item_len);
++			at[2] = r->phase;               /* 0155: cmn_msg_hdr.flags; put_hdr() keeps it */
++			if (r->w_ptr == 0 && h2d_phase) {
++				r->phase ^= H2D_PHASE_INIT;     /* dhd_prot_alloc_ring_space(): wrapped */
++			}
+ 			return at;
+ 		}
+ 		r->r_ptr = idx_read(r->r_idx_addr);
+@@ -1027,6 +1041,7 @@ rings_init(void)
+ 		uint32_t mem = ringmem + i * RING_MEM_SZ;
+ 
+ 		r->depth = ring_items[i];
++		r->phase = h2d_phase && i < 2 ? H2D_PHASE_INIT : 0;     /* 0155: the H2D rings */
+ 		r->item_len = shared_version < 7 ? ring_item_len_pre7[i] : ring_item_len[i];
+ 		r->buf = pool_alloc((size_t)r->depth * r->item_len, &r->phys);
+ 		if (r->buf == NULL) {
+@@ -1077,7 +1092,7 @@ put_hdr(uint8_t *item, uint8_t type, uint32_t request_id)
+ {
+ 	item[0] = type;
+ 	item[1] = 0;            /* ifidx */
+-	item[2] = 0;
++	/* item[2], the flags: the phase bit ring_reserve() put there (0155) */
+ 	item[3] = 0;
+ 	memcpy(item + 4, &request_id, 4);
+ }
+@@ -2125,8 +2140,10 @@ shared(void)
+ 		htod_mb_addr = dtoh_mb_addr = 0;
+ 	}
+ 	rx_dataoffset = tcm_r32(shared_addr + SH_RX_DATAOFFSET);
++	h2d_phase = ca7;        /* 0155: the BCM4389 checks the H2D phase bit */
+ 	if (shared_version >= 6) {
+-		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x20000 | 0x800000);
++		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x20000 | 0x800000 |
++		    (h2d_phase ? HOSTCAP_H2D_VALID_PHASE : 0));
+ 	}
+ 	blog("shared area: flags %#x (version %u, %s indices), max rx buffers %u, rx data offset %u, console %#x (%u bytes), host_cap %#x",
+ 	    shared_flags, shared_version, dma_idx_sz ? (dma_idx_sz == 2 ? "2-byte DMA" : "4-byte DMA") : "TCM", max_rxbufpost,
+@@ -2484,6 +2501,7 @@ flow_create(const uint8_t *da)
+ 	}
+ 	lck_mtx_lock(&ring_lock);
+ 	flow.w_ptr = flow.r_ptr = 0;
++	flow.phase = h2d_phase ? H2D_PHASE_INIT : 0;     /* 0155 */
+ 	bzero(flow.buf, (size_t)FLOW_ITEMS * FLOW_ITEM_LEN);
+ 	idx_write(flow.w_idx_addr, 0);
+ 	tx_busy = 0;
