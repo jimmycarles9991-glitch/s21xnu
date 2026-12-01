@@ -1,3 +1,32 @@
+# s21xnu — XNU on Samsung Galaxy S21 Ultra (p3s) and S21+ (Exynos 2100)
+
+This fork carries the **Galaxy S21 Ultra (SM-G998B, `p3s`)** work on top of the
+S21+ port (`jimmycarles9991-glitch/s21xnu`, ios-sweet / HakiOS lineage). The
+kit, the iOS root tooling, the dual-boot scripts and the device evidence live
+in [`rguisantos/S21-baremetal`](https://github.com/rguisantos/S21-baremetal).
+
+## Galaxy S21 Ultra status (2026-12-01)
+
+iOS 16.7.16 (20H392) boots natively from the BOOT partition through the stock
+S-Boot; the iOS root lives in the raw tail of `userdata` and Android keeps its
+data.
+
+| Area | State |
+| --- | --- |
+| Boot to home screen, touch, buttons | Works |
+| Battery reporting | Works |
+| Storage writes (mapped UFS writes, patch 0152) | Works |
+| GPU (Mali-G78 frame copy, letterboxed) | In progress |
+| Wi-Fi (BCM4389: firmware, scan, association; receive path open) | In progress (0153-0161) |
+| Audio, camera, Bluetooth, cellular | Not implemented |
+
+p3s patches in `xnu/patches/`: 0146-0148 and 0151 (panel, display and touch), 0149-0150 and
+0153-0155 and 0157-0161 (BCM4389 Wi-Fi), 0152 (mapped UFS writes), 0156 (sampler and IOKit
+trace into the pstore log). Each one is described in [`NOTES.md`](NOTES.md).
+The kernel is built by the `xnu` workflow (manual dispatch).
+
+---
+
 # ios-sweet — XNU on Samsung Galaxy S21+ (Exynos 2100)
 
 Experimental work to bring Apple's open-source **XNU kernel (`xnu-8796`, iOS 16 generation)** up on a Samsung Galaxy S21+ using the Exynos 2100 platform. The current target is kernel bring-up and storage access; this is **not yet a bootable iOS phone**.
