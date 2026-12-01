@@ -1,0 +1,61 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 1da338d..99e70a7 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -254,7 +254,7 @@ static const uint16_t ring_item_len_pre7[RINGS] = { 40, 32, 24, 16, 32 };
+  */
+ #define RX_BUF_ALLOC            4096
+ static uint16_t rx_post_len = RX_BUF_SIZE;
+-#define RX_BUFS                 256             /* brcmfmac fills the ring up to max_rxbufpost (511) */
++#define RX_BUFS                 511             /* 0163: as brcmfmac and bcmdhd, the ring filled up to max_rxbufpost (1535 here) less the ring's 512 */
+ #define CTL_BUFS                (IOCTLRESP_BUFS + EVENT_BUFS)
+ #define PKTID_CTL(i)            (1 + (i))       /* request ids: control buffers, then rx buffers */
+ #define PKTID_RX(i)             (1 + CTL_BUFS + (i))
+@@ -1626,7 +1626,7 @@ eapol_handle(void)
+ static unsigned
+ bcm_poll(void)
+ {
+-	struct { uint16_t buf, offset, length; } q[RX_BUFS];
++	static struct { uint16_t buf, offset, length; } q[RX_BUFS];     /* 0163: 3 KB, off the stack (poll_lock held) */
+ 	unsigned n, done;
+ 	int lost;
+ 
+@@ -2311,6 +2311,38 @@ rx_diag(void)
+ 	}
+ 	blog("rx diag: counters start: %s", line);
+ 	kfree_data(buf, 4096);
++	/*
++	 * 0163: the firmware's own view of its receive side: wl "dump <name>" (a GET of "dump" with the
++	 * name as its argument). Names the firmware does not know answer an error and cost nothing.
++	 */
++	static const char *const dumps[] = { "pcie", "pciedev", "rxfill", "pktpool", "lbuf", "dma", "ampdu" };
++	char *text = kalloc_data(4096, Z_WAITOK | Z_ZERO);
++
++	if (text == NULL) {
++		return;
++	}
++	for (unsigned d = 0; d < sizeof(dumps) / sizeof(dumps[0]); d++) {
++		size_t len;
++
++		bzero(text, 4096);
++		strlcpy(text, dumps[d], 4096);
++		err = iovar(false, "dump", text, 4095);
++		text[4095] = '\0';
++		if (err != 0) {
++			blog("rx diag: dump %s: %d", dumps[d], err);
++			continue;
++		}
++		for (char *p = text; *p; p++) {
++			if (*p == '\n' || *p == '\r' || *p == '\t') {
++				*p = ' ';
++			}
++		}
++		len = strlen(text);
++		for (size_t at = 0; at < len && at < 1200; at += 150) {
++			blog("rx diag: dump %s%s: \"%.150s\"", dumps[d], at ? " (more)" : "", text + at);
++		}
++	}
++	kfree_data(text, 4096);
+ }
+ 
+ /* an iovar's text, to the log in lines of 200 (newlines made spaces) */
