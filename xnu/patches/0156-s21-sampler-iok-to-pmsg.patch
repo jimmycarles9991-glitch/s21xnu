@@ -17,13 +17,13 @@ index b40eccd..c165be2 100644
  		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
  	}
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index 0acd818..2fc02ed 100644
+index 0acd818..a4d13f7 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -2600,6 +2600,29 @@ is_io_service_match_property_table_bin(
+@@ -2599,6 +2599,29 @@ is_io_service_match_property_table_bin(
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
  }
  
- static 
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +/* 0156: IOK lines also into the pmsg log (sweet_mali_log_str, the S21 Ultra's readable log), cut by sweet_plog_long */
 +extern "C" void sweet_plog_long(const char *line);
@@ -47,9 +47,9 @@ index 0acd818..2fc02ed 100644
 +}
 +#endif
 +
+ static 
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  /*
-  * SWEET IOKit trace: registry and matching calls made by the processes
 @@ -2677,13 +2700,13 @@ sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char
  				sweet_iolog_lines--;
  			}
