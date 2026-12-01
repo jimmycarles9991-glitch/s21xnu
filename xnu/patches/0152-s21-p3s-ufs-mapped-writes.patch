@@ -1,0 +1,293 @@
+S21 Ultra (p3s): ufsmapw, UFS writes through the map inside a boot-given window.
+
+The iOS root of the p3s lives in the raw tail of userdata, below Android f2fs.
+ufsmapw=1 ufsmapw_lo=L ufsmapw_hi=H (partition-relative 4 KiB blocks) turns on
+WRITE(10) FUA through the UFS map; ufs_write_blocks refuses any block outside
+[L, H) at the lowest level, writes need a map, and the RAM overlay (ufsov)
+excludes it. ufsmapw_test=T writes, reads back and compares one block outside
+every extent first (alone: test only). DKIOCSYNCHRONIZE = SYNCHRONIZE CACHE(10).
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 194a967..e31ba30 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -158,10 +158,20 @@ ufs_list_reset(void)
+  * buffer (0 = none). The PRDT uses the Exynos layout the Linux driver sets up:
+  * 128-byte entries (ufshcd_set_sg_entry_size) of at most 4096 bytes
+  * (max_segment_size), and with UFSHCD_QUIRK_PRDT_BYTE_GRAN the PRDT length
+- * field counts bytes, not entries. Read direction only.
++ * field counts bytes, not entries. Read direction, or out (writes) through ufs_xfer_dir.
+  */
++static int
++ufs_xfer_dir(const uint8_t *upiu, bool scsi, uint32_t datalen, uint64_t timeout_ns, bool out);
++
+ static int
+ ufs_xfer(const uint8_t *upiu, bool scsi, uint32_t datalen, uint64_t timeout_ns)
++{
++	return ufs_xfer_dir(upiu, scsi, datalen, timeout_ns, false);
++}
++
++/* out = true: the data goes from the bounce buffer to the device (UTRD data direction 01b). */
++static int
++ufs_xfer_dir(const uint8_t *upiu, bool scsi, uint32_t datalen, uint64_t timeout_ns, bool out)
+ {
+ 	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
+ 	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
+@@ -173,7 +183,7 @@ ufs_xfer(const uint8_t *upiu, bool scsi, uint32_t datalen, uint64_t timeout_ns)
+ 	bzero(ucd, UCD_PRDT_OFF + prdt_bytes);
+ 	memcpy(ucd->cmd, upiu, 32);
+ 
+-	utrd->dw0 = (1u << 28) | ((datalen ? 2u : 0u) << 25) | (1u << 24);
++	utrd->dw0 = (1u << 28) | ((datalen ? (out ? 1u : 2u) : 0u) << 25) | (1u << 24);
+ 	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
+ 	utrd->ucdba = (uint32_t)ucd_pa;
+ 	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
+@@ -328,6 +338,70 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ 	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK);
+ }
+ 
++/*
++ * ufsmapw: writes to the disk, only through the UFS map and only inside a window of the
++ * partition given at boot (ufsmapw_lo/ufsmapw_hi, partition-relative 4 KiB blocks). Every
++ * WRITE(10) is checked against that window here, at the lowest level, whatever the caller.
++ * p3s: the iOS root sits in the tail of userdata below Android's f2fs; the window is that tail.
++ */
++static struct {
++	bool on;
++	uint64_t lo, hi;                        /* device blocks, [lo, hi) */
++} su_mw;
++
++static int
++ufs_scsi_out(const uint8_t *cdb, unsigned cdb_len, uint32_t len)
++{
++	uint8_t upiu[32] = { 0 };
++
++	assert(cdb_len <= 16);
++	upiu[0] = 0x01;                         /* COMMAND UPIU */
++	upiu[1] = len ? 0x20 : 0x00;            /* W: data out */
++	upiu[2] = su.lun;
++	upiu[3] = ++su.tag;
++	upiu[12] = (uint8_t)(len >> 24);
++	upiu[13] = (uint8_t)(len >> 16);
++	upiu[14] = (uint8_t)(len >> 8);
++	upiu[15] = (uint8_t)len;
++	memcpy(&upiu[16], cdb, cdb_len);
++
++	int error = ufs_xfer_dir(upiu, true, len, CMD_TIMEOUT_NS, true);
++	if (error) {
++		return error;
++	}
++	const uint8_t *r = ufs_resp();
++	if (r[0] != 0x21 || r[6] || r[7]) {
++		SULOG("SWEET UFS: scsi out 0x%02x upiu 0x%x resp 0x%x status 0x%x\n", cdb[0], r[0], r[6], r[7]);
++		return EIO;
++	}
++	return 0;
++}
++
++/* WRITE(10) with FUA of count device blocks at lba from the bounce buffer. */
++static int
++ufs_write_blocks(uint64_t lba, uint32_t count)
++{
++	if (!su_mw.on || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	    lba < su_mw.lo || lba >= su_mw.hi || count > su_mw.hi - lba || lba + count - 1 > UINT32_MAX) {
++		SULOG("SWEET UFS: mapw refused write lba 0x%llx count %u (window 0x%llx..0x%llx)\n",
++		    lba, count, su_mw.lo, su_mw.hi);
++		return EPERM;
++	}
++	uint8_t cdb[10] = {
++		0x2a, 0x08,                     /* WRITE(10), FUA */
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi_out(cdb, sizeof(cdb), count * UFS_BLOCK);
++}
++
++static int
++ufs_sync_cache(void)
++{
++	static const uint8_t cdb[10] = { 0x35 };    /* SYNCHRONIZE CACHE(10), whole LU */
++	return ufs_scsi(cdb, sizeof(cdb), 0);
++}
++
+ static int
+ ufs_find_partition(const char *want)
+ {
+@@ -2326,7 +2400,7 @@ sweet_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused str
+ 	if (!su.ready) {
+ 		return ENXIO;
+ 	}
+-	return ((flags & FWRITE) && !su_ov_on) ? EROFS : 0;
++	return ((flags & FWRITE) && !su_ov_on && !su_mw.on) ? EROFS : 0;
+ }
+ 
+ static int
+@@ -2387,6 +2461,82 @@ su_ov_setup(void)
+ 		su_ov_nchunk, su_ov_nblk);
+ }
+ 
++/*
++ * ufsmapw=1 ufsmapw_lo=L ufsmapw_hi=H [ufsmapw_test=T]: turn on mapped writes. Refused when
++ * the overlay is on, without a map, or when an extent of the map leaves [L, H). With
++ * ufsmapw_test=T (a block of the window outside every extent) one block is written there,
++ * read back and compared first; a mismatch turns writes off. ufsmapw_test alone (no
++ * ufsmapw=1) runs only the test.
++ */
++static void
++su_mw_setup(void)
++{
++	uint32_t on = 0;
++	uint64_t lo = 0, hi = 0, t = 0;
++	bool test;
++
++	PE_parse_boot_argn("ufsmapw", &on, sizeof(on));
++	test = PE_parse_boot_argn("ufsmapw_test", &t, sizeof(t));
++	if (!on && !test) {
++		return;
++	}
++	if (!PE_parse_boot_argn("ufsmapw_lo", &lo, sizeof(lo)) || !PE_parse_boot_argn("ufsmapw_hi", &hi, sizeof(hi)) ||
++	    lo >= hi || !su_next || su_ov_on) {
++		SULOG("SWEET UFS: mapw off (needs ufsmapw_lo < ufsmapw_hi, a ufsmap and no ufsov)\n");
++		return;
++	}
++	for (unsigned int xi = 0; xi < su_next; xi++) {
++		uint64_t p0 = su_ext[3 * xi + 1], n = su_ext[3 * xi + 2];
++		if (p0 < lo || p0 + n > hi) {
++			SULOG("SWEET UFS: mapw off: extent %u (0x%llx +%llu) leaves the window\n", xi, p0, n);
++			return;
++		}
++		if (test && t >= p0 && t < p0 + n) {
++			SULOG("SWEET UFS: mapw off: test block 0x%llx is inside extent %u\n", t, xi);
++			return;
++		}
++	}
++	su_mw.lo = su.first_block + lo;
++	su_mw.hi = su.first_block + hi;
++	su_mw.on = true;
++	if (test) {
++		uint8_t *b = (uint8_t *)(su.dma + DMA_BOUNCE);
++		uint64_t stamp = mach_absolute_time();
++		int e;
++		if (t < lo || t >= hi) {
++			SULOG("SWEET UFS: mapw test block 0x%llx outside the window\n", t);
++			su_mw.on = false;
++			return;
++		}
++		lck_mtx_lock(&sweet_ufs_lock);
++		for (uint32_t i = 0; i < UFS_BLOCK; i++) {
++			b[i] = (uint8_t)(i * 7 + 1);
++		}
++		memcpy(b, "S21XNU-MAPW-TEST", 16);
++		memcpy(b + 16, &stamp, sizeof(stamp));
++		e = ufs_write_blocks(su.first_block + t, 1);
++		if (!e) {
++			bzero(b, UFS_BLOCK);
++			e = ufs_read_blocks(su.first_block + t, 1);
++		}
++		if (!e) {
++			e = (memcmp(b, "S21XNU-MAPW-TEST", 16) || memcmp(b + 16, &stamp, sizeof(stamp))) ? EIO : 0;
++			for (uint32_t i = 24; !e && i < UFS_BLOCK; i++) {
++				e = (b[i] != (uint8_t)(i * 7 + 1)) ? EIO : 0;
++			}
++		}
++		lck_mtx_unlock(&sweet_ufs_lock);
++		SULOG("SWEET UFS: mapw test at block 0x%llx (stamp 0x%llx): %s (%d)\n", t, stamp, e ? "FAIL" : "ok", e);
++		if (e || !on) {
++			su_mw.on = false;
++		}
++	}
++	if (su_mw.on) {
++		SULOG("SWEET UFS: mapw on: writes reach the disk through the map, window 0x%llx..0x%llx\n",
++		    su_mw.lo, su_mw.hi);
++	}
++}
++
+ static uint8_t *
+ su_ov_page(uint32_t idx)
+ {
+@@ -2574,7 +2724,7 @@ sweet_ufs_strategy(buf_t bp)
+ 	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
+ 
+ 	buf_setresid(bp, count);
+-	if (!(buf_flags(bp) & B_READ) && !su_ov_on) {
++	if (!(buf_flags(bp) & B_READ) && !su_ov_on && !su_mw.on) {
+ 		error = EROFS;
+ 		goto done;
+ 	}
+@@ -2612,6 +2762,27 @@ sweet_ufs_strategy(buf_t bp)
+ 			}
+ 			pb = su.first_block + su_ext[3 * xi + 1] + (lba - su_ext[3 * xi]);
+ 		}
++		if (!(buf_flags(bp) & B_READ) && su_mw.on) {
++			uint32_t wb = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++			if (!su_next) {
++				error = EPERM;          /* never without the map */
++				break;
++			}
++			if (skip || (skip + want) % UFS_BLOCK) {
++				error = ufs_read_blocks(pb, wb);    /* read-modify-write of partial blocks */
++				if (error) {
++					break;
++				}
++			}
++			memcpy((void *)(su.dma + DMA_BOUNCE + skip), vaddr + done, want);
++			error = ufs_write_blocks(pb, wb);
++			if (error) {
++				break;
++			}
++			done += want;
++			buf_setresid(bp, count - done);
++			continue;
++		}
+ 		if (!(buf_flags(bp) & B_READ)) {
+ 			error = su_ov_write(vaddr + done, lba, skip, want, pb);
+ 			su_dg_w(lba, skip, want, error);
+@@ -2672,13 +2843,13 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*o = su.nblocks * UFS_BLOCK / su.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+-		*f = su_ov_on ? 1 : 0;
++		*f = (su_ov_on || su_mw.on) ? 1 : 0;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+ 		*o = BOUNCE_SIZE / su.secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = su_ov_on ? (uint64_t)(BOUNCE_SIZE / su.secsize) : 0;
++		*o = (su_ov_on || su_mw.on) ? (uint64_t)(BOUNCE_SIZE / su.secsize) : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+@@ -2686,6 +2857,12 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		return 0;
+ #ifdef DKIOCSYNCHRONIZE
+ 	case DKIOCSYNCHRONIZE:
++		if (su_mw.on) {
++			lck_mtx_lock(&sweet_ufs_lock);
++			int e = ufs_sync_cache();
++			lck_mtx_unlock(&sweet_ufs_lock);
++			return e;
++		}
+ 		return su_ov_on ? 0 : ENOTTY;
+ #endif
+ 	default:
+@@ -2826,6 +3003,7 @@ sweet_ufs_init(void)
+ 		}
+ 	}
+ 	su_ov_setup();
++	su_mw_setup();
+ 	su.bmajor = bdevsw_add(-1, &sweet_ufs_bdevsw);
+ 	if (su.bmajor < 0) {
+ 		return ENXIO;
+@@ -2838,8 +3016,9 @@ sweet_ufs_init(void)
+ 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+ 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
+ 	su.ready = true;
+-	SULOG("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, read-only\n",
+-	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20);
++	SULOG("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s\n",
++	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
++	    su_mw.on ? "read-write (mapw)" : su_ov_on ? "read-only (RAM overlay)" : "read-only");
+ 	extern void sweet_sample_start(void);
+ 	sweet_sample_start();
+ 	sweet_touch_init();

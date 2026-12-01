@@ -1,0 +1,82 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 7ce9b30..abaf416 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -181,6 +181,8 @@ static const uint16_t ring_item_len_pre7[RINGS] = { 40, 32, 24, 16, 32 };
+ #define WLC_UP                  2
+ #define WLC_DOWN                3
+ #define WLC_SET_INFRA           20
++#define WLC_GET_PM              85      /* 0160 */
++#define WLC_SET_PM              86      /* 0160 */
+ #define WLC_SET_AUTH            22
+ #define WLC_GET_BSSID           23
+ #define WLC_SET_SSID            26
+@@ -2235,26 +2237,41 @@ rx_diag(void)
+ 	}
+ 	err = iovar(false, "counters", buf, 4096);
+ 	blog("rx diag: counters: %d, version %u, %u bytes", err, buf[0] | buf[1] << 8, buf[2] | buf[3] << 8);
+-	for (uint32_t off = 4; err == 0 && off + 4 + 160 <= 4096; off++) {
++	/* 0160: walk the xtlvs (id, len, value padded to 4 bytes) instead of searching bytes for 0x100 */
++	n = 0;
++	for (uint32_t off = 4, end = 4 + (uint32_t)(buf[2] | buf[3] << 8); err == 0 && off + 4 <= end && end <= 4096;) {
+ 		uint16_t id = (uint16_t)(buf[off] | buf[off + 1] << 8), len = (uint16_t)(buf[off + 2] | buf[off + 3] << 8);
+ 
+-		if (id == 0x100 && len >= 4 * 57 && off + 4 + len <= 4096) {
++		if (off + 4 + len > end) {
++			break;
++		}
++		if (n < 150) {
++			n += (size_t)snprintf(line + n, sizeof(line) - n, "%#x/%u@%u ", id, len, off);
++		}
++		if (id == 0x100 && len >= 4 * 57) {
+ 			const uint8_t *v = buf + off + 4;
++			char out[200];
++			size_t m = 0;
+ 
+-			n = 0;
+ 			for (unsigned i = 0; i < sizeof(cnt) / sizeof(cnt[0]); i++) {
+ 				const uint8_t *w = v + 4 * cnt[i].at;
+ 
+-				n += (size_t)snprintf(line + n, sizeof(line) - n, "%s %u ", cnt[i].name,
++				m += (size_t)snprintf(out + m, sizeof(out) - m, "%s %u ", cnt[i].name,
+ 				    (uint32_t)(w[0] | w[1] << 8 | w[2] << 16 | (uint32_t)w[3] << 24));
+-				if (n > 150 || i + 1 == sizeof(cnt) / sizeof(cnt[0])) {
+-					blog("rx diag: wlc (xtlv at %u, %u bytes): %s", off, len, line);
+-					n = 0;
++				if (m > 150 || i + 1 == sizeof(cnt) / sizeof(cnt[0])) {
++					blog("rx diag: wlc: %s", out);
++					m = 0;
+ 				}
+ 			}
+-			break;
+ 		}
++		off += 4 + (((uint32_t)len + 3) & ~3U);
+ 	}
++	blog("rx diag: counter xtlvs: %s", line);
++	n = 0;
++	for (unsigned i = 0; i < 48; i++) {
++		n += (size_t)snprintf(line + n, sizeof(line) - n, "%02x", buf[i]);
++	}
++	blog("rx diag: counters start: %s", line);
+ 	kfree_data(buf, 4096);
+ }
+ 
+@@ -2334,6 +2351,18 @@ setup(void)
+ 	blog("event_msgs: get %d, set %d", err, iovar(true, "event_msgs", mask, sizeof(mask)));
+ 	err = ioctl(WLC_UP, &one, sizeof(one), sizeof(one));
+ 	blog("WLC_UP: %d", err);
++	if (ca7) {
++		/*
++		 * 0160: kit 24 lost the access point a few seconds after the association with WLC_E_LINK reason 1,
++		 * WLC_E_LINK_BCN_LOSS, and no frame ever came up: the chip asleep in its default power save (it wakes for
++		 * beacons on the sleep clock). PM_OFF (WLC_SET_PM 86 = 0, as dhd_preinit_ioctls() can) keeps it awake.
++		 */
++		uint32_t pm = 0, pm_now = 0xffffffffU;
++
++		err = ioctl(WLC_SET_PM, &pm, sizeof(pm), sizeof(pm));
++		blog("WLC_SET_PM 0: %d; WLC_GET_PM: %d, %u", err, ioctl(WLC_GET_PM, &pm_now, sizeof(pm_now), sizeof(pm_now)),
++		    pm_now);
++	}
+ 	err = iovar(false, "scan_ver", scan_ver, sizeof(scan_ver));
+ 	scan_v2 = err == 0;                     /* BRCMF_FEAT_SCAN_V2: "scan_ver" answers (feature.c brcmf_feat_iovar_int_get) */
+ 	blog("scan_ver: %d (%#x %#x): escan v%u", err, scan_ver[0], scan_ver[1], scan_v2 ? 2 : 1);

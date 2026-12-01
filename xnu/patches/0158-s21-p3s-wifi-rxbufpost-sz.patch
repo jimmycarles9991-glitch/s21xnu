@@ -1,0 +1,81 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 5df6ebb..fcd9d05 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -239,6 +239,13 @@ static const uint16_t ring_item_len_pre7[RINGS] = { 40, 32, 24, 16, 32 };
+ #define IOCTLRESP_BUFS          8
+ #define EVENT_BUFS              8
+ #define RX_BUF_SIZE             2048
++/*
++ * 0158: bcmdhd (BCM4389) asks the firmware "rxbufpost_sz" before posting any receive buffer and posts buffers of
++ * that length (DHD_FLOWRING_RX_BUFPOST_PKTSZ_MAX 4096). The buffers are allocated at the most; on the CA7 chip they
++ * are posted only after setup() has asked.
++ */
++#define RX_BUF_ALLOC            4096
++static uint16_t rx_post_len = RX_BUF_SIZE;
+ #define RX_BUFS                 256             /* brcmfmac fills the ring up to max_rxbufpost (511) */
+ #define CTL_BUFS                (IOCTLRESP_BUFS + EVENT_BUFS)
+ #define PKTID_CTL(i)            (1 + (i))       /* request ids: control buffers, then rx buffers */
+@@ -1128,7 +1135,7 @@ static bool
+ post_rx(unsigned i)
+ {
+ 	uint8_t *item = ring_reserve(&rings[RING_RXPOST_SUBMIT]);
+-	uint16_t len = RX_BUF_SIZE;
++	uint16_t len = rx_post_len;
+ 
+ 	if (item == NULL) {
+ 		return false;
+@@ -1383,10 +1390,10 @@ process(const uint8_t *item)
+ 
+ 				rx_logged++;
+ 				blog("rx %u: %u bytes at %u, flags %#x, status %d, ifidx %u, type %02x%02x", rx_frames, len, off, le16(item + 18),
+-				    (int16_t)le16(item + 8), item[1], (uint32_t)off + 14 <= RX_BUF_SIZE ? f[12] : 0,
+-				    (uint32_t)off + 14 <= RX_BUF_SIZE ? f[13] : 0);
++				    (int16_t)le16(item + 8), item[1], (uint32_t)off + 14 <= rx_post_len ? f[12] : 0,
++				    (uint32_t)off + 14 <= rx_post_len ? f[13] : 0);
+ 			}
+-			if (link_attached && len >= 14 && (uint32_t)off + len <= RX_BUF_SIZE && rxq_n < RX_BUFS &&
++			if (link_attached && len >= 14 && (uint32_t)off + len <= rx_post_len && rxq_n < RX_BUFS &&
+ 			    (item[18] & 0x07) != 0x02) {
+ 				rxq[rxq_n].buf = (uint16_t)i;
+ 				rxq[rxq_n].offset = off;
+@@ -2159,14 +2166,14 @@ buffers(void)
+ 		ctl_buf[i] = pool_alloc(CTL_BUF_SIZE, &ctl_phys[i]);
+ 	}
+ 	for (unsigned i = 0; i < RX_BUFS; i++) {
+-		rx_buf[i] = pool_alloc(RX_BUF_SIZE, &rx_phys[i]);
++		rx_buf[i] = pool_alloc(RX_BUF_ALLOC, &rx_phys[i]);
+ 	}
+ 	if (ioctl_in == NULL || ctl_buf[CTL_BUFS - 1] == NULL || rx_buf[RX_BUFS - 1] == NULL) {
+ 		blog("W5 FAIL: no pool for the buffers (%zu bytes used)", pool_used);
+ 		return false;
+ 	}
+ 	/* brcmf_msgbuf attach [msgbuf]1622..1630: receive buffers, event buffers, ioctl response buffers */
+-	for (unsigned i = 0; i < RX_BUFS; i++) {
++	for (unsigned i = 0; i < RX_BUFS && !ca7; i++) {        /* 0158: the CA7 chip's, after setup() asked */
+ 		post_rx(i);
+ 	}
+ 	for (unsigned i = IOCTLRESP_BUFS; i < CTL_BUFS; i++) {
+@@ -2227,6 +2234,22 @@ setup(void)
+ 	blog("cur_etheraddr: %d %02x:%02x:%02x:%02x:%02x:%02x", err, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+ 	clm_load();
+ 	log_text("clmver", 256);
++	if (ca7) {
++		uint8_t sz[4] = { 0, 0, 0, 0 };
++		unsigned posted = 0;
++
++		/* 0158: dhd_sync_with_dongle(): "rxbufpost_sz", then the receive buffers of that length */
++		err = iovar(false, "rxbufpost_sz", sz, sizeof(sz));
++		if (err == 0 && le16(sz) >= 1024 && le16(sz) <= RX_BUF_ALLOC) {
++			rx_post_len = le16(sz);
++		}
++		lck_mtx_lock(&ring_lock);
++		for (unsigned i = 0; i < RX_BUFS; i++) {
++			posted += post_rx(i) ? 1 : 0;
++		}
++		lck_mtx_unlock(&ring_lock);
++		blog("rxbufpost_sz: %d, %u; %u receive buffers of %u bytes posted", err, le16(sz), posted, rx_post_len);
++	}
+ 	blog("mpc 0: %d", iovar_int("mpc", 0));
+ 	blog("WLC_SET_INFRA 1: %d", ioctl(WLC_SET_INFRA, &one, sizeof(one), sizeof(one)));
+ 	blog("allmulti 1: %d", iovar_int("allmulti", 1));
