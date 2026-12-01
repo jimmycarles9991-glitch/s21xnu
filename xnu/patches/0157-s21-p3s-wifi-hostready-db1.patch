@@ -1,0 +1,21 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 13be0cd..5df6ebb 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -3202,6 +3202,16 @@ redwood_bcm4375_run(const struct redwood_bcm_bus *b)
+ 	mb_enabled = true;
+ 	if (shared_flags & SH_HOSTRDY_DB1) {
+ 		pcie2_write(h2d_mb1, 1);
++		if (ca7) {
++			/*
++			 * 0157: dhd_bus_hostready() (bcmdhd, BCM4389): host ready is 0x12345678 written to PCIH2D_DB1
++			 * (0x144 of the PCIe2 core), "for DB1, don't use DAR register" -- not brcmfmac's DAR mailbox 1
++			 * (0xa24 from core rev 64). The kit 21 join associated but no frame ever came back (rx complete
++			 * ring never written) while the control path worked.
++			 */
++			pcie2_write(0x144, 0x12345678);
++			blog("host ready: DB1 0x144 = 0x12345678 (bcmdhd), DAR mailbox 1 %#x = 1", h2d_mb1);
++		}
+ 	}
+ 	lck_mtx_unlock(&ring_lock);
+ 	lck_mtx_lock(&ring_lock);
