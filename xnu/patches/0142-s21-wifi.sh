@@ -148,6 +148,225 @@ patch -p0 <<'EOF_REDWOOD_DOORBELL_DIAG'
 +		    h2d_mb0, h2d_mb1, pcie2_read(h2d_mb0), pcie2_read(h2d_mb1), pcie2_read(mb_int), pcie2_read(mb_mask),
 +		    idx_read(rings[RING_CTRL_COMPLETE].w_idx_addr), idx_read(rings[RING_CTRL_COMPLETE].r_idx_addr));
 EOF_REDWOOD_DOORBELL_DIAG
+# Ported from p3s rguisantos/s21xnu 0164+0168 (SFHLLC/802.3+LLC-SNAP + trap decode): the p3s BCM4389 got
+# working Wi-Fi when frames were sent as 802.3+LLC/SNAP with host_sfhllc; 0164 also fixed SH_ASSERT address
+# and EAPOL priority. Adapted to our Jesvi/BCM4375 base (same msgbuf family).
+patch -l -p0 <<'EOF_REDWOOD_SFHLLC_TRAP'
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -122,7 +122,8 @@
+ #define SH_RINGUPD_LEN          64
+ #define SH_RINGUPD_ADDR         68
+ #define SH_HOST_CAP             84              /* 0003-bcm4375-host-cap.patch */
+-#define SH_ASSERT               0x10            /* PCIE_SHARED_ASSERT (bcmdhd) */
++#define SH_ASSERT               0x200           /* 0164: PCIE_SHARED_ASSERT in bcmpcie.h (0x10 was wrong) */
++#define SH_TRAP_ADDR            4               /* 0164: pciedev_shared_t.trap_addr */
+ #define SH_TRAP                 0x400           /* PCIE_SHARED_TRAP */
+ #define CFG_SBMBX               0x98            /* BRCMF_PCIE_REG_SBMBX */
+ #define D2H_DEV_DS_ENTER_REQ    0x2
+@@ -317,6 +318,7 @@
+ static uint64_t tx_phys[TX_BUFS];
+ static uint64_t tx_busy;                /* a bit a buffer the firmware has */
+ static volatile bool flow_up, flow_answered;
++static bool host_sfhllc;                /* 0168: firmware "host_sfhllc" capability */
+ static int flow_status;
+
+ /* received frames, handed to en0 once the ring lock is let go */
+@@ -1536,6 +1538,52 @@
+    return done + n;
+ }
+
++static bool fw_trapped;          /* 0164: after a trap the firmware answers nothing: no more 2 s waits */
++
++/*
++ * 0164: the firmware's trap_t (hnd_trap.h: type, epc, cpsr, spsr, r0..r15) and, for each register or
++ * stack word pointing into its RAM at printable text, that text: the names a trap leaves around.
++ */
++static void
++trap_decode(void)
++{
++   uint32_t at = tcm_r32(shared_addr + SH_TRAP_ADDR), w[20], sp;
++   char line[200];
++   size_t n = 0;
++
++   if (!in_ram(at, sizeof(w))) {
++       blog("trap: trap_t at %#x, not in RAM", at);
++       return;
++   }
++   for (unsigned i = 0; i < 20; i++) {
++       w[i] = tcm_r32(at + 4 * i);
++       n += (size_t)snprintf(line + n, sizeof(line) - n, "%x ", w[i]);
++   }
++   blog("trap: trap_t at %#x: type %u epc %#x | %s", at, w[0], w[1], line);
++   sp = w[4 + 13];
++   for (unsigned i = 0; i < 16 + 48; i++) {
++       uint32_t v = i < 16 ? w[4 + i] : (in_ram(sp + 4 * (i - 16), 4) ? tcm_r32(sp + 4 * (i - 16)) : 0);
++       char text[49];
++       unsigned k = 0;
++
++       if (v == 0 || !in_ram(v, 48)) {
++           continue;
++       }
++       while (k < 48) {
++           uint8_t c = tcm_r8(v + k);
++
++           if (c < 0x20 || c > 0x7e) {
++               break;
++           }
++           text[k++] = (char)c;
++       }
++       text[k] = '\0';
++       if (k >= 4) {
++           blog("trap: %s%u %#x -> \"%s\"", i < 16 ? "r" : "sp+", i < 16 ? i : 4 * (i - 16), v, text);
++       }
++   }
++}
++
+ /* brcmf_msgbuf_tx_ioctl() [msgbuf]431 and the wait for its completion: 0, or the firmware's error (negative) */
+ static int
+ ioctl(uint32_t cmd, void *buf, uint32_t len, uint32_t in_len)
+@@ -1545,6 +1593,9 @@
+    uint64_t deadline;
+    int status;
+
++   if (fw_trapped) {
++       return -1003;
++   }
+    lck_mtx_lock(&ioctl_lock);
+    ioctl_owner = current_thread();
+    lck_mtx_lock(&ring_lock);
+@@ -1589,6 +1640,10 @@
+            h2d_mb0, h2d_mb1, pcie2_read(h2d_mb0), pcie2_read(h2d_mb1), pcie2_read(mb_int), pcie2_read(mb_mask),
+            idx_read(rings[RING_CTRL_COMPLETE].w_idx_addr), idx_read(rings[RING_CTRL_COMPLETE].r_idx_addr));
+        console_dump("(an ioctl timed out)");
++       if ((flags & SH_TRAP) && !fw_trapped) {
++           fw_trapped = true;
++           trap_decode();
++       }
+        ioctl_owner = THREAD_NULL;
+        lck_mtx_unlock(&ioctl_lock);
+        return -1001;
+@@ -2049,6 +2104,23 @@
+    log_text("ver", 256);
+    /* the firmware's features: "idsup" (its own WPA2 supplicant), "sae" (WPA3-Personal in the firmware), "mfp" */
+    log_text("cap", 1024);
++   {
++       /*
++        * 0168: with "host_sfhllc" in its capabilities, bcmdhd (HOST_SFH_LLC) hands every frame over as
++        * 802.3 + LLC/SNAP and flags the work item BCMPCIE_TXPOST_FLAGS_HOST_SFH_LLC. An Ethernet II frame
++        * on a firmware that expects this conversion can halt in its transmit path.
++        */
++       char *cap = kalloc_data(1024, Z_WAITOK | Z_ZERO);
++
++       if (cap != NULL && iovar(false, "cap", cap, 1023) == 0) {
++           cap[1023] = '\0';
++           host_sfhllc = strnstr(cap, "host_sfhllc", 1023) != NULL;
++       }
++       if (cap != NULL) {
++           kfree_data(cap, 1024);
++       }
++       blog("host_sfhllc: %s", host_sfhllc ? "firmware has it: frames go out as 802.3 + LLC/SNAP" : "not offered");
++   }
+    err = iovar(false, "cur_etheraddr", mac, sizeof(mac));
+    blog("cur_etheraddr: %d %02x:%02x:%02x:%02x:%02x:%02x", err, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    clm_load();
+@@ -3038,15 +3110,54 @@
+    return n;
+ }
+
++/*
++ * 0168: the data part of a transmit work item. Without host_sfhllc as before (brcmfmac): the Ethernet header
++ * in the item, the payload after it. With it as dhd_prot_txdata() under HOST_SFH_LLC: the item keeps the
++ * Ethernet II header, the buffer becomes DA SA length | AA AA 03 OUI type | payload and the whole of it goes,
++ * flag 0x10 (BCMPCIE_TXPOST_FLAGS_HOST_SFH_LLC).
++ */
++static void
++tx_fill(uint8_t *item, unsigned slot, size_t length, uint8_t flags)
++{
++   uint8_t *f = tx_buf[slot];
++   uint16_t data_len;
++
++   memcpy(item + 8, f, 14);
++   if (host_sfhllc) {
++       uint16_t type = (uint16_t)(f[12] << 8 | f[13]);
++       uint16_t plen = (uint16_t)(length - 14 + 8);
++
++       memmove(f + 22, f + 14, length - 14);
++       f[12] = (uint8_t)(plen >> 8);
++       f[13] = (uint8_t)plen;
++       f[14] = 0xaa;
++       f[15] = 0xaa;
++       f[16] = 0x03;
++       f[17] = 0x00;
++       f[18] = 0x00;
++       f[19] = (type == 0x80f3 || type == 0x8137) ? 0xf8 : 0x00;
++       f[20] = (uint8_t)(type >> 8);
++       f[21] = (uint8_t)type;
++       item[22] = flags | 0x10;        /* BCMPCIE_TXPOST_FLAGS_HOST_SFH_LLC */
++       put_addr(item + 32, tx_phys[slot]);
++       data_len = (uint16_t)(length + 8);
++   } else {
++       item[22] = flags;
++       put_addr(item + 32, tx_phys[slot] + 14);
++       data_len = (uint16_t)(length - 14);
++   }
++   item[23] = 1;
++   memcpy(item + 42, &data_len, 2);
++}
++
+ /* one frame out on the flow ring, from a buffer of ours (the handshake's replies) */
+ static bool
+ tx_raw(const uint8_t *frame, size_t length, unsigned *slot_out)
+ {
+    uint8_t *item;
+    unsigned slot;
+-   uint16_t data_len;
+
+-   if (!flow_up || length < 14 || length > TX_BUF_SIZE) {
++   if (!flow_up || length < 14 || length > TX_BUF_SIZE - 8) {
+        return false;
+    }
+    lck_mtx_lock(&ring_lock);
+@@ -3061,12 +3172,7 @@
+    memcpy(tx_buf[slot], frame, length);
+    tx_busy |= 1ULL << slot;
+    put_hdr(item, MSG_TX_POST, PKTID_TX(slot));
+-   memcpy(item + 8, tx_buf[slot], 14);
+-   item[22] = 0x01 | (7 << 5);             /* 802.3, priority 7 (brcmf sends EAPOL at the highest) */
+-   item[23] = 1;
+-   put_addr(item + 32, tx_phys[slot] + 14);
+-   data_len = (uint16_t)(length - 14);
+-   memcpy(item + 42, &data_len, 2);
++   tx_fill(item, slot, length, 0x01);     /* 0164: priority 0, as the flow ring (tid 0) */
+    ring_commit(&flow);
+    lck_mtx_unlock(&ring_lock);
+    *slot_out = slot;
+@@ -3122,9 +3228,8 @@
+ {
+    uint8_t *item;
+    unsigned slot;
+-   uint16_t data_len;
+
+-   if (!flow_up || length < 14 || length > TX_BUF_SIZE) {
++   if (!flow_up || length < 14 || length > TX_BUF_SIZE - 8) {
+        tx_dropped++;
+        return false;
+    }
+@@ -3147,12 +3252,7 @@
+    /* struct msgbuf_tx_msghdr: the Ethernet header 8, flags 22, seg_cnt 23, metadata 24, data 32, metadata_len 40,
+     * data_len 42 */
+    put_hdr(item, MSG_TX_POST, PKTID_TX(slot));
+-   memcpy(item + 8, tx_buf[slot], 14);
+-   item[22] = 0x01;                        /* BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3, priority 0 */
+-   item[23] = 1;
+-   put_addr(item + 32, tx_phys[slot] + 14);
+-   data_len = (uint16_t)(length - 14);
+-   memcpy(item + 42, &data_len, 2);
++   tx_fill(item, slot, length, 0x01);     /* 0168: host_sfhllc converts when offered */
+    ring_commit(&flow);
+    tx_frames++;
+    lck_mtx_unlock(&ring_lock);
+EOF_REDWOOD_SFHLLC_TRAP
 # Their printf lines (wifid's Apple80211 requests, en0's events) go to the console, which this kernel does not keep:
 # routed to sweet_wifi_printf (bsd/dev/sweet_wifi.c: the persistent log, the first 150 lines kept)
 for f in redwood_net.c redwood_apple80211.c; do
