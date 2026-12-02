@@ -1,0 +1,277 @@
+S21 Ultra (p3s): a backtrace for the first crash of each process even after a kill, fewer user-space log lines,
+the panel's TE rate, and a probe for the black band over the status-bar clock (tracker GPU issue 17).
+(1) kern_exit.c: the backtrace went with the first death of a process name of any kind; log 28's Settings was killed
+from the app switcher first, so its SIGSEGV on Notifications was logged as #2 without one. Now the first death by a
+crash signal (not SIGKILL) of each name is always logged with its backtrace. (2) SweetMali kSMLog, boot-arg
+sweetuserlog=1 (default): EAGL's GL call table and ASTC block dumps are dropped, "V29: small picture" lines are kept
+at most 4 times in 10 s, a trailing newline is cut; the gpucomp summary counts the dropped lines (log 28 still lost
+45-106 s). (3) The TE summary adds the panel's TE rate from mach time (HW_TE_CNT counts TEs: +3286 in ~54 s in log
+28). (4) SweetFramebuffer: after each present, the status-bar rows of the panel buffer are sampled; when the clock
+side is all black and the row under it is not, the start and end of the episode are logged with the time since boot
+(at most 6 lines in 10 s; boot-arg sweetfbband=0 turns it off). Nothing else changes.
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 6106ce7..edd4a83 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2062,23 +2062,35 @@ sweet_crash_messages(proc_t p)
+ 	}
+ }
+ 
+-/* crash loops: log the first 2 deaths of each process name, then every 25th */
++/*
++ * crash loops: log the first 2 deaths of each process name, then every 25th. 0186: also the first death of each
++ * name by a crash signal (not SIGKILL), whose backtrace is logged: before, only a name's first death of any kind
++ * got one, so a crash after a kill (an app closed from the app switcher, a jetsam kill) had none (log 28: Settings
++ * killed from the switcher, then its SIGSEGV on Notifications logged as #2 without a backtrace).
++ */
+ static int
+-sweet_exit_should_log(const char *name)
++sweet_exit_should_log(const char *name, bool crash, bool *first_crash)
+ {
+-	static struct { char n[17]; uint32_t c; } seen[96];
++	static struct { char n[17]; uint32_t c; bool crashed; } seen[96];
+ 	static uint32_t nseen;
++	*first_crash = false;
+ 	for (uint32_t i = 0; i < nseen; i++) {
+ 		if (!strncmp(seen[i].n, name, 16)) {
+ 			uint32_t c = ++seen[i].c;
+-			return c <= 2 || (c % 25) == 0 ? (int)c : 0;
++			if (crash && !seen[i].crashed) {
++				seen[i].crashed = true;
++				*first_crash = true;
++			}
++			return c <= 2 || (c % 25) == 0 || *first_crash ? (int)c : 0;
+ 		}
+ 	}
+ 	if (nseen < 96) {
+ 		strlcpy(seen[nseen].n, name, sizeof(seen[nseen].n));
+ 		seen[nseen].c = 1;
++		seen[nseen].crashed = crash;
+ 		nseen++;
+ 	}
++	*first_crash = crash;
+ 	return 1;
+ }
+ #endif
+@@ -2111,7 +2123,8 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	    !(PROC_HAS_EXITREASON(p) && p->p_exit_reason->osr_namespace == 1 && p->p_exit_reason->osr_code == 9) &&
+ 	    !(WIFSIGNALED(rv) && WTERMSIG(rv) == SIGHUP)) {
+ 		static int sweet_exit_logs;
+-		int nth = sweet_exit_should_log(p->p_comm);
++		bool first_crash = false;
++		int nth = sweet_exit_should_log(p->p_comm, WIFSIGNALED(rv) && WTERMSIG(rv) != SIGKILL, &first_crash);
+ 		if (nth && sweet_exit_logs < 300) {
+ 			char sl[184];
+ 			char *desc = PROC_HAS_EXITREASON(p) ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
+@@ -2123,8 +2136,8 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 			    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL,
+ 			    (proc_getcsflags(p) & CS_KILLED) ? " CS_KILLED" : "", desc != NULL ? desc : "");
+ 			sweet_mali_log_str(sl);
+-			/* the reason text, for the first death of each name (we are on the dying thread) */
+-			if (nth == 1 && p == current_proc() && WIFSIGNALED(rv) && WTERMSIG(rv) != SIGKILL) {
++			/* the reason text and backtrace, for the first crash of each name (we are on the dying thread) */
++			if (first_crash && p == current_proc()) {
+ 				sweet_crash_messages(p);
+ 			}
+ 		}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1f983a9..73f7184 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -45,6 +45,29 @@ int sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr,
+ static int sweet_fb_gpu = -1;           /* boot-arg sweetgpucomp=1 */
+ extern "C" void sweet_mali_log_str(const char *s);   /* bsd/dev/sweet_mali.c: line into the pmsg log */
+ static uint64_t sweet_fb_presents;
++/*
++ * 0186: tracker GPU issue 17, a black band over the status-bar clock that shows in apps after quick opens and
++ * closes. After each present the panel buffer is sampled where the iOS status bar is (logical rows 50/66/82, the
++ * clock side x 40-300 and the battery side x 840-1100, 14 points a row) and just under it (row 230, x 40-300). A
++ * present whose clock side is all black (RGB 0) while the row under it is not starts a band episode; the log gets
++ * its start and end with the time since boot, so the user-space lines around it can be matched. At most 6 lines in
++ * 10 s. Off with boot-arg sweetfbband=0; only for the unscaled (1:1, letterboxed) panel.
++ */
++static int sweet_fb_band = -1;
++static bool sweet_fb_band_on;
++static uint64_t sweet_fb_band_start, sweet_fb_band_count, sweet_fb_band_win;
++static uint32_t sweet_fb_band_in_win;
++static bool
++sweet_fb_band_budget(void)
++{
++	uint64_t now = mach_absolute_time(), ns = 0;
++	absolutetime_to_nanoseconds(now - sweet_fb_band_win, &ns);
++	if (sweet_fb_band_win == 0 || ns > 10000000000ULL) {
++		sweet_fb_band_win = now;
++		sweet_fb_band_in_win = 0;
++	}
++	return ++sweet_fb_band_in_win <= 6;
++}
+ 
+ /*
+  * S21 frame pacing (patch 0137; ideas from PixOS patches 0101, 0149, 0343, MIT, own code here):
+@@ -973,6 +996,64 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    sweet_fb_presents, gpu_layers, cpu_layers, mask, *mid, *q);
+ 		sweet_mali_log_str(line);
+ 	}
++	if (sweet_fb_band < 0) {
++		int v = 1;
++		PE_parse_boot_argn("sweetfbband", &v, sizeof(v));
++		sweet_fb_band = v != 0 ? 1 : 0;
++	}
++	if (sweet_fb_band == 1 && !fScaled && fPixels != 0 && (gpu_layers + cpu_layers) != 0) {
++		uint32_t left = 0, right = 0, below = 0, n = 0, nb = 0, last_below = 0;
++		static const int32_t rows[3] = { 50, 66, 82 };
++		for (int32_t lx = 40; lx <= 300; lx += 20) {
++			for (int r = 0; r < 4; r++) {
++				int32_t ly = r < 3 ? rows[r] : 230;
++				for (int side = 0; side < (r < 3 ? 2 : 1); side++) {
++					int32_t x = (side ? lx + 800 : lx) - fOffX, y = ly - fOffY;
++					if (x < 0 || y < 0 || x >= (int32_t)fWidth || y >= (int32_t)fHeight) {
++						continue;
++					}
++					uint32_t px = *(const volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes + (uint64_t)x * 4);
++					bool black = (px & 0x00FFFFFFu) == 0;
++					if (r == 3) {
++						nb++;
++						below += black;
++						last_below = px;
++					} else if (side) {
++						right += black;
++					} else {
++						n++;
++						left += black;
++					}
++				}
++			}
++		}
++		bool band = n != 0 && left == n && nb != 0 && below < nb;
++		if (band) {
++			sweet_fb_band_count++;
++		}
++		if (band != sweet_fb_band_on) {
++			uint64_t up = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &up);
++			sweet_fb_band_on = band;
++			if (band) {
++				sweet_fb_band_start = sweet_fb_presents;
++			}
++			if (sweet_fb_band_budget()) {
++				char line[192];
++				if (band) {
++					snprintf(line, sizeof(line), "fb band: status-bar clock side black at present %llu, %llu.%03llu s: "
++					    "left %u/%u black, right %u/%u, under it %u/%u (%08x); layers gpu %u cpu %u mask %x",
++					    sweet_fb_presents, up / 1000000000ULL, (up / 1000000ULL) % 1000ULL, left, n, right, n, below, nb,
++					    last_below, gpu_layers, cpu_layers, mask);
++				} else {
++					snprintf(line, sizeof(line), "fb band: gone at present %llu, %llu.%03llu s, after %llu presents "
++					    "(%llu band presents since boot)", sweet_fb_presents, up / 1000000000ULL,
++					    (up / 1000000ULL) % 1000ULL, sweet_fb_presents - sweet_fb_band_start, sweet_fb_band_count);
++				}
++				sweet_mali_log_str(line);
++			}
++		}
++	}
+ 	/* S21 GPU compositing marker: 16x16 top-left, green = GPU copied this frame, red = CPU */
+ 	if (sweet_fb_mark && sweet_fb_gpu == 1 && (gpu_layers + cpu_layers) != 0) {
+ 		uint32_t c = cpu_layers == 0 ? 0xFF00FF00u : 0xFFFF0000u;
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 0555544..9a164e6 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -263,6 +263,34 @@ static uint64_t sm_hold_max_ns, sm_wait_max_ns, sm_long_dropped;
+  * still logged. Updated with sm_lock held.
+  */
+ static int sm_bolog = 0;
++/*
++ * 0186: the user-space lines that still filled the ring in log 28 (it kept 0-45 s and 106-175 s): EAGL's GL call
++ * table every 200 frames (~45 lines), ASTC block dumps (16 lines each) and one "V29: small picture" line per small
++ * picture per frame. With boot-arg sweetuserlog=1 (default) the first two are dropped and the third is kept at most
++ * 4 times in 10 s; the gpucomp summary counts what was dropped. A trailing newline is cut (it made an empty line
++ * after each EAGL line). sweetuserlog=0 keeps every line.
++ */
++static int sm_userlog = 1;
++static uint64_t sm_user_dropped;
++static bool
++sm_user_drop(const char *s)
++{
++	static uint64_t win;
++	static uint32_t in_win;
++	if (!strncmp(s, "hakios-gl:   gl", 15) || !strncmp(s, "hakios-gl: astc ", 16)) {
++		return true;
++	}
++	if (!strncmp(s, "hakios-gl: V29: small picture", 29)) {
++		uint64_t now = mach_absolute_time(), ns = 0;
++		absolutetime_to_nanoseconds(now - win, &ns);
++		if (win == 0 || ns > 10000000000ULL) {
++			win = now;
++			in_win = 0;
++		}
++		return ++in_win > 4;
++	}
++	return false;
++}
+ static uint64_t sm_bo_created, sm_bo_created_pages, sm_bo_mapped, sm_bo_freed, sm_bo_freed_pages;
+ static bool
+ sm_long_budget(void)
+@@ -346,7 +374,7 @@ static bool smb_te_nowait;
+  * second the refreshes the mask cost; if it never moves, it is not a counter and these lines say so.
+  */
+ static uint32_t smb_te_cnt_mask, smb_te_cnt_last;
+-static uint64_t smb_te_moved, smb_te_moved_by, smb_te_n_last;
++static uint64_t smb_te_moved, smb_te_moved_by, smb_te_n_last, smb_te_t_last;
+ static bool smb_te_cnt_have;
+ #define SMB_DECON_GLOBAL_CON  (0x20 / 4)
+ #define SMB_DECON_TRIG_CON    (0x30 / 4)
+@@ -724,6 +752,7 @@ SweetMali::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfastflush", &sm_fastflush, sizeof(sm_fastflush));
+ 	PE_parse_boot_argn("sweetmalilock", &sm_vm_unlocked, sizeof(sm_vm_unlocked));
+ 	PE_parse_boot_argn("sweetbolog", &sm_bolog, sizeof(sm_bolog));
++	PE_parse_boot_argn("sweetuserlog", &sm_userlog, sizeof(sm_userlog));
+ 	{
+ 		int metal = 0;
+ 		if (PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal)) && metal != 0) {
+@@ -1493,6 +1522,17 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		memcpy(buf, "user: ", 6);
+ 		memcpy(buf + 6, args->structureInput, n);
+ 		buf[6 + n] = 0;
++		if (sm_userlog) {
++			size_t len = strlen(buf);
++			while (len > 6 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
++				buf[--len] = 0;
++			}
++			if (sm_user_drop(buf + 6)) {
++				sm_user_dropped++;
++				ret = kIOReturnSuccess;
++				break;
++			}
++		}
+ 		sweet_mali_log_str(buf);
+ 		ret = kIOReturnSuccess;
+ 		break;
+@@ -1857,12 +1897,23 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 				    "%llu masked copies (+%llu in all); GLOBAL_CON %x TRIG_CON %x", tc, smb_te_cnt_last,
+ 				    (uint32_t)(uint16_t)(tc - smb_te_cnt_last), smb_te_n - smb_te_n_last, smb_te_moved, smb_te_moved_by,
+ 				    smb_decon[SMB_DECON_GLOBAL_CON], smb_decon[SMB_DECON_TRIG_CON]);
++				{       /* 0186: the panel's TE rate since the last summary, from mach time (the software vsync is 60.00 Hz) */
++					uint64_t t = mach_absolute_time(), ns = 0, d = (uint16_t)(tc - smb_te_cnt_last);
++					absolutetime_to_nanoseconds(t - smb_te_t_last, &ns);
++					if (smb_te_t_last != 0 && ns > 1000000000ULL) {
++						uint64_t mhz = d * 1000000000ULL * 1000ULL / ns;   /* millihertz */
++						sm_log("gpucomp te: %llu TEs in %llu ms: %llu.%03llu Hz", d, ns / 1000000ULL, mhz / 1000ULL,
++						    mhz % 1000ULL);
++					}
++					smb_te_t_last = t;
++				}
+ 				smb_te_cnt_last = tc;
+ 				smb_te_n_last = smb_te_n;
+ 			}
+-			sm_log("gpucomp bo: %llu created (%llu MB), %llu mapped, %llu freed (%llu MB); %llu live, %llu MB",
+-			    sm_bo_created, sm_bo_created_pages >> 8, sm_bo_mapped, sm_bo_freed, sm_bo_freed_pages >> 8,
+-			    sm_bo_created - sm_bo_freed, (sm_bo_created_pages - sm_bo_freed_pages) >> 8);
++			sm_log("gpucomp bo: %llu created (%llu MB), %llu mapped, %llu freed (%llu MB); %llu live, %llu MB; "
++			    "user lines dropped %llu", sm_bo_created, sm_bo_created_pages >> 8, sm_bo_mapped, sm_bo_freed,
++			    sm_bo_freed_pages >> 8, sm_bo_created - sm_bo_freed, (sm_bo_created_pages - sm_bo_freed_pages) >> 8,
++			    sm_user_dropped);
+ 			sm_log("gpucomp: sm_lock longest hold %llu ms, longest wait %llu ms, long lines dropped %llu",
+ 			    sm_hold_max_ns / 1000000ULL, sm_wait_max_ns / 1000000ULL, sm_long_dropped);
+ 		}
