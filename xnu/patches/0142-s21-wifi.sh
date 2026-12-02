@@ -208,7 +208,7 @@ patch -l -p0 <<'EOF_REDWOOD_SFHLLC_TRAP'
 +           continue;
 +       }
 +       while (k < 48) {
-+           uint8_t c = tcm_r8(v + k);
++           uint8_t c = (uint8_t)(tcm_r32((v + k) & ~3u) >> (8u * ((v + k) & 3u)));
 +
 +           if (c < 0x20 || c > 0x7e) {
 +               break;
@@ -260,7 +260,7 @@ patch -l -p0 <<'EOF_REDWOOD_SFHLLC_TRAP'
 +
 +       if (cap != NULL && iovar(false, "cap", cap, 1023) == 0) {
 +           cap[1023] = '\0';
-+           host_sfhllc = strnstr(cap, "host_sfhllc", 1023) != NULL;
++           host_sfhllc = strstr(cap, "host_sfhllc") != NULL;
 +       }
 +       if (cap != NULL) {
 +           kfree_data(cap, 1024);
