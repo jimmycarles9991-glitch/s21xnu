@@ -601,3 +601,5 @@ Kit 24's link down is `event 16 ... reason 1` = WLC_E_LINK_BCN_LOSS (bcmevent.h)
 
 **0177 (2026-12-02): an IONetworkStack.** IOService.cpp: class IONetworkStack (IOService) published on the platform expert as early as the thread watch's thread runs, with a type-0 user client that opens; interface registration through it (setProperties) is logged and refused -- RedwoodWLAN, the only IONetworkInterface, already has its BSD Name. Boot-arg sweetnetstack=0 off. Log lines "netstack: ...". The thread watch now looks only at 30 and 100 s (log 18 lost its start to it).
 
+**Kit 36 (log 19, 2026-12-02): Settings > Wi-Fi fixed.** `netstack: opened by pid 35` (configd), wifid asks en0 at 22.3 s and scans from 23.2 s (was 313-315 s); joined at 129.0 s when the user picked the network. `jetsam: driverkitd[67] memory limit 6/6 MB -> 32/32 MB (sweetdkmem)` and no driverkitd crash any more (nor the AegirPoster crash loop of log 17). `iobusy 30s: root busy 0`. `drop: no pack at block 54743040`, as expected before the GPU pack is written.
+
