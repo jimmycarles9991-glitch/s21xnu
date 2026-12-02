@@ -607,3 +607,5 @@ Kit 24's link down is `event 16 ... reason 1` = WLC_E_LINK_BCN_LOSS (bcmevent.h)
 
 **0178, 0179 (2026-12-02): the S21+ IOSurface fixes, unchanged.** 0178 = S21+ 0146: SweetSurface refuses the wrap selectors 6/7 (client image/memory) instead of answering a zeroed success that left an IOSurfaceClient with NULL pointers (exactly the fault above, which the S21+ saw too). 0179 = S21+ 0147: 'w30r'/'l10r'/'w30R' surfaces published as BGRA (makes 0172 mostly moot), and a surface over client memory gets its starting pixels copied in.
 
+**0180 (2026-12-02): the S21+ Mali changes.** testing-mesa-port changed its 0111/0112 scripts after our base (V19-V21 of its GPU work): pool_alloc() logs exhaustion, ctx unmap frees empty L3 leaf tables (table_empty), a job timeout walks the faulting VA's page tables, SweetMali allows 512 BOs and 768 MiB (was 256 and 512 MiB, which its UI filled), and BO create/map/free are logged, with the pages of a failed map undone. Made here as a patch to the files our 0111/0112 create (diff of the two heredocs), without its Bluetooth (0142a) and USB network (0149) start calls.
+
