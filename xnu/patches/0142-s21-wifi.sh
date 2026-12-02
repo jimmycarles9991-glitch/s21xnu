@@ -1179,3 +1179,25 @@ EOF_SWEET_SRC
 for f in sweet_wifi.c redwood_bcm4375.c redwood_sta.c redwood_net.c redwood_apple80211.c lx_wpa.c; do
 	grep -q "bsd/dev/$f" bsd/conf/files || printf 'bsd/dev/%s\t\tstandard\n' "$f" >> bsd/conf/files
 done
+# Diagnostic only (no behaviour change): p3s 0162 says shared v6/7 offsets 64..75
+# are host_scb_addr/size, while our scratch_init() still writes a 1024-byte ring-update
+# buffer there. Read flags2 and the firmware's host_scb_size before we overwrite it,
+# then log what we actually wrote. The next candidate depends on these values.
+patch -p0 <<'EOF_REDWOOD_HOST_SCB_DIAG'
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -123,0 +124,4 @@
++#define SH_HOST_SCB_ADDR        64              /* diagnostic: version 6/7 bcmpcie host_scb_addr */
++#define SH_HOST_SCB_SIZE        72              /* diagnostic: firmware-written host_scb_size */
++#define SH_FLAGS2               80              /* diagnostic: pciedev_shared.flags2 */
++#define SH2_HSCB                0x800           /* diagnostic: PCIE_SHARED2_HSCB */
+@@ -907,0 +911,3 @@
++	blog("scratch diag after writes: shared+64 %#x, +68 %#x, +72 %#x; host_cap %#x",
++	    tcm_r32(shared_addr + SH_HOST_SCB_ADDR), tcm_r32(shared_addr + SH_HOST_SCB_ADDR + 4),
++	    tcm_r32(shared_addr + SH_HOST_SCB_SIZE), tcm_r32(shared_addr + SH_HOST_CAP));
+@@ -2027,0 +2034,4 @@
++		blog("shared2 diag: flags2 %#x, host scb %#x%08x size %u, hscb %s",
++		    tcm_r32(shared_addr + SH_FLAGS2), tcm_r32(shared_addr + SH_HOST_SCB_ADDR + 4),
++		    tcm_r32(shared_addr + SH_HOST_SCB_ADDR), tcm_r32(shared_addr + SH_HOST_SCB_SIZE),
++		    (tcm_r32(shared_addr + SH_FLAGS2) & SH2_HSCB) ? "asked" : "not asked");
+EOF_REDWOOD_HOST_SCB_DIAG
