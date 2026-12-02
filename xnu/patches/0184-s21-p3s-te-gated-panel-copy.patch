@@ -6,15 +6,15 @@ the GS101 DECON (cal_9845/regs-decon.h), matching the bits S21-baremetal lab pat
 copies log the registers seen, and the wait is dropped if the idle bit never shows in 32 copies. Boot-arg sweetdecon
 moves the base (default 0x19f00000). (2) sm_hold_note logs every hold over 100 ms (no 32-line cap) and a new
 sm_wait_note every lock wait over 1 s, both with the time since boot and the calling process, at most 8 lines in 10 s;
-the gpucomp summary adds the longest hold and wait. Log 26 had a 16.8 s lock wait (a Safari freeze) and no line said
-who held the lock.
+the gpucomp summary adds the longest hold and wait, so the freeze seen opening Safari (log 26) can be traced or ruled
+out. (Log 26's S21DRM lock max is 16.8 ms, one panel copy; an earlier note misread it as 16.8 s.)
 
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
 index b230633..1405140 100644
 --- a/iokit/Kernel/arm/SweetMali.cpp
 +++ b/iokit/Kernel/arm/SweetMali.cpp
 @@ -247,20 +247,167 @@ static int sm_fastflush = 1;    /* boot-arg sweetfastflush=0: per-page flush_dca
-  * showed a submit waiting 16.8 s for the lock. Boot-arg sweetmalilock=1 (default) does that VM work before taking
+  * lock max, 16.8 ms, is one panel copy, not this). Boot-arg sweetmalilock=1 (default) does that VM work before taking
   * sm_lock; 0 = as before. */
  static int sm_vm_unlocked = 1;
 -/* log sm_lock holds (or VM work before the lock) longer than 100 ms, with what held it; at most 32 lines */
@@ -22,8 +22,8 @@ index b230633..1405140 100644
 +extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +/*
 + * 0184: long sm_lock holds and waits, with the time since boot and the calling process. 0181 logged at most 32 holds
-+ * per boot and no time: log 26 showed a submit waiting 16.8 s for the lock (the Safari freeze) and nothing said who
-+ * held it. Now every hold over 100 ms and every wait over 1 s is logged, at most 8 lines in any 10 s, and the
++ * per boot and no time, so a freeze (one opening Safari, log 26) could not be traced to a holder or ruled out. Now
++ * every hold over 100 ms and every wait over 1 s is logged, at most 8 lines in any 10 s, and the
 + * longest of each kind is kept for the gpucomp summary.
 + */
 +static uint64_t sm_hold_max_ns, sm_wait_max_ns, sm_long_dropped;

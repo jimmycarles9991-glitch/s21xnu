@@ -1,7 +1,7 @@
 S21 Ultra (p3s): SweetMali does the VM work of a BO create (wired kernel pages + bzero) and of an IOSurface import
 (prepare() wires the client's pages) before it takes sm_lock. Under memory pressure (an app opening) that work can
-wait seconds for free pages, and under the lock it stalled every GPU client: log 22 (kit 38) showed a submit
-waiting 7.1 s and later 16.8 s for the lock, which matches the stalls seen when opening apps. The checks under
+wait for free pages, and under the lock every GPU client waits for it (log 22's S21DRM lock max of 7.1 and 16.8 ms,
+first misread as seconds, is one panel copy, not this stall). The checks under
 the lock are unchanged; what they do not take is released after the unlock. Holds of sm_lock (and VM work) longer
 than 100 ms are logged as "long hold: <what> ..." (at most 32 lines), including the vsync panel copy and client
 close. Boot-arg sweetmalilock=0 restores the old order.
@@ -15,8 +15,8 @@ index ce2a48b..b230633 100644
  }
  static int sm_fastflush = 1;    /* boot-arg sweetfastflush=0: per-page flush_dcache64 as before */
 +/* 0181: a BO allocation (wired kernel pages + bzero) and an IOSurface import (prepare() wires the client's pages) can
-+ * wait seconds for free pages while an app opens. Done under sm_lock, they stalled every GPU client: log 22 (kit 38)
-+ * showed a submit waiting 16.8 s for the lock. Boot-arg sweetmalilock=1 (default) does that VM work before taking
++ * wait for free pages while an app opens, and done under sm_lock every GPU client waits for it (log 22's S21DRM
++ * lock max, 16.8 ms, is one panel copy, not this). Boot-arg sweetmalilock=1 (default) does that VM work before taking
 + * sm_lock; 0 = as before. */
 +static int sm_vm_unlocked = 1;
 +/* log sm_lock holds (or VM work before the lock) longer than 100 ms, with what held it; at most 32 lines */
