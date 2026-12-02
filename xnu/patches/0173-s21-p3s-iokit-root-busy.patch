@@ -1,0 +1,164 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 59c834e..1c0cc76 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1191,6 +1191,12 @@ IOService::startDeferredMatches(void)
+ #endif /* !NO_KEXTD */
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* 0173: the root's busy hold for the IOKit daemon is dropped once, by whichever comes first: the daemon's check-in
++ * or sweet_iokit_release_root_busy() (the daemon gone for good, as driverkitd killed by jetsam at boot) */
++static volatile UInt32 sweet_root_busy_released;
++#endif
++
+ void
+ IOService::iokitDaemonLaunched(void)
+ {
+@@ -1200,7 +1206,15 @@ IOService::iokitDaemonLaunched(void)
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (OSCompareAndSwap(0, 1, &sweet_root_busy_released)) {
++		getServiceRoot()->adjustBusy(-1);
++	} else {
++		IOLog("sweet: " kIOKitDaemonName " checked in after the root's busy hold was already dropped\n");
++	}
++#else
+ 	getServiceRoot()->adjustBusy(-1);
++#endif
+ 	IOService::publishUserResource(gIOResourceIOKitKey);
+ #endif /* !NO_KEXTD */
+ }
+@@ -9087,3 +9101,98 @@ OSMetaClassDefineReservedUnused(IOService, 44);
+ OSMetaClassDefineReservedUnused(IOService, 45);
+ OSMetaClassDefineReservedUnused(IOService, 46);
+ OSMetaClassDefineReservedUnused(IOService, 47);
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0173 (S21 p3s): the registry held busy. Log 17 (kit 34): wifid's thread sits in SystemConfiguration's
++ * __wait_for_IOKit_to_quiesce (_SCNetworkInterfaceCopyAllWithPreferences, through dispatch_once) from 16.9 s to
++ * 313.4 s, until configd's InterfaceNamer stops waiting for the registry to go quiet; Settings > Wi-Fi has nothing
++ * to show meanwhile. The registry root carries one busy count until the IOKit daemon (driverkitd here, kIOKitDaemonName)
++ * checks in (iokitDaemonLaunched()), and driverkitd is killed by jetsam at boot (namespace 1, reason 7: its
++ * per-process memory limit) in every log since kit 13.
++ * sweet_iokit_busy_dump(): the root's busy count, whether the daemon checked in, and the busy leaves (as
++ * waitQuietWithOptions() lists them for its timeout panic).
++ * sweet_iokit_release_root_busy(): when the daemon has not checked in by then, drops the root's hold once (no
++ * deferred matching is started: that still waits for the daemon). Boot-arg sweetiobusy=<s> (default 30), 0 = never.
++ */
++extern "C" void sweet_mali_log_str(const char *s);
++extern "C" void sweet_iokit_busy_dump(unsigned at);
++extern "C" void sweet_iokit_release_root_busy(unsigned at);
++
++extern "C" void
++sweet_iokit_busy_dump(unsigned at)
++{
++	IOService          * root = IOService::getServiceRoot();
++	IORegistryIterator * iter;
++	OSOrderedSet       * set = NULL;
++	OSOrderedSet       * leaves;
++	IOService          * next;
++	IOService          * nextParent;
++	char                 b[200];
++	unsigned             n = 0;
++
++	if (root == NULL) {
++		return;
++	}
++	snprintf(b, sizeof(b), "iobusy %us: root busy %u, %s %s checked in%s", at, root->getBusyState(),
++	    kIOKitDaemonName, OSKext::iokitDaemonActive() ? "has" : "has not",
++	    sweet_root_busy_released ? ", the daemon's hold is dropped" : "");
++	sweet_mali_log_str(b);
++	if (root->getBusyState() == 0) {
++		return;
++	}
++	iter = IORegistryIterator::iterateOver(root, gIOServicePlane, kIORegistryIterateRecursively);
++	leaves = OSOrderedSet::withCapacity(4);
++	if (iter) {
++		set = iter->iterateAll();
++	}
++	if (leaves && set) {
++		set->setObject(root);
++		while ((next = (IOService *) set->getLastObject())) {
++			if (next->getBusyState()) {
++				leaves->setObject(next);
++				nextParent = next;
++				while ((nextParent = nextParent->getProvider())) {
++					set->removeObject(nextParent);
++					leaves->removeObject(nextParent);
++				}
++			}
++			set->removeObject(next);
++		}
++		while ((next = (IOService *) leaves->getLastObject()) && n < 16) {
++			IOService *prov = next->getProvider();
++
++			snprintf(b, sizeof(b), "iobusy %us: '%s' %s busy %u, provider '%s' %s", at, next->getName(),
++			    next->getMetaClass()->getClassName(), next->getBusyState(),
++			    prov ? prov->getName() : "-", prov ? prov->getMetaClass()->getClassName() : "-");
++			sweet_mali_log_str(b);
++			leaves->removeObject(next);
++			n++;
++		}
++	}
++	OSSafeReleaseNULL(leaves);
++	OSSafeReleaseNULL(set);
++	OSSafeReleaseNULL(iter);
++}
++
++extern "C" void
++sweet_iokit_release_root_busy(unsigned at)
++{
++	static int after = -1;
++	char b[160];
++
++	if (after < 0) {
++		after = 30;
++		PE_parse_boot_argn("sweetiobusy", &after, sizeof(after));
++	}
++	if (after == 0 || at < (unsigned)after || OSKext::iokitDaemonActive()) {
++		return;
++	}
++	if (OSCompareAndSwap(0, 1, &sweet_root_busy_released)) {
++		IOService::getServiceRoot()->adjustBusy(-1);
++		snprintf(b, sizeof(b), "iobusy %us: %s has not checked in: the root's busy hold for it is dropped (sweetiobusy=%d)",
++		    at, kIOKitDaemonName, after);
++		sweet_mali_log_str(b);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/osfmk/kern/sweet_threadwatch.c b/osfmk/kern/sweet_threadwatch.c
+index b4a93a3..b573300 100644
+--- a/osfmk/kern/sweet_threadwatch.c
++++ b/osfmk/kern/sweet_threadwatch.c
+@@ -32,6 +32,8 @@ extern void sweet_mali_log_str(const char *s);
+ extern int vsnprintf(char *, size_t, const char *, va_list);
+ extern char *proc_best_name(struct proc *p);
+ void sweet_threadwatch_start(void);
++extern void sweet_iokit_busy_dump(unsigned at);           /* 0173: iokit/Kernel/IOService.cpp */
++extern void sweet_iokit_release_root_busy(unsigned at);
+ 
+ #define TW_THREADS      48
+ #define TW_FRAMES       16
+@@ -47,7 +49,7 @@ struct tw_thread {
+ };
+ 
+ static char tw_name[32] = "wifid";
+-static const unsigned tw_at[] = { 45, 100, 180, 260 };
++static const unsigned tw_at[] = { 30, 45, 100, 180, 260, 330 };   /* 0173: + 30 s and 330 s */
+ 
+ static void
+ tw_log(const char *fmt, ...)
+@@ -206,7 +208,9 @@ tw_thread(void *arg, wait_result_t wr)
+ 			assert_wait_deadline((event_t)&tw_at, THREAD_UNINT, deadline);
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 		}
++		sweet_iokit_busy_dump(tw_at[i]);
+ 		tw_snapshot(tw_at[i]);
++		sweet_iokit_release_root_busy(tw_at[i]);
+ 	}
+ 	/* returning ends the thread (thread_continue -> thread_terminate_self) */
+ }
