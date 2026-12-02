@@ -12,10 +12,10 @@ index 9d98c50..cb06c5a 100644
  osfmk/kdp/kdp_core.c			optional mach_kdp
 diff --git a/osfmk/kern/sweet_threadwatch.c b/osfmk/kern/sweet_threadwatch.c
 new file mode 100644
-index 0000000..b142e71
+index 0000000..b4a93a3
 --- /dev/null
 +++ b/osfmk/kern/sweet_threadwatch.c
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,235 @@
 +/*
 + * 0171: what a named process's threads are waiting for, a few times after boot (S21 p3s).
 + *
@@ -42,10 +42,12 @@ index 0000000..b142e71
 +#include <mach/arm/thread_status.h>
 +#include <arm/thread.h>
 +#include <pexpert/pexpert.h>
-+#include <libkern/libkern.h>
++#include <kern/misc_protos.h>
++#include <string.h>
 +#include <stdarg.h>
 +
 +extern void sweet_mali_log_str(const char *s);
++extern int vsnprintf(char *, size_t, const char *, va_list);
 +extern char *proc_best_name(struct proc *p);
 +void sweet_threadwatch_start(void);
 +
@@ -224,7 +226,7 @@ index 0000000..b142e71
 +		}
 +		tw_snapshot(tw_at[i]);
 +	}
-+	thread_terminate(current_thread());
++	/* returning ends the thread (thread_continue -> thread_terminate_self) */
 +}
 +
 +void
