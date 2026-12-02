@@ -589,3 +589,7 @@ Kit 24's link down is `event 16 ... reason 1` = WLC_E_LINK_BCN_LOSS (bcmevent.h)
 
 **0174 (2026-12-02): driverkitd's memory limit.** kern_memorystatus.c: memorystatus_update() and memorystatus_set_memlimit_properties() raise driverkitd's limits fourfold (at least 32 MB) and log the old and new ones (`jetsam: driverkitd[..] memory limit A/I MB -> ...`). Boot-arg sweetdkmem=0 off. If it still dies, the log shows by how much it outgrew the limit.
 
+**GPU, 2026-12-02: the S21+ Mesa route.** tools/linux-mesa-ios is copied unchanged from jimmycarles9991-glitch/s21xnu testing-mesa-port at f4de1cf (see tools/linux-mesa-ios/IMPORTED.md; HakiOS EAGL bridge, MIT) and .github/workflows/mesa-ios.yml builds it on a macOS runner (Mesa 26.2.4 tarball pinned by SHA-256): libs21drm (the SweetMali IOKit shim), Mesa EGL/GLESv2/gallium with Panfrost and the G78 model row, libs21eagl (CoreAnimation's GLES fallback in backboardd) and s21-gpu-test. Our SweetMali (0112) has the selectors the shim uses; the S21+ branch only raised its limits (512 BOs, 768 MiB) and added logs, not yet carried here.
+
+**0175 (2026-12-02): EAGL injection into backboardd.** The S21+ patches 0145 and 0148 as one (S21-baremetal PR #131 had it under lab/, where no build applies it): bsd/dev/s21_eagl.c appends DYLD_INSERT_LIBRARIES=/usr/bin/libs21eagl.dylib to backboardd's environment for its first four launches of a boot when that file exists (otherwise stock), and sweet_amfi.c lets it through. Boot-arg s21eagl=0 off. Inert until the dylib is in the root.
+
