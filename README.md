@@ -17,11 +17,12 @@ data.
 | Battery reporting | Works |
 | Storage writes (mapped UFS writes, patches 0152, 0165) | Works |
 | GPU (Mali-G78 frame copy, letterboxed) | In progress |
-| Wi-Fi (BCM4389: firmware, scan, association; receive path open) | In progress (0153-0164) |
+| Wi-Fi (BCM4389: firmware, scan, WPA2 join, traffic; kit 32) | In progress (0153-0164, 0166-0168) |
+| Clock (S2MPS23 RTC read at boot, 0169) | In progress |
 | Audio, camera, Bluetooth, cellular | Not implemented |
 
 p3s patches in `xnu/patches/`: 0146-0148 and 0151 (panel, display and touch), 0149-0150 and
-0153-0155 and 0157-0164 (BCM4389 Wi-Fi), 0152 and 0165 (mapped UFS writes), 0156 (sampler and IOKit
+0153-0155 and 0157-0164 and 0166-0168 (BCM4389 Wi-Fi), 0152 and 0165 (mapped UFS writes), 0156 (sampler and IOKit
 trace into the pstore log). Each one is described in [`NOTES.md`](NOTES.md).
 The kernel is built by the `xnu` workflow (manual dispatch).
 
