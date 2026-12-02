@@ -259,8 +259,22 @@ patch -l -p0 <<'EOF_REDWOOD_SFHLLC_TRAP'
 +       char *cap = kalloc_data(1024, Z_WAITOK | Z_ZERO);
 +
 +       if (cap != NULL && iovar(false, "cap", cap, 1023) == 0) {
++           static const char needle[] = "host_sfhllc";
++           const size_t nlen = sizeof(needle) - 1;
++           size_t i;
++
 +           cap[1023] = '\0';
-+           host_sfhllc = strstr(cap, "host_sfhllc") != NULL;
++           host_sfhllc = false;
++           for (i = 0; i + nlen <= 1023 && cap[i] != '\0'; i++) {
++               size_t j;
++
++               for (j = 0; j < nlen && cap[i + j] == needle[j]; j++) {
++               }
++               if (j == nlen) {
++                   host_sfhllc = true;
++                   break;
++               }
++           }
 +       }
 +       if (cap != NULL) {
 +           kfree_data(cap, 1024);
