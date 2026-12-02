@@ -246,7 +246,7 @@ patch -l -p0 <<'EOF_REDWOOD_SFHLLC_TRAP'
         ioctl_owner = THREAD_NULL;
         lck_mtx_unlock(&ioctl_lock);
         return -1001;
-@@ -2049,6 +2104,23 @@
+@@ -2049,6 +2104,37 @@
     log_text("ver", 256);
     /* the firmware's features: "idsup" (its own WPA2 supplicant), "sae" (WPA3-Personal in the firmware), "mfp" */
     log_text("cap", 1024);
