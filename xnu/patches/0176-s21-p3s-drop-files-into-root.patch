@@ -1,0 +1,289 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b85e07f..4b2c2e6 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -107,6 +107,7 @@ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/s21_eagl.c			standard
++bsd/dev/s21_drop.c			standard
+ bsd/dev/sweet_touch.c                  standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/s21_drop.c b/bsd/dev/s21_drop.c
+new file mode 100644
+index 0000000..2579147
+--- /dev/null
++++ b/bsd/dev/s21_drop.c
+@@ -0,0 +1,252 @@
++/*
++ * 0176: files dropped into the iOS root at boot (S21 p3s).
++ *
++ * The iOS root is an HFS+ image in the tail of userdata, which Android cannot write as a file system; a new root image
++ * per GPU test would be gigabytes. So, like the Wi-Fi firmware blob (0153), Android writes a pack of files into the
++ * tail (S21-baremetal lab/s21xnu-p3s/gpu/gpu_drop_write.py) and this copies them into the root once it is mounted,
++ * before launchd starts (bsdinit_task), so backboardd's EAGL injection (0175) finds /usr/bin/libs21eagl.dylib.
++ *
++ * boot-arg s21drop=<partition-relative 4 KiB block>, read with sweet_ufs_read_tail() (ufsmapw window only).
++ * Block 0 of the pack: "S21XNU-DROP-1\0\0\0", u32 count; from byte 32 one 160-byte entry per file: path[96]
++ * (absolute, /usr/bin/ only, no "..", NUL-terminated), u32 first block (relative to the pack), u32 bytes, u32 mode,
++ * u32 reserved, sha256[32], 16 free. Each file: if the root already has it with that SHA-256 it is left alone;
++ * otherwise the pack's copy is read and checked (SHA-256) first, then written over the path (O_TRUNC, fsync) and
++ * read back and checked again. Nothing is deleted. Every step goes to the kernel log ("drop: ...").
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/vnode.h>
++#include <sys/mount.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <kern/kalloc.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++#include <libkern/crypto/sha2.h>
++#include <stdarg.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern int sweet_ufs_read_tail(uint64_t pblk, void *dst, uint64_t len);
++extern void sweet_mali_log_str(const char *s);
++void s21_drop_install(void);
++
++#define DROP_MAGIC      "S21XNU-DROP-1\0\0"
++#define DROP_BLOCK      4096u
++#define DROP_ENTRY      160u
++#define DROP_MAX_FILE   (96u << 20)
++#define DROP_CHUNK      (1u << 20)
++
++static void
++dlog(const char *fmt, ...)
++{
++	char b[200];
++	va_list ap;
++
++	va_start(ap, fmt);
++	vsnprintf(b, sizeof(b), fmt, ap);
++	va_end(ap);
++	printf("%s\n", b);
++	sweet_mali_log_str(b);
++}
++
++static void
++hex8(const uint8_t *d, char *out)
++{
++	static const char h[] = "0123456789abcdef";
++
++	for (int i = 0; i < 8; i++) {
++		out[i * 2] = h[d[i] >> 4];
++		out[i * 2 + 1] = h[d[i] & 15];
++	}
++	out[16] = 0;
++}
++
++/* SHA-256 of the pack's copy (pblk.., bytes), read in chunks */
++static int
++pack_sha(uint64_t pblk, uint32_t bytes, uint8_t *buf, uint8_t out[32])
++{
++	SHA256_CTX c;
++	uint32_t done = 0;
++
++	SHA256_Init(&c);
++	while (done < bytes) {
++		uint32_t n = MIN(bytes - done, DROP_CHUNK);
++		int e = sweet_ufs_read_tail(pblk + done / DROP_BLOCK, buf, n);
++		if (e) {
++			return e;
++		}
++		SHA256_Update(&c, buf, n);
++		done += n;
++	}
++	SHA256_Final(out, &c);
++	return 0;
++}
++
++/* SHA-256 and size of the file in the root; ENOENT if there is none */
++static int
++file_sha(const char *path, uint8_t *buf, uint8_t out[32], uint64_t *size, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	SHA256_CTX c;
++	off_t off = 0;
++	int e = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++
++	if (e) {
++		return e;
++	}
++	SHA256_Init(&c);
++	for (;;) {
++		int resid = 0;
++		e = vn_rdwr(UIO_READ, vp, (caddr_t)buf, DROP_CHUNK, off, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		if (e) {
++			break;
++		}
++		int got = DROP_CHUNK - resid;
++		if (got <= 0) {
++			break;
++		}
++		SHA256_Update(&c, buf, (size_t)got);
++		off += got;
++		if (off > (off_t)DROP_MAX_FILE) {
++			e = EFBIG;
++			break;
++		}
++	}
++	vnode_close(vp, FREAD, ctx);
++	if (!e) {
++		SHA256_Final(out, &c);
++		*size = (uint64_t)off;
++	}
++	return e;
++}
++
++static int
++file_write(const char *path, uint64_t pblk, uint32_t bytes, uint32_t mode, uint8_t *buf, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	uint32_t done = 0;
++	int e = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, (int)(mode & 0777), 0, &vp, ctx);
++
++	if (e) {
++		return e;
++	}
++	while (done < bytes && !e) {
++		uint32_t n = MIN(bytes - done, DROP_CHUNK);
++		int resid = 0;
++
++		e = sweet_ufs_read_tail(pblk + done / DROP_BLOCK, buf, n);
++		if (!e) {
++			e = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)n, (off_t)done, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (!e && resid) {
++				e = EIO;
++			}
++		}
++		done += n;
++	}
++	if (!e) {
++		e = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	vnode_close(vp, FWRITE, ctx);
++	return e;
++}
++
++static bool
++path_ok(const char *p)
++{
++	size_t n = strnlen(p, 96);
++
++	if (n == 0 || n >= 96 || strncmp(p, "/usr/bin/", 9) != 0 || n == 9) {
++		return false;
++	}
++	if (strnstr(p, "..", n) != NULL || strchr(p + 9, '/') != NULL) {
++		return false;
++	}
++	return true;
++}
++
++void
++s21_drop_install(void)
++{
++	uint64_t blk = 0;
++	uint8_t *hdr = NULL, *buf = NULL;
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t count;
++	unsigned wrote = 0, same = 0, bad = 0;
++
++	if (!PE_parse_boot_argn("s21drop", &blk, sizeof(blk)) || blk == 0) {
++		return;
++	}
++	hdr = kalloc_data(DROP_BLOCK, Z_WAITOK | Z_ZERO);
++	buf = kalloc_data(DROP_CHUNK, Z_WAITOK);
++	if (hdr == NULL || buf == NULL) {
++		dlog("drop: no memory");
++		goto out;
++	}
++	if (sweet_ufs_read_tail(blk, hdr, DROP_BLOCK) != 0 || memcmp(hdr, DROP_MAGIC, 16) != 0) {
++		dlog("drop: no pack at block %llu", blk);
++		goto out;
++	}
++	memcpy(&count, hdr + 16, 4);
++	if (count == 0 || count > (DROP_BLOCK - 32) / DROP_ENTRY) {
++		dlog("drop: pack at block %llu has %u files: refused", blk, count);
++		goto out;
++	}
++	dlog("drop: pack at block %llu, %u files", blk, count);
++	for (uint32_t i = 0; i < count; i++) {
++		const uint8_t *e = hdr + 32 + i * DROP_ENTRY;
++		char path[96], h1[17], h2[17];
++		uint32_t first, bytes, mode;
++		uint8_t want[32], got[32];
++		uint64_t size = 0;
++		int r;
++
++		memcpy(path, e, 96);
++		path[95] = 0;
++		memcpy(&first, e + 96, 4);
++		memcpy(&bytes, e + 100, 4);
++		memcpy(&mode, e + 104, 4);
++		memcpy(want, e + 112, 32);
++		hex8(want, h1);
++		if (!path_ok(path) || first == 0 || bytes == 0 || bytes > DROP_MAX_FILE) {
++			dlog("drop: entry %u refused (path, block or size)", i);
++			bad++;
++			continue;
++		}
++		r = file_sha(path, buf, got, &size, ctx);
++		if (r == 0 && size == bytes && memcmp(got, want, 32) == 0) {
++			same++;
++			continue;
++		}
++		r = pack_sha(blk + first, bytes, buf, got);
++		if (r || memcmp(got, want, 32) != 0) {
++			hex8(got, h2);
++			dlog("drop: %s: the pack's copy is wrong (err %d, sha %s, want %s); not written", path, r, h2, h1);
++			bad++;
++			continue;
++		}
++		r = file_write(path, blk + first, bytes, mode, buf, ctx);
++		if (r == 0) {
++			r = file_sha(path, buf, got, &size, ctx);
++		}
++		if (r || size != bytes || memcmp(got, want, 32) != 0) {
++			dlog("drop: %s: write failed (err %d, %llu bytes)", path, r, size);
++			bad++;
++			continue;
++		}
++		dlog("drop: %s: %u bytes written, sha256 %s", path, bytes, h1);
++		wrote++;
++	}
++	dlog("drop: done: %u written, %u already there, %u failed", wrote, same, bad);
++out:
++	if (buf) {
++		kfree_data(buf, DROP_CHUNK);
++	}
++	if (hdr) {
++		kfree_data(hdr, DROP_BLOCK);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb2a2bf..372d7e7 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1098,6 +1098,14 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* 0176: files written from Android into the iOS tail (boot-arg s21drop) go into the root before launchd */
++	{
++		extern void s21_drop_install(void);
++		s21_drop_install();
++	}
++#endif
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
