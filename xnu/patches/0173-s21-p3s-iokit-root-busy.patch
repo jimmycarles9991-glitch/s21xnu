@@ -43,7 +43,7 @@ index 59c834e..1c0cc76 100644
 + * 313.4 s, until configd's InterfaceNamer stops waiting for the registry to go quiet; Settings > Wi-Fi has nothing
 + * to show meanwhile. The registry root carries one busy count until the IOKit daemon (driverkitd here, kIOKitDaemonName)
 + * checks in (iokitDaemonLaunched()), and driverkitd is killed by jetsam at boot (namespace 1, reason 7: its
-+ * per-process memory limit) in every log since kit 13.
++ * per-process memory limit) in every log from kit 32 to kit 34 (logs 14-17).
 + * sweet_iokit_busy_dump(): the root's busy count, whether the daemon checked in, and the busy leaves (as
 + * waitQuietWithOptions() lists them for its timeout panic).
 + * sweet_iokit_release_root_busy(): when the daemon has not checked in by then, drops the root's hold once (no
