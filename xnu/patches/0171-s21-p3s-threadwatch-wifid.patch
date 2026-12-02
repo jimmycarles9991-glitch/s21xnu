@@ -1,0 +1,267 @@
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 9d98c50..cb06c5a 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -70,6 +70,7 @@ osfmk/UserNotification/KUNCUserNotifications.c	standard
+ 
+ osfmk/kdp/kdp.c			optional config_kdp_interactive_debugging
+ osfmk/kern/kern_stackshot.c	standard
++osfmk/kern/sweet_threadwatch.c	standard
+ osfmk/kdp/kdp_common.c			standard
+ osfmk/kdp/kdp_udp.c			optional mach_kdp
+ osfmk/kdp/kdp_core.c			optional mach_kdp
+diff --git a/osfmk/kern/sweet_threadwatch.c b/osfmk/kern/sweet_threadwatch.c
+new file mode 100644
+index 0000000..b142e71
+--- /dev/null
++++ b/osfmk/kern/sweet_threadwatch.c
+@@ -0,0 +1,233 @@
++/*
++ * 0171: what a named process's threads are waiting for, a few times after boot (S21 p3s).
++ *
++ * Kits 32 and 33: wifid asks en0 a few things about 40 s into the boot (CARD_CAPABILITIES, then 96 and 97,
++ * VIRTUAL_IF_ROLE and VIRTUAL_IF_PARENT, both refused) and then nothing until about 300 s, every boot; Settings >
++ * Wi-Fi shows no list all that time. The kernel log cannot say what wifid waits for, so this looks: at 45, 100,
++ * 180 and 260 s of uptime, for each thread of the process named by boot-arg sweettw (default "wifid"), the kind of
++ * wait (block_hint, osfmk/kern/block_hint.h), the kernel continuation and wait event (unslid), the time left on its
++ * wait timer, and the user frames (PC, LR and up to 14 more by the frame pointer chain, read from the task's map).
++ * Addresses inside the shared cache are printed unslid ("c" + the cache's own address) so they can be symbolized
++ * against the iOS 16.7.16 (20H392) dyld_shared_cache_arm64. Reads only. Boot-arg sweettw=0 off.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/thread.h>
++#include <kern/task.h>
++#include <kern/processor.h>
++#include <kern/block_hint.h>
++#include <kern/timer_call.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/kalloc.h>
++#include <vm/vm_map.h>
++#include <vm/vm_shared_region.h>
++#include <mach/arm/thread_status.h>
++#include <arm/thread.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++#include <stdarg.h>
++
++extern void sweet_mali_log_str(const char *s);
++extern char *proc_best_name(struct proc *p);
++void sweet_threadwatch_start(void);
++
++#define TW_THREADS      48
++#define TW_FRAMES       16
++
++struct tw_thread {
++	thread_t th;
++	uint64_t tid;
++	int state;
++	unsigned hint;
++	uintptr_t cont, event;
++	int64_t timer_ms;
++	uint64_t pc, lr, fp;
++};
++
++static char tw_name[32] = "wifid";
++static const unsigned tw_at[] = { 45, 100, 180, 260 };
++
++static void
++tw_log(const char *fmt, ...)
++{
++	char b[200];
++	va_list ap;
++
++	va_start(ap, fmt);
++	vsnprintf(b, sizeof(b), fmt, ap);
++	va_end(ap);
++	sweet_mali_log_str(b);
++}
++
++static uint64_t
++tw_addr(uint64_t a, uint64_t sr_lo, uint64_t sr_hi, uint64_t slide, char *tag)
++{
++	a &= 0x0000007fffffffffULL;
++	if (sr_hi > sr_lo && a >= sr_lo && a < sr_hi) {
++		*tag = 'c';
++		return a - slide;
++	}
++	*tag = 'u';
++	return a;
++}
++
++static void
++tw_snapshot(unsigned at)
++{
++	struct tw_thread *t = kalloc_data(sizeof(*t) * TW_THREADS, Z_WAITOK | Z_ZERO);
++	unsigned n = 0, total = 0;
++	task_t found = TASK_NULL;
++	vm_map_t map = VM_MAP_NULL;
++	uint64_t sr_lo = 0, sr_hi = 0, slide = 0, now = mach_absolute_time();
++	int pid = -1;
++
++	if (t == NULL) {
++		return;
++	}
++	lck_mtx_lock(&tasks_threads_lock);
++	task_t task;
++	queue_iterate(&tasks, task, task_t, tasks) {
++		struct proc *p = get_bsdtask_info(task);
++
++		if (p == NULL || strncmp(proc_best_name(p), tw_name, sizeof(tw_name)) != 0) {
++			continue;
++		}
++		found = task;
++		task_reference(task);
++		pid = task_pid(task);
++		task_lock(task);
++		thread_t th;
++		queue_iterate(&task->threads, th, thread_t, task_threads) {
++			total++;
++			if (n >= TW_THREADS) {
++				continue;
++			}
++			struct tw_thread *e = &t[n++];
++			struct arm_saved_state *us = get_user_regs(th);
++
++			thread_reference(th);
++			e->th = th;
++			e->tid = thread_tid(th);
++			e->state = th->state;
++			e->hint = (unsigned)th->block_hint;
++			e->cont = (uintptr_t)VM_KERNEL_UNSLIDE((vm_offset_t)th->continuation);
++			e->event = (uintptr_t)VM_KERNEL_UNSLIDE_OR_PERM((vm_offset_t)th->wait_event);
++			e->timer_ms = -1;
++			if (th->wait_timer_armed && th->wait_timer != NULL) {
++				uint64_t dl = th->wait_timer->tc_soft_deadline, ns = 0;
++
++				if (dl > now) {
++					absolutetime_to_nanoseconds(dl - now, &ns);
++					e->timer_ms = (int64_t)(ns / NSEC_PER_MSEC);
++				} else {
++					e->timer_ms = 0;
++				}
++			}
++			if (us != NULL && is_saved_state64(us)) {
++				e->pc = get_saved_state_pc(us);
++				e->lr = get_saved_state_lr(us);
++				e->fp = get_saved_state_fp(us);
++			}
++		}
++		task_unlock(task);
++		break;
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	if (found == TASK_NULL) {
++		tw_log("tw %us: no process named %s", at, tw_name);
++		kfree_data(t, sizeof(*t) * TW_THREADS);
++		return;
++	}
++	map = get_task_map_reference(found);
++	{
++		vm_shared_region_t sr = vm_shared_region_get(found);
++
++		if (sr != NULL) {
++			sr_lo = sr->sr_base_address;
++			sr_hi = sr->sr_base_address + sr->sr_size;
++			slide = sr->sr_slide;
++			vm_shared_region_deallocate(sr);
++		}
++	}
++	tw_log("tw %us: %s pid %d, %u threads; shared cache %llx-%llx slide %llx", at, tw_name, pid, total, sr_lo, sr_hi, slide);
++	for (unsigned i = 0; i < n; i++) {
++		struct tw_thread *e = &t[i];
++		char tp, tl, line[200];
++		uint64_t pc = tw_addr(e->pc, sr_lo, sr_hi, slide, &tp), lr = tw_addr(e->lr, sr_lo, sr_hi, slide, &tl);
++		size_t m;
++
++		tw_log("tw %llu: st %x wait %u k %lx ev %lx tmo %lld ms pc %c%llx lr %c%llx", e->tid, e->state, e->hint,
++		    (unsigned long)e->cont, (unsigned long)e->event, (long long)e->timer_ms, tp, pc, tl, lr);
++		m = (size_t)snprintf(line, sizeof(line), "tw %llu bt:", e->tid);
++		uint64_t fp = e->fp & 0x0000007fffffffffULL;
++		for (unsigned f = 0; f < TW_FRAMES && map != VM_MAP_NULL && fp != 0 && (fp & 7) == 0; f++) {
++			uint64_t frame[2] = { 0, 0 };
++			char tag;
++
++			if (vm_map_read_user(map, (vm_map_offset_t)fp, frame, sizeof(frame)) != KERN_SUCCESS || frame[1] == 0) {
++				break;
++			}
++			uint64_t ra = tw_addr(frame[1], sr_lo, sr_hi, slide, &tag);
++			m += (size_t)snprintf(line + m, sizeof(line) - m, " %c%llx", tag, ra);
++			if (m > 170 || f == TW_FRAMES / 2 - 1) {
++				tw_log("%s", line);
++				m = (size_t)snprintf(line, sizeof(line), "tw %llu bt+:", e->tid);
++			}
++			uint64_t next = frame[0] & 0x0000007fffffffffULL;
++			if (next <= fp) {
++				break;
++			}
++			fp = next;
++		}
++		if (m > strlen("tw  bt+:") + 4) {
++			tw_log("%s", line);
++		}
++		thread_deallocate(e->th);
++	}
++	if (map != VM_MAP_NULL) {
++		vm_map_deallocate(map);
++	}
++	task_deallocate(found);
++	kfree_data(t, sizeof(*t) * TW_THREADS);
++}
++
++static void
++tw_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	for (unsigned i = 0; i < sizeof(tw_at) / sizeof(tw_at[0]); i++) {
++		uint64_t deadline;
++
++		nanoseconds_to_absolutetime((uint64_t)tw_at[i] * NSEC_PER_SEC, &deadline);
++		if (deadline > mach_absolute_time()) {
++			assert_wait_deadline((event_t)&tw_at, THREAD_UNINT, deadline);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++		tw_snapshot(tw_at[i]);
++	}
++	thread_terminate(current_thread());
++}
++
++void
++sweet_threadwatch_start(void)
++{
++	static bool started;
++	char name[32];
++	thread_t th;
++
++	if (started) {
++		return;
++	}
++	started = true;
++	if (PE_parse_boot_argn("sweettw", name, sizeof(name))) {
++		if (strcmp(name, "0") == 0) {
++			return;
++		}
++		strlcpy(tw_name, name, sizeof(tw_name));
++	}
++	if (kernel_thread_start(tw_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_s21keys.c b/bsd/dev/sweet_s21keys.c
+index 3b78e7d..aca9f69 100644
+--- a/bsd/dev/sweet_s21keys.c
++++ b/bsd/dev/sweet_s21keys.c
+@@ -376,6 +376,11 @@ sweet_s21keys_start(void)
+ 			(void)sk_rtc();
+ 		}
+ 	}
++	{
++		extern void sweet_threadwatch_start(void);
++
++		sweet_threadwatch_start();      /* 0171: osfmk/kern/sweet_threadwatch.c (boot-arg sweettw) */
++	}
+ 	if (!sk_use_vol && !kq_ok) {
+ 		return -1;
+ 	}

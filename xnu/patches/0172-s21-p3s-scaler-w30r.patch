@@ -1,0 +1,85 @@
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index f7e6f39..7bb0c8d 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -27,7 +27,10 @@ static uint32_t sweet_scaler_calls;
+  * CPU here: nearest-neighbour scale between BGRA and 4:2:0 two-plane YCbCr in any direction.
+  */
+ #include "SweetSurface.h"
+-enum { SC_NONE, SC_BGRA, SC_YUV_V, SC_YUV_F };
++/* 0172: 'w30r' (kCVPixelFormatType_30RGBLEPackedWideGamut: 10-bit R 29..20, G 19..10, B 9..0, 0.0 = 384,
++ * 1.0 = 895), SpringBoard's own transfers (snapshots; kits 32-33: "w30r -> w30r not handled") */
++enum { SC_NONE, SC_BGRA, SC_YUV_V, SC_YUV_F, SC_W30R };
++#define SC_ONE_PLANE(k) ((k) == SC_BGRA || (k) == SC_W30R)
+ static int
+ sc_kind(SweetSurface *s)
+ {
+@@ -41,6 +44,9 @@ sc_kind(SweetSurface *s)
+ 	    (s->pixelFormat == 0x42475241U || s->pixelFormat == 0x41524742U || s->pixelFormat == 0)) {   /* 'BGRA', 'ARGB' layout as BGRA */
+ 		return SC_BGRA;
+ 	}
++	if (s->planeCount <= 1 && (s->bytesPerElement == 4 || s->bytesPerElement == 0) && s->pixelFormat == 0x77333072U) {   /* 'w30r' */
++		return SC_W30R;
++	}
+ 	return SC_NONE;
+ }
+ static inline uint8_t
+@@ -73,7 +79,7 @@ sc_planes(SweetSurface *s, int kind, struct sc_plane pl[2], uint64_t *span_lo, u
+ 	if (base == 0) {
+ 		return false;
+ 	}
+-	if (kind == SC_BGRA) {
++	if (SC_ONE_PLANE(kind)) {
+ 		pl[0].p = (uint8_t *)base + s->offset;
+ 		pl[0].w = s->width;
+ 		pl[0].h = s->height;
+@@ -145,9 +151,9 @@ sc_transfer(uint32_t sid, uint32_t did, char *why, size_t whylen)
+ 				sy = sh - 1;
+ 			}
+ 			const uint8_t *s0 = sp[0].p + (uint64_t)sy * sp[0].bpr;
+-			const uint8_t *s1 = sk == SC_BGRA ? NULL : sp[1].p + (uint64_t)(sy >> 1) * sp[1].bpr;
++			const uint8_t *s1 = SC_ONE_PLANE(sk) ? NULL : sp[1].p + (uint64_t)(sy >> 1) * sp[1].bpr;
+ 			uint8_t *d0 = dp[0].p + (uint64_t)y * dp[0].bpr;
+-			uint8_t *d1 = dk == SC_BGRA ? NULL : dp[1].p + (uint64_t)(y >> 1) * dp[1].bpr;
++			uint8_t *d1 = SC_ONE_PLANE(dk) ? NULL : dp[1].p + (uint64_t)(y >> 1) * dp[1].bpr;
+ 			uint32_t fx = 0;
+ 			for (uint32_t x = 0; x < dw; x++, fx += xs) {
+ 				uint32_t sx = fx >> 16;
+@@ -155,11 +161,21 @@ sc_transfer(uint32_t sid, uint32_t did, char *why, size_t whylen)
+ 					sx = sw - 1;
+ 				}
+ 				int R, G, B;
+-				if (sk == SC_BGRA) {
++				if (sk == SC_W30R && dk == SC_W30R) {
++					/* the same format: the 32-bit word as it is */
++					*(uint32_t *)(d0 + (uint64_t)x * 4) = *(const uint32_t *)(s0 + (uint64_t)sx * 4);
++					continue;
++				}
++				if (sk == SC_W30R) {
++					uint32_t w = *(const uint32_t *)(s0 + (uint64_t)sx * 4);
++					R = sc_c8((((int)((w >> 20) & 0x3FFU) - 384) * 255 + 255) / 511);
++					G = sc_c8((((int)((w >> 10) & 0x3FFU) - 384) * 255 + 255) / 511);
++					B = sc_c8((((int)(w & 0x3FFU) - 384) * 255 + 255) / 511);
++				} else if (sk == SC_BGRA) {
+ 					B = s0[sx * 4];
+ 					G = s0[sx * 4 + 1];
+ 					R = s0[sx * 4 + 2];
+-				} else if (dk != SC_BGRA) {
++				} else if (!SC_ONE_PLANE(dk)) {
+ 					/* YCbCr -> YCbCr: planes copied as they are (no matrix change between 420v and 420f) */
+ 					d0[x] = s0[sx];
+ 					if (d1 && !(y & 1) && !(x & 1)) {
+@@ -173,7 +189,12 @@ sc_transfer(uint32_t sid, uint32_t did, char *why, size_t whylen)
+ 					G = (Y - m.cbg * U - m.crg * V + 128) >> 8;
+ 					B = (Y + m.cbb * U + 128) >> 8;
+ 				}
+-				if (dk == SC_BGRA) {
++				if (dk == SC_W30R) {
++					uint32_t r10 = 384U + ((uint32_t)sc_c8(R) * 511U + 127U) / 255U;
++					uint32_t g10 = 384U + ((uint32_t)sc_c8(G) * 511U + 127U) / 255U;
++					uint32_t b10 = 384U + ((uint32_t)sc_c8(B) * 511U + 127U) / 255U;
++					*(uint32_t *)(d0 + (uint64_t)x * 4) = (r10 << 20) | (g10 << 10) | b10;
++				} else if (dk == SC_BGRA) {
+ 					uint32_t v = 0xFF000000U | ((uint32_t)sc_c8(R) << 16) | ((uint32_t)sc_c8(G) << 8) | sc_c8(B);
+ 					if (sk == SC_BGRA) {
+ 						v = (v & 0x00FFFFFFU) | ((uint32_t)s0[sx * 4 + 3] << 24);
