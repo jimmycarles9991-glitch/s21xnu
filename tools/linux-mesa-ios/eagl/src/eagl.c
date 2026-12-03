@@ -203,6 +203,15 @@ say(const char *format, ...)
 	s21_iokit_log(line);                    /* (S21) stderr is not always the console */
 }
 
+/* V46 (S21): ca_hooks.c's lines, through say() */
+void
+hakios_gl_log(const char *line)
+{
+	say("%s", line);
+}
+
+const char *hakios_ca_report(void);    /* (ca_hooks.c) what its hooks have said */
+
 static void
 eagl_trace(const char *format, ...)
 {
@@ -4712,6 +4721,12 @@ summary_kept(void)
 	say("hakios-gl: V43 kept: %u deleted textures kept so far, %u freed, %u kept now (%u shared); %u binds of kept names; "
 	    "%u draws with an empty texture\n", quarantine_kept, quarantine_freed, quarantine_count, shared, stale_binds,
 	    empty_skipped);
+	/*
+	 * V46 (log 43): no draw with no program had ever known its function (90, "not known", in every log): nothing called
+	 * hakios_gl_function_values(), because ca_hooks.c, which watches CoreAnimation's function_uniform(), had not been
+	 * brought over from the Galaxy S7 port. What its hooks said when the library was loaded, here, where it is seen.
+	 */
+	say("hakios-gl: V46 CoreAnimation hooks: %.300s\n", hakios_ca_report()[0] ? hakios_ca_report() : "nothing said (not run)");
 }
 
 static void

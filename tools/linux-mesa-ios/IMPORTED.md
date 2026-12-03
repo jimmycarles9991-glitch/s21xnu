@@ -52,3 +52,8 @@ Local changes since the import:
   keeps them away from the rectangle.
 - 2026-12-03, `eagl/src/eagl.c` V45 (p3s): a draw with no program listed by `gltrace_place` gets
   one more `gl-at` line: CoreAnimation's function, its numbers and the pixel before the draw.
+- 2026-12-03, `eagl/src/ca_hooks.c` (new, EAGL V46, p3s): imported from `egemengunel/ios-a5xelte`
+  commit `76abd2e` (`gpu/hakios-gl/src/ca_hooks.c`, MIT, from HakiOS's `inject.c`), with the
+  user's approval; built into `libs21eagl` by `build-ios-mesa.sh`. Only change: its lines go
+  through `eagl.c`'s `say()` and are kept for the summaries ("V46 CoreAnimation hooks:").
+  `eagl.c`: `hakios_gl_log()`, and that line in each summary. See `eagl/NOTICE.md`.

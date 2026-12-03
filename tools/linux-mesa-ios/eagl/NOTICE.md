@@ -14,9 +14,18 @@ The slot offsets in `src/eagl_slots.txt` were derived from 20F66/22H352 but the
 S7 port verified all 457 entry points against its 20H392 dyld cache.  Unlike
 iOS 18, iOS 16's render server falls back to `CA::OGL::GLESContext` by itself
 when Metal cannot make a context, so no QuartzCore vtable hooks are needed.
-`ca_hooks.c` from the S7 tree is deliberately **not** copied: it contains
-iPhone10,3-specific addresses and only affects blur functions, not the first
-working frame.
+`ca_hooks.c` from the S7 tree was at first not copied (iPhone10,3-specific
+addresses). Our root is that same iPhone10,3 20H392 build, and without it no
+draw with no program knows its function (vibrancy, colour matrices, blurs), so
+EAGL V46 brings it over (below).
+
+- `src/ca_hooks.c` (EAGL V46, 2026-12-03): from `egemengunel/ios-a5xelte`, commit
+  `76abd2e`, `gpu/hakios-gl/src/ca_hooks.c`, the Galaxy S7 port's part of
+  HakiOS's `src/inject.c` (MIT; `LICENSE.hakios`), for iOS 16.7 iPhone10,3. It
+  replaces two entries of `CA::OGL::GLESContext`'s vtable (function_supported,
+  function_uniform) in a private copy of their page, after checking both hold
+  the expected addresses (otherwise it touches nothing). S21 change: its log
+  lines go through `eagl.c` (`hakios_gl_log()`) and are kept for the summaries.
 
 ## New code (MIT)
 
