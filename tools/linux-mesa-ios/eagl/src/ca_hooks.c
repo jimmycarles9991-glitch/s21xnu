@@ -20,8 +20,11 @@
 // addresses. One change: say() keeps its lines for eagl.c's summaries (hakios_ca_report()) and hands
 // them to eagl.c's log (hakios_gl_log()), since lines written while the library is being loaded never
 // reach the kernel's log and stderr is not the console here.
+// V47 (S21): glsb3=1 is looked for also in /usr/bin/s21-gl.args (its first line, as eagl.c reads it), which the
+// GPU drop writes (gpu_drop_write.py --gl-args), not only in kern.bootargs.
 #include <mach/mach.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -197,7 +200,18 @@ hakios_ca_hooks(void)
 		char arguments[1024] = "";
 		size_t size = sizeof(arguments) - 1;
 
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "glsb3=1") != NULL) {
+		bool sb3 = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "glsb3=1") != NULL;
+		FILE *more = fopen("/usr/bin/s21-gl.args", "r");
+
+		if (more != NULL) {
+			char line[256];
+
+			if (fgets(line, sizeof(line), more) != NULL && strstr(line, "glsb3=1") != NULL) {
+				sb3 = true;
+			}
+			fclose(more);
+		}
+		if (sb3) {
 			give_shadow_blur();
 		}
 	}

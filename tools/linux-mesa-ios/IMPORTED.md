@@ -57,3 +57,5 @@ Local changes since the import:
   user's approval; built into `libs21eagl` by `build-ios-mesa.sh`. Only change: its lines go
   through `eagl.c`'s `say()` and are kept for the summaries ("V46 CoreAnimation hooks:").
   `eagl.c`: `hakios_gl_log()`, and that line in each summary. See `eagl/NOTICE.md`.
+- 2026-12-03, `eagl/src/ca_hooks.c` V47 (p3s): `glsb3=1` (CoreAnimation's function 40, "sb3", given
+  a shader) is looked for also in the first line of `/usr/bin/s21-gl.args`, not only in kern.bootargs.
