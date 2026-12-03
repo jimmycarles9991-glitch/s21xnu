@@ -4482,14 +4482,25 @@ my_glGenTextures(void *context, GLsizei n, GLuint *textures)
 #define QUARANTINE_FRAMES       3600
 #define QUARANTINE_PIXELS       (512u * 512u)
 #define QUARANTINE_BYTES        (32u << 20)     /* (V37: at four bytes a pixel, what the kept ones may hold) */
+/*
+ * V42 (log 39): V41 shows that between the second glGenTextures of a snapshot ("G1 B0 F<surface> R B P D0 X0 G1") and
+ * the draw that comes out empty on the next frame, CoreAnimation makes no call at all on that name: "40 bound new at
+ * f636, then (1 calls): DrawElements". So the draw is of the old name, the snapshot texture deleted a frame before --
+ * V36's reading -- and V36 did not keep it, because it is the size of the screen (D0). A texture that is an IOSurface's
+ * own memory (shared, V22) costs nothing to keep: it is now kept too, whatever its size, for QUARANTINE_SHARED_FRAMES
+ * frames and at most QUARANTINE_SHARED_N at a time ("gl-at: V36 stale bind ... (shared)" says when it is drawn).
+ */
+#define QUARANTINE_SHARED_N     8
+#define QUARANTINE_SHARED_FRAMES 120
 struct quarantined {
 	GLuint name;
 	uint32_t deleted, bound, binds, bytes;
+	bool shared;                    /* (V42) an IOSurface's own memory: no bytes of its own */
 };
 static uint32_t quarantine_bytes;
 static struct quarantined quarantine[QUARANTINE_N];
 static unsigned quarantine_count;
-static int quarantine_on = 1;
+static int quarantine_on = 1, quarantine_shared_on = 1;  /* (boot-arg glkeep=0: neither; glkeepbig=0: V42 off) */
 static unsigned quarantine_kept, quarantine_freed, stale_binds, stale_told;
 
 /* what CoreAnimation's glDeleteTextures did: forget what EAGL knows of the name, and delete it */
@@ -4537,6 +4548,7 @@ quarantine_keep(struct eagl *e, GLuint name)
 {
 	GLint was = 0, width = 0, height = 0;
 	unsigned oldest = 0;
+	bool shared;
 
 	if (!quarantine_on || name == 0 || !name_was_2d(name)) {
 		return false;
@@ -4546,11 +4558,31 @@ quarantine_keep(struct eagl *e, GLuint name)
 	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
 	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
 	glBindTexture(GL_TEXTURE_2D, (GLuint)was == name ? 0 : (GLuint)was);
-	if (width <= 0 || height <= 0 || (uint64_t)width * (uint64_t)height > QUARANTINE_PIXELS) {
+	{
+		struct image *image = image_of(e, name);
+
+		shared = image != NULL && image->shared && quarantine_shared_on;
+	}
+	if (width <= 0 || height <= 0 || (!shared && (uint64_t)width * (uint64_t)height > QUARANTINE_PIXELS)) {
 		return false;
 	}
+	if (shared) {
+		unsigned kept = 0, oldest_shared = QUARANTINE_N;
+
+		for (unsigned i = 0; i < quarantine_count; i++) {
+			if (quarantine[i].shared) {
+				kept++;
+				if (oldest_shared == QUARANTINE_N || quarantine[i].deleted < quarantine[oldest_shared].deleted) {
+					oldest_shared = i;
+				}
+			}
+		}
+		if (kept >= QUARANTINE_SHARED_N && oldest_shared != QUARANTINE_N) {
+			quarantine_drop(e, oldest_shared);
+		}
+	}
 	while (quarantine_count != 0 && (quarantine_count == QUARANTINE_N ||
-	    quarantine_bytes + (uint32_t)width * (uint32_t)height * 4u > QUARANTINE_BYTES)) {
+	    (!shared && quarantine_bytes + (uint32_t)width * (uint32_t)height * 4u > QUARANTINE_BYTES))) {
 		oldest = 0;
 		for (unsigned i = 1; i < quarantine_count; i++) {
 			uint32_t a = quarantine[i].bound > quarantine[i].deleted ? quarantine[i].bound : quarantine[i].deleted;
@@ -4566,7 +4598,8 @@ quarantine_keep(struct eagl *e, GLuint name)
 	quarantine[quarantine_count].name = name;
 	quarantine[quarantine_count].deleted = quarantine[quarantine_count].bound = e->frames + 1;
 	quarantine[quarantine_count].binds = 0;
-	quarantine[quarantine_count].bytes = (uint32_t)width * (uint32_t)height * 4u;
+	quarantine[quarantine_count].bytes = shared ? 0 : (uint32_t)width * (uint32_t)height * 4u;
+	quarantine[quarantine_count].shared = shared;
 	quarantine_bytes += quarantine[quarantine_count].bytes;
 	quarantine_count++;
 	quarantine_kept++;
@@ -4583,13 +4616,14 @@ quarantine_bound(struct eagl *e, GLuint name)
 		quarantine[i].bound = e->frames + 1;
 		quarantine[i].binds++;
 		stale_binds++;
-		if (quarantine[i].binds == 1 && stale_told < 14) {
+		if (quarantine[i].binds == 1 && stale_told < 8) {
 			char history[280] = "";
 
 			stale_told++;
 			name_history(name, history, sizeof(history));
-			say("gl-at: V36 f%u stale bind of %u (deleted at f%u, kept alive) on unit %u, thread %x; history%s\n",
-			    e->frames + 1, name, quarantine[i].deleted, t_unit, thread_number(), history);
+			say("gl-at: V36 f%u stale bind of %u (deleted at f%u, kept alive%s) on unit %u, thread %x; history%s\n",
+			    e->frames + 1, name, quarantine[i].deleted, quarantine[i].shared ? ", shared: V42" : "", t_unit,
+			    thread_number(), history);
 		}
 		if ((stale_binds & (stale_binds - 1)) == 0) {
 			say("hakios-gl: V36: %u binds of deleted textures kept alive; %u kept, %u freed, %u now\n", stale_binds,
@@ -4608,7 +4642,7 @@ quarantine_sweep(struct eagl *e)
 	for (unsigned i = 0; i < quarantine_count;) {
 		uint32_t last = quarantine[i].bound > quarantine[i].deleted ? quarantine[i].bound : quarantine[i].deleted;
 
-		if (e->frames + 1 - last > QUARANTINE_FRAMES) {
+		if (e->frames + 1 - last > (quarantine[i].shared ? QUARANTINE_SHARED_FRAMES : QUARANTINE_FRAMES)) {
 			quarantine_drop(e, i);          /* (the last one moves into i: look at i again) */
 		} else {
 			i++;
@@ -5990,6 +6024,7 @@ static void __attribute__((constructor)) install(void)
 		empty_skip = strstr(arguments, "glempty=0") == NULL;
 		empty_rebind = strstr(arguments, "glrebind=0") == NULL;
 		quarantine_on = strstr(arguments, "glkeep=0") == NULL;
+		quarantine_shared_on = strstr(arguments, "glkeepbig=0") == NULL;
 		say("hakios-gl: V38: draws with an empty texture on unit 0 %s, lost bindings %s, deleted textures %s\n",
 		    empty_skip ? "left out" : "drawn", empty_rebind ? "bound again" : "left", quarantine_on ? "kept a while" :
 		    "deleted at once");

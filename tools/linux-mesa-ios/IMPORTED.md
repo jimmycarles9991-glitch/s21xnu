@@ -42,3 +42,6 @@ Local changes since the import:
   gave, the next 24 calls of that thread are kept (every slot, the passed-through ones too, with
   a mark for a call that left an error); a texture drawn empty gets a `gl-at: V41` line with
   them, in place of V37's "last drew with" line. The method list is now a normal log line.
+- 2026-12-03, `eagl/src/eagl.c` V42 (p3s): a deleted texture that is an IOSurface's own memory
+  (shared) is kept under its name too, whatever its size (V36 kept only small ones), for 120
+  frames and at most 8 at a time; boot-arg `glkeepbig=0` turns it off.
