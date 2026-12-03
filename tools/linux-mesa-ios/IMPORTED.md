@@ -45,3 +45,6 @@ Local changes since the import:
 - 2026-12-03, `eagl/src/eagl.c` V42 (p3s): a deleted texture that is an IOSurface's own memory
   (shared) is kept under its name too, whatever its size (V36 kept only small ones), for 120
   frames and at most 8 at a time; boot-arg `glkeepbig=0` turns it off.
+- 2026-12-03, `eagl/src/eagl.c` V43 (p3s): options also from `/usr/bin/s21-gl.args` (put there by
+  the GPU drop, `gpu_drop_write.py --gl-args`), written back at frame 600 (`gl-at: V43 gl.args`);
+  each "after N frames" summary adds a `V43 kept:` line (quarantine and empty-texture counts).

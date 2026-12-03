@@ -183,6 +183,7 @@ static long eagl_missing(void *context, unsigned offset);
 
 static void install_report(void);
 static unsigned install_replaced, install_methods, texImageIOSurface8_calls;
+static char extra_args[256];            /* (V43: what s21-gl.args added to the boot-args, written at frame 600) */
 
 static void
 say(const char *format, ...)
@@ -620,6 +621,8 @@ note_format(const char *how, GLenum internal, GLenum format, GLenum type, GLsize
 	}
 }
 
+static void summary_kept(void);
+
 static void
 summary(struct eagl *e)
 {
@@ -632,6 +635,7 @@ summary(struct eagl *e)
 	    e->frames, e->all_calls / frames, e->all_draws / frames, e->all_triangles / frames, e->most_calls,
 	    e->most_triangles, e->frame_us / frames, e->flush_us / frames, e->wait_us / frames, e->readback_us / frames,
 	    e->attach_us / frames, e->shared, e->refused, e->shaders, e->programs, widest_texture, tallest_texture, e->errors);
+	summary_kept();
 	for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]) && formats[i].count; i++) {
 		say("hakios-gl:   textures: %s %#x/%#x/%#x: %u times, up to %u x %u\n", formats[i].how, formats[i].internal,
 		    formats[i].format, formats[i].type, formats[i].count, formats[i].widest, formats[i].tallest);
@@ -4633,6 +4637,20 @@ quarantine_bound(struct eagl *e, GLuint name)
 	}
 }
 
+/* V43: how the quarantine went, in each summary ("after N frames") */
+static void
+summary_kept(void)
+{
+	unsigned shared = 0;
+
+	for (unsigned i = 0; i < quarantine_count; i++) {
+		shared += quarantine[i].shared;
+	}
+	say("hakios-gl: V43 kept: %u deleted textures kept so far, %u freed, %u kept now (%u shared); %u binds of kept names; "
+	    "%u draws with an empty texture\n", quarantine_kept, quarantine_freed, quarantine_count, shared, stale_binds,
+	    empty_skipped);
+}
+
 static void
 quarantine_sweep(struct eagl *e)
 {
@@ -5936,16 +5954,26 @@ static void __attribute__((constructor)) install(void)
 
 	/* the kernel's boot-args are where a run is told things */
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-		/* (Galaxy S7 port) and the drop zone's gl.args, one line: the boot line has room for no more */
-		FILE *more = fopen("/private/var/herolte/gl.args", "r");
-		size_t used = strlen(arguments);
+		/*
+		 * (Galaxy S7 port) and the drop zone's gl.args, one line: the boot line has room for no more. V43 (p3s): also
+		 * /usr/bin/s21-gl.args, which the GPU drop (gpu_drop_write.py --gl-args, kernel 0176) can put there, so that
+		 * EAGL's options change without a new boot image.
+		 */
+		static const char *const more_paths[] = { "/private/var/herolte/gl.args", "/usr/bin/s21-gl.args" };
 
-		if (more != NULL) {
-			if (used + 2 < sizeof(arguments) && fgets(arguments + used + 1, (int)(sizeof(arguments) - used - 1), more) != NULL) {
-				arguments[used] = ' ';
-				say("hakios-gl: gl.args: %s\n", arguments + used + 1);
+		for (unsigned k = 0; k < sizeof(more_paths) / sizeof(more_paths[0]); k++) {
+			FILE *more = fopen(more_paths[k], "r");
+			size_t used = strlen(arguments);
+
+			if (more != NULL) {
+				if (used + 2 < sizeof(arguments) &&
+				    fgets(arguments + used + 1, (int)(sizeof(arguments) - used - 1), more) != NULL) {
+					arguments[used] = ' ';
+					arguments[strcspn(arguments, "\r\n")] = 0;
+					snprintf(extra_args, sizeof(extra_args), "%s", arguments + used + 1);
+				}
+				fclose(more);
 			}
-			fclose(more);
 		}
 		if ((argument = strstr(arguments, "gltrace=")) != NULL) {
 			trace_last = trace_first = (unsigned)strtoul(argument + 8, (char **)&argument, 10);
@@ -6132,6 +6160,9 @@ install_report(void)
 		return;
 	}
 	done = true;
+	if (extra_args[0] != 0) {
+		say("gl-at: V43 gl.args: %.200s\n", extra_args);
+	}
 	list = class_copyMethodList(class, &count);
 	used = (size_t)snprintf(line, sizeof(line), "hakios-gl: V40 m: %u of %u replaced, 8-argument -texImageIOSurface: called %u "
 	    "times; EAGLContext's %u:", install_replaced, install_methods, texImageIOSurface8_calls, count);
