@@ -2,6 +2,8 @@
 
 Updated 2026-12-03. Keep this file short: it is the active handoff for the next agent.
 
+- Active handoff (2026-12-03): ported fork's eagl.c V34-V40 bug fixes/diagnostics to `testing-mesa-port` (commit 13c39c6, pushed to origin/testing-mesa-port). Changes: empty-texture draw suppression + lost-binding rebind (V34), texture name event history (V35), quarantine deleted textures instead of immediate delete (V36), program-last-texture / name-program owner tracking (V37), install() constructor guard in build-ios-mesa.sh + 8-arg -texImageIOSurface: override (V38), install() constructor attribute placement fix (V39), indices_missing NULL-indices guard + install_report at frame 600 + fill_refused logging (V40). No Mesa perf optimizations found in the fork (shim, patch_mesa_*.py, gl_s21.c, shadergen all identical); the fork is p3s bring-up focused, not S21 Mali-G78 perf. These are correctness fixes, not speed wins. Root GPU perf blocker remains: gpu busy=0 in both sniffer logs -> g3d stuck at 130 MHz (rung 0) since mali_busy_abs isn't incrementing; investigate why sweet_mali_submit/mali_submit_wait doesn't update the counter, or try sweetgovboost=1 boot-arg as workaround.
+
 ## Goal and proof bar
 
 - Goal: injected `backboardd` CoreAnimation/EAGL renders the iOS UI through Mesa 26.2.4 Panfrost on Mali-G78.
