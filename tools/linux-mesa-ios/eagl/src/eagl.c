@@ -62,7 +62,8 @@
  * the text of every shader, glshow=TEXTURE (or WxH, with glshow_part=W,H and glshow_zoom=N) puts that texture over the corner of the picture, glplain=0 leaves the
  * draws without a program alone, glskip=N[,N...] leaves out the draws of those programs (see skip_draw()),
  * V34 (S21 p3s): glempty=0 draws even with an empty texture on unit 0 and glrebind=0 leaves a lost binding as
- * it is (see empty_texture_draw()), glcopy=1 copies every IOSurface as if the library could not
+ * it is (see empty_texture_draw()); V36: glkeep=0 deletes a texture at once when CoreAnimation deletes it (see
+ * quarantine_keep()), glcopy=1 copies every IOSurface as if the library could not
  * share one, glwait=1 waits for the GPU at the end of every frame and glwait=0 never (see
  * wait_for_frames), glfetch=0 keeps EXT_shader_framebuffer_fetch from CoreAnimation (see
  * fetch_offered), glgroup=0 leaves vibrant layers inside groups as they were (see group_draw_begin()), glprecision=0 leaves the shaders' "lowp" and "mediump" as they are (see all_highp), glenv=NAME=VALUE puts that into the environment for the library to find
@@ -1790,6 +1791,9 @@ show_texture(struct eagl *e, struct image *image)
 	free(pixels);
 }
 
+static void quarantine_sweep(struct eagl *e);
+static void quarantine_bound(struct eagl *e, GLuint name);
+
 /* Before the first drawing of a frame: the textures whose IOSurfaces somebody has written to since. */
 static void
 frame_begin(struct eagl *e)
@@ -1802,6 +1806,7 @@ frame_begin(struct eagl *e)
 	}
 	e->in_frame = true;
 	e->began = now_us();
+	quarantine_sweep(e);                    /* (V36) */
 	/* A probed texture that is never drawn must not block later probes. */
 	if (e->probe_pending && e->frames >= e->probe_frame + 4) {
 		e->probe_pending = false;
@@ -2131,6 +2136,7 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	if (target == GL_TEXTURE_2D && t_unit < 8) {
 		t_bound[t_unit] = texture;              /* (V34: this thread's) */
 		name_note(e, texture, 'B', t_unit);
+		quarantine_bound(e, texture);           /* (V36: a name CoreAnimation deleted, bound again) */
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
 		if (image->shared) {
@@ -4313,6 +4319,151 @@ my_glGenTextures(void *context, GLsizei n, GLuint *textures)
 	EAGL_LEAVE(e, 0x318);
 }
 
+/*
+ * V36 (log 33): every black band / missing clock is the same story, six times in one run. The clock label's texture
+ * (bound every frame for minutes: "81-238 B0*144") is deleted by CoreAnimation ("242 D0") while the status bar is
+ * out of sight; when an app opens or closes, a snapshot of the screen is made in a new texture, and Mesa hands out the
+ * freed name again ("278 G1 ... F IOSurface 62 ... R ... D0"), then once more ("278 G1"); and on the next frame the
+ * clock is drawn binding the old name ("279 B0"), with nothing put into it since: the new, empty texture of that
+ * name. Apple's library, it seems, does not give a deleted name out again so soon, or keeps what was there; Mesa
+ * gives the lowest free one at once. So a texture CoreAnimation deletes is kept alive a while under its name
+ * (quarantined: not handed out again, its picture kept) when it is small (at most QUARANTINE_PIXELS) and has a
+ * picture; it is deleted for real once nothing has bound it for QUARANTINE_FRAMES frames, or when the list is full.
+ * A bind of a quarantined name is counted and the first ones written down ("gl-at: V36 stale bind ..."): that the
+ * clock comes back with its picture is the test. Boot-arg glkeep=0: deleted at once, as before. As OpenGL ES does,
+ * a deleted texture is unbound from this thread's units.
+ */
+#define QUARANTINE_N            32
+#define QUARANTINE_FRAMES       300
+#define QUARANTINE_PIXELS       (512u * 512u)
+struct quarantined {
+	GLuint name;
+	uint32_t deleted, bound, binds;
+};
+static struct quarantined quarantine[QUARANTINE_N];
+static unsigned quarantine_count;
+static int quarantine_on = 1;
+static unsigned quarantine_kept, quarantine_freed, stale_binds, stale_told;
+
+/* what CoreAnimation's glDeleteTextures did: forget what EAGL knows of the name, and delete it */
+static void
+texture_delete_now(struct eagl *e, GLuint name)
+{
+	image_forget(e, name);
+	vblur_forget(e, name);
+	group_forget(e, name);
+	if (name == e->colour) {
+		e->colour = 0;          /* (a texture that is deleted leaves the framebuffer bound) */
+	}
+	name_note(e, name, 'X', 0);
+	glDeleteTextures(1, &name);
+}
+
+static void
+quarantine_drop(struct eagl *e, unsigned i)
+{
+	GLuint name = quarantine[i].name;
+
+	quarantine[i] = quarantine[--quarantine_count];
+	quarantine_freed++;
+	texture_delete_now(e, name);
+}
+
+/* whether a name was bound to GL_TEXTURE_2D by CoreAnimation (so that binding it to ask its size is no error) */
+static bool
+name_was_2d(GLuint name)
+{
+	unsigned slot = name % NAME_HISTORY;
+
+	for (unsigned k = 0; k < NAME_EVENTS; k++) {
+		if (name_events[slot][k].name == name && name_events[slot][k].op == 'B') {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* true: kept (quarantined) instead of deleted */
+static bool
+quarantine_keep(struct eagl *e, GLuint name)
+{
+	GLint was = 0, width = 0, height = 0;
+	unsigned oldest = 0;
+
+	if (!quarantine_on || name == 0 || !name_was_2d(name)) {
+		return false;
+	}
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &was);
+	glBindTexture(GL_TEXTURE_2D, name);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)was == name ? 0 : (GLuint)was);
+	if (width <= 0 || height <= 0 || (uint64_t)width * (uint64_t)height > QUARANTINE_PIXELS) {
+		return false;
+	}
+	if (quarantine_count == QUARANTINE_N) {
+		for (unsigned i = 1; i < quarantine_count; i++) {
+			uint32_t a = quarantine[i].bound > quarantine[i].deleted ? quarantine[i].bound : quarantine[i].deleted;
+			uint32_t b = quarantine[oldest].bound > quarantine[oldest].deleted ? quarantine[oldest].bound :
+			    quarantine[oldest].deleted;
+
+			if (a < b) {
+				oldest = i;
+			}
+		}
+		quarantine_drop(e, oldest);
+	}
+	quarantine[quarantine_count].name = name;
+	quarantine[quarantine_count].deleted = quarantine[quarantine_count].bound = e->frames + 1;
+	quarantine[quarantine_count].binds = 0;
+	quarantine_count++;
+	quarantine_kept++;
+	return true;
+}
+
+static void
+quarantine_bound(struct eagl *e, GLuint name)
+{
+	for (unsigned i = 0; i < quarantine_count; i++) {
+		if (quarantine[i].name != name) {
+			continue;
+		}
+		quarantine[i].bound = e->frames + 1;
+		quarantine[i].binds++;
+		stale_binds++;
+		if (quarantine[i].binds == 1 && stale_told < 14) {
+			char history[280] = "";
+
+			stale_told++;
+			name_history(name, history, sizeof(history));
+			say("gl-at: V36 f%u stale bind of %u (deleted at f%u, kept alive) on unit %u, thread %x; history%s\n",
+			    e->frames + 1, name, quarantine[i].deleted, t_unit, thread_number(), history);
+		}
+		if ((stale_binds & (stale_binds - 1)) == 0) {
+			say("hakios-gl: V36: %u binds of deleted textures kept alive; %u kept, %u freed, %u now\n", stale_binds,
+			    quarantine_kept, quarantine_freed, quarantine_count);
+		}
+		return;
+	}
+}
+
+static void
+quarantine_sweep(struct eagl *e)
+{
+	if (quarantine_count == 0 || (e->frames % 30) != 0) {
+		return;
+	}
+	for (unsigned i = 0; i < quarantine_count;) {
+		uint32_t last = quarantine[i].bound > quarantine[i].deleted ? quarantine[i].bound : quarantine[i].deleted;
+
+		if (e->frames + 1 - last > QUARANTINE_FRAMES) {
+			quarantine_drop(e, i);          /* (the last one moves into i: look at i again) */
+		} else {
+			i++;
+		}
+	}
+}
+
 static void
 my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 {
@@ -4321,20 +4472,28 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 	EAGL_ENTER(e, 0x1e0);
 	clear_now(e);
 	for (GLsizei i = 0; i < n; i++) {
-		name_note(e, textures[i], 'D', 0);
+		GLuint name = textures[i];
+		bool kept;
+
+		if (name == 0) {
+			continue;
+		}
+		kept = quarantine_keep(e, name);
+		name_note(e, name, 'D', kept);
 		for (unsigned u = 0; u < 8; u++) {
-			if (t_bound[u] == textures[i]) {
+			if (t_bound[u] == name) {
 				t_bound[u] = 0;         /* (V34: OpenGL ES unbinds a deleted texture here) */
+				if (kept) {             /* (V36: and so, for a kept one, does EAGL) */
+					glActiveTexture(GL_TEXTURE0 + u);
+					glBindTexture(GL_TEXTURE_2D, 0);
+					glActiveTexture(GL_TEXTURE0 + (t_unit < 8 ? t_unit : 0));
+				}
 			}
 		}
-		image_forget(e, textures[i]);
-		vblur_forget(e, textures[i]);
-		group_forget(e, textures[i]);
-		if (textures[i] == e->colour) {
-			e->colour = 0;          /* (a texture that is deleted leaves the framebuffer bound) */
+		if (!kept) {
+			texture_delete_now(e, name);
 		}
 	}
-	glDeleteTextures(n, textures);
 	EAGL_LEAVE(e, 0x1e0);
 }
 
@@ -5616,8 +5775,10 @@ install(void)
 		full_precision = strstr(arguments, "glprecision=0") == NULL;
 		empty_skip = strstr(arguments, "glempty=0") == NULL;
 		empty_rebind = strstr(arguments, "glrebind=0") == NULL;
-		say("hakios-gl: V35: draws with an empty texture on unit 0 %s, lost bindings %s\n", empty_skip ? "left out" :
-		    "drawn", empty_rebind ? "bound again" : "left");
+		quarantine_on = strstr(arguments, "glkeep=0") == NULL;
+		say("hakios-gl: V36: draws with an empty texture on unit 0 %s, lost bindings %s, deleted textures %s\n",
+		    empty_skip ? "left out" : "drawn", empty_rebind ? "bound again" : "left", quarantine_on ? "kept a while" :
+		    "deleted at once");
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;
 		if ((argument = strstr(arguments, "glplain=")) != NULL) {
 			plain_draws = (int)strtoul(argument + 8, NULL, 10);

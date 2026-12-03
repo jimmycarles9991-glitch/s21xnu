@@ -20,3 +20,7 @@ Local changes since the import:
 - 2026-12-02, `eagl/src/eagl.c` V35 (p3s): the texture-name history keeps 10 events,
   counts repeats, and adds glGenTextures ('G') and colour attachments ('R'); one V35 line
   per new (texture, program) pair.
+- 2026-12-03, `eagl/src/eagl.c` V36 (p3s): a small texture (at most 512 x 512) that
+  CoreAnimation deletes is kept alive under its name until nothing has bound it for 300
+  frames (32 at most), so that a deleted name is not handed out again at once; boot-arg
+  `glkeep=0` deletes at once.
