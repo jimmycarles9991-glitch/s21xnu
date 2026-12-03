@@ -148,6 +148,36 @@ patch -p0 <<'EOF_REDWOOD_DOORBELL_DIAG'
 +		    h2d_mb0, h2d_mb1, pcie2_read(h2d_mb0), pcie2_read(h2d_mb1), pcie2_read(mb_int), pcie2_read(mb_mask),
 +		    idx_read(rings[RING_CTRL_COMPLETE].w_idx_addr), idx_read(rings[RING_CTRL_COMPLETE].r_idx_addr));
 EOF_REDWOOD_DOORBELL_DIAG
+# Optimization: ensure doorbell writes reach the device (readback after write, in case MMIO is cached on
+# this SoC), and explicitly clear the mailbox mask before enabling it -- the firmware watches mb_mask as
+# the host-ready handshake and starts consuming rings when it sees the enable. Neither of these was in
+# any previously tested candidate.
+patch -p0 <<'EOF_REDWOOD_DOORBELL_OPT'
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -740,5 +741,6 @@
+ static void
+ ring_bell(void)
+ {
+ 	pcie2_write(h2d_mb0, 1);        /* "any arbitrary value will do" [pcie]1074 */
++	(void)pcie2_read(h2d_mb0);      /* ensure the doorbell write reached the device */
+ }
+EOF_REDWOOD_DOORBELL_OPT
+# Optimization: explicitly clear the mailbox mask before enabling it (the firmware watches mb_mask as the
+# host-ready handshake and starts consuming rings when it sees the enable), then log the value to verify
+# the write took effect. Neither was in any previously tested candidate.
+patch -p0 <<'EOF_REDWOOD_MBOX_OPT'
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -3188,8 +3190,10 @@
+ 	/* brcmf_pcie_intr_enable() then brcmf_pcie_hostready() [pcie]916..928 (the interrupt itself is not taken: the
+ 	 * GIC's line stays off and poll_rings() acknowledges the mailbox) */
+ 	lck_mtx_lock(&ring_lock);
++	pcie2_write(mb_mask, 0);        /* clear first: the firmware watches mb_mask as the host-ready handshake */
+ 	pcie2_write(mb_mask, pcie2->rev >= 64 ? 0xffff : 0x00ff0300);
++	blog("mailbox mask enable: %#x", pcie2_read(mb_mask));
+ 	mb_enabled = true;
+EOF_REDWOOD_MBOX_OPT
 # Ported from p3s rguisantos/s21xnu 0164+0168 (SFHLLC/802.3+LLC-SNAP + trap decode): the p3s BCM4389 got
 # working Wi-Fi when frames were sent as 802.3+LLC/SNAP with host_sfhllc; 0164 also fixed SH_ASSERT address
 # and EAPOL priority. Adapted to our Jesvi/BCM4375 base (same msgbuf family).
