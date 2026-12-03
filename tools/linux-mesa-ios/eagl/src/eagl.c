@@ -2583,6 +2583,25 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 	if (low[0] > trace_place[2] || high[0] < trace_place[0] || low[1] > trace_place[3] || high[1] < trace_place[1]) {
 		return;
 	}
+	/*
+	 * V44 (log 41): CoreAnimation redraws only what changed, with a scissor box around it, and a draw over the whole
+	 * target reaches the rectangle by its corners while the scissor keeps it away. Such draws (10415 lines in one run,
+	 * all of them away from the toggle) are left off the list: the box (bottom-left origin) is turned to the
+	 * corners' top-left origin with the viewport's height, and a draw is listed if the rectangle meets it either way.
+	 */
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		GLint box[4] = { 0, 0, 0, 0 }, view[4] = { 0, 0, 0, 0 };
+		float top;
+
+		glGetIntegerv(GL_SCISSOR_BOX, box);
+		glGetIntegerv(GL_VIEWPORT, view);
+		top = (float)(view[1] + view[3] - (box[1] + box[3]));
+		if ((float)box[0] > trace_place[2] || (float)(box[0] + box[2]) < trace_place[0] ||
+		    (((float)box[1] > trace_place[3] || (float)(box[1] + box[3]) < trace_place[1]) &&
+		    (top > trace_place[3] || top + (float)box[3] < trace_place[1]))) {
+			return;
+		}
+	}
 	trace_listed = 1;
 	trace_middle[0] = (low[0] + high[0]) / 2;
 	trace_middle[1] = (low[1] + high[1]) / 2;

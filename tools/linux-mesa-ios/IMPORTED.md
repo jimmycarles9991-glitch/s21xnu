@@ -48,3 +48,5 @@ Local changes since the import:
 - 2026-12-03, `eagl/src/eagl.c` V43 (p3s): options also from `/usr/bin/s21-gl.args` (put there by
   the GPU drop, `gpu_drop_write.py --gl-args`), written back at frame 600 (`gl-at: V43 gl.args`);
   each "after N frames" summary adds a `V43 kept:` line (quarantine and empty-texture counts).
+- 2026-12-03, `eagl/src/eagl.c` V44 (p3s): `gltrace_place` leaves out draws whose scissor box
+  keeps them away from the rectangle.
