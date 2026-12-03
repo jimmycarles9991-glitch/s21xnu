@@ -60,7 +60,9 @@
  * CoreAnimation makes with no program and of the functions it asks for in vain (see census_draw());
  * glshaders=1 writes down
  * the text of every shader, glshow=TEXTURE (or WxH, with glshow_part=W,H and glshow_zoom=N) puts that texture over the corner of the picture, glplain=0 leaves the
- * draws without a program alone, glskip=N[,N...] leaves out the draws of those programs (see skip_draw()), glcopy=1 copies every IOSurface as if the library could not
+ * draws without a program alone, glskip=N[,N...] leaves out the draws of those programs (see skip_draw()),
+ * V34 (S21 p3s): glempty=0 draws even with an empty texture on unit 0 and glrebind=0 leaves a lost binding as
+ * it is (see empty_texture_draw()), glcopy=1 copies every IOSurface as if the library could not
  * share one, glwait=1 waits for the GPU at the end of every frame and glwait=0 never (see
  * wait_for_frames), glfetch=0 keeps EXT_shader_framebuffer_fetch from CoreAnimation (see
  * fetch_offered), glgroup=0 leaves vibrant layers inside groups as they were (see group_draw_begin()), glprecision=0 leaves the shaders' "lowp" and "mediump" as they are (see all_highp), glenv=NAME=VALUE puts that into the environment for the library to find
@@ -73,6 +75,7 @@
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
@@ -1420,6 +1423,195 @@ target_to_surface(struct eagl *e, struct image *image)
 #define GL_TEXTURE_HEIGHT       0x1001
 
 static GLuint shown_texture;
+
+/*
+ * V34 (S21 Ultra p3s, log 31): the black box over the status-bar clock, after quick opens and closes of apps, is the
+ * clock's own draw -- CoreAnimation's alpha-tint program, colour 0 0 0 1, premultiplied blend, over the label's
+ * rectangle -- made while the texture on unit 0 has no picture (0 x 0). OpenGL ES reads such a texture as opaque
+ * black, so the label's whole rectangle comes out black; the kernel (fork 0190) froze those draws ("gl-at:" lines).
+ * Which texture that was is now followed:
+ * - each thread keeps what CoreAnimation bound on it (t_bound, t_unit): the GL contexts are per thread (gl_s21.c),
+ *   while e->bound is one for the EAGLContext;
+ * - every texture name keeps its last NAME_EVENTS events (bind, delete, glTexImage2D, glTexSubImage2D, compressed,
+ *   -texImageIOSurface:, -attachImage:), with the frame and the thread (name_note());
+ * - before each draw by one of CoreAnimation's programs that samples unit 0 (program_samples_unit0()), the texture
+ *   really bound to unit 0 on this thread is asked for its width. If it is not the one CoreAnimation bound here, the
+ *   binding was lost: it is bound again (boot-arg glrebind=0: not). If it is empty, the draw is not made (glempty=0:
+ *   it is, as before), so the label is missing for those frames instead of black.
+ * The first EMPTY_TOLD cases get a "gl-at: V34 ..." line each (whole in the kernel's gl-at ring, 0190), with the
+ * history of the names involved; a short "hakios-gl: V34:" line counts them at 1, 2, 4, 8, ... cases.
+ */
+#ifndef GL_TEXTURE0
+#define GL_TEXTURE0                     0x84c0
+#endif
+#define GL_ACTIVE_TEXTURE               0x84e0
+#ifndef GL_ACTIVE_UNIFORMS
+#define GL_ACTIVE_UNIFORMS              0x8b86
+#endif
+#define NAME_HISTORY    2048
+#define NAME_EVENTS     4
+#define EMPTY_TOLD      14
+struct name_event {
+	uint32_t name, frame, arg;
+	uint16_t thread;
+	char op, spare;
+};
+static struct name_event name_events[NAME_HISTORY][NAME_EVENTS];
+static uint8_t name_next[NAME_HISTORY];
+static __thread GLuint t_bound[8];
+static __thread unsigned t_unit;
+static int empty_skip = 1, empty_rebind = 1;
+static unsigned empty_told, empty_skipped, empty_rebound, empty_lost;
+static int8_t program_unit0[1024];      /* 0 not asked yet, 1 samples unit 0, -1 does not */
+
+static uint16_t
+thread_number(void)
+{
+	return (uint16_t)pthread_mach_thread_np(pthread_self());
+}
+
+static void
+name_note(struct eagl *e, GLuint name, char op, uint32_t arg)
+{
+	unsigned slot = name % NAME_HISTORY;
+	struct name_event *ev = &name_events[slot][name_next[slot]++ % NAME_EVENTS];
+
+	if (name == 0) {
+		return;
+	}
+	ev->name = name;
+	ev->frame = e != NULL ? e->frames + 1 : 0;
+	ev->arg = arg;
+	ev->thread = thread_number();
+	ev->op = op;
+}
+
+/* " T: f557 B0 t1a03, ..." -- the last events of a name, oldest first */
+static size_t
+name_history(GLuint name, char *to, size_t room)
+{
+	unsigned slot = name % NAME_HISTORY;
+	size_t used = 0;
+	int n;
+
+	if (room == 0) {
+		return 0;
+	}
+	to[0] = 0;
+	n = snprintf(to, room, " %u:", name);
+	used = n > 0 && (size_t)n < room ? (size_t)n : 0;
+	for (unsigned k = 0; k < NAME_EVENTS; k++) {
+		const struct name_event *ev = &name_events[slot][(name_next[slot] + k) % NAME_EVENTS];
+
+		if (ev->op == 0 || ev->name != name || used >= room) {
+			continue;
+		}
+		n = snprintf(to + used, room - used, " f%u %c%x t%x", ev->frame, ev->op, ev->arg, ev->thread);
+		if (n > 0) {
+			used += (size_t)n < room - used ? (size_t)n : room - used - 1;
+		}
+	}
+	return used;
+}
+
+/* whether a program of CoreAnimation's samples texture unit 0 (a sampler uniform that is 0); asked once */
+static bool
+program_samples_unit0(GLuint program)
+{
+	GLint count = 0;
+	int8_t answer = -1;
+
+	if (program == 0 || program >= sizeof(program_unit0)) {
+		return false;
+	}
+	if (program_unit0[program] != 0) {
+		return program_unit0[program] > 0;
+	}
+	glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
+	for (GLint i = 0; i < count && answer < 0; i++) {
+		char name[96] = "";
+		GLint size = 0, place, unit = -1;
+		GLenum type = 0;
+
+		glGetActiveUniform(program, (GLuint)i, (GLsizei)sizeof(name), NULL, &size, &type, name);
+		if (type != 0x8b5e && type != 0x8b60 && type != 0x8b62 && type != 0x8d66) {    /* 2D, cube, 2D shadow, external */
+			continue;
+		}
+		if ((place = glGetUniformLocation(program, name)) >= 0) {
+			glGetUniformiv(program, place, &unit);
+		}
+		if (unit == 0) {
+			answer = 1;
+		}
+	}
+	program_unit0[program] = answer;
+	return answer > 0;
+}
+
+/* true: leave the draw out */
+static bool
+empty_texture_draw(struct eagl *e)
+{
+	GLint active = GL_TEXTURE0, actual = 0, width = 0, height = 0;
+	GLuint wanted = t_bound[0];
+	bool lost, rebound = false, told_now;
+	unsigned cases;
+
+	if (!program_samples_unit0(e->program)) {
+		return false;
+	}
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+	if (active != GL_TEXTURE0) {
+		glActiveTexture(GL_TEXTURE0);
+	}
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &actual);
+	if (wanted == 0 && actual == 0) {
+		/* (nothing bound here by CoreAnimation, nothing bound at all: it means no texture; drawn as before) */
+		if (active != GL_TEXTURE0) {
+			glActiveTexture((GLenum)active);
+		}
+		return false;
+	}
+	lost = wanted != 0 && (GLuint)actual != wanted;
+	if (lost && empty_rebind) {
+		glBindTexture(GL_TEXTURE_2D, wanted);
+		rebound = true;
+	}
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+	if (active != GL_TEXTURE0) {
+		glActiveTexture((GLenum)active);
+	}
+	if (!lost && width > 0) {
+		return false;
+	}
+	empty_lost += lost;
+	empty_rebound += rebound;
+	empty_skipped += width == 0 && empty_skip;
+	cases = empty_lost + (width == 0 ? empty_skipped + !empty_skip : 0);
+	told_now = empty_told < EMPTY_TOLD;
+	if (told_now) {
+		char history[300] = "";
+		size_t used = name_history(wanted != 0 ? wanted : (GLuint)actual, history, sizeof(history));
+
+		if ((GLuint)actual != wanted && actual != 0) {
+			used += name_history((GLuint)actual, history + used, sizeof(history) - used);
+		}
+		if (e->bound[0] != wanted && e->bound[0] != (GLuint)actual) {
+			name_history(e->bound[0], history + used, sizeof(history) - used);
+		}
+		empty_told++;
+		say("gl-at: V34 frame %u draw %u program %u into %u, thread %x: unit 0 holds %d, bound here %u, by the context %u%s; "
+		    "%d x %d -> %s; history%s\n", e->frames + 1, e->draws, e->program, e->framebuffer, thread_number(), actual,
+		    wanted, e->bound[0], rebound ? " (bound again)" : "", width, height, width == 0 ? (empty_skip ? "not drawn" :
+		    "drawn black") : "drawn", history);
+	}
+	if (cases != 0 && (cases & (cases - 1)) == 0) {
+		say("hakios-gl: V34: %u draws with an empty texture left out, %u lost bindings (%u bound again), frame %u\n",
+		    empty_skipped, empty_lost, empty_rebound, e->frames + 1);
+	}
+	return width == 0 && empty_skip;
+}
 /*
  * Boot-arg glskip=N[,N...]: the draws of those programs are left out of the picture, which says
  * what in it is their work. A program's number is the same from run to run, because CoreAnimation
@@ -1899,6 +2091,10 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	glBindTexture(target, texture);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		e->bound[e->unit] = texture;
+	}
+	if (target == GL_TEXTURE_2D && t_unit < 8) {
+		t_bound[t_unit] = texture;              /* (V34: this thread's) */
+		name_note(e, texture, 'B', t_unit);
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
 		if (image->shared) {
@@ -3851,6 +4047,7 @@ my_glActiveTexture(void *context, GLenum unit)
 		eagl_trace("glActiveTexture(%#x)\n", unit);
 	}
 	e->unit = unit - 0x84c0;
+	t_unit = unit - 0x84c0;                 /* (V34: this thread's) */
 	glActiveTexture(unit);
 	EAGL_LEAVE(e, 0xab8);
 }
@@ -3949,6 +4146,8 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	variant = draw_variant_begin(e);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: nothing is drawn, so that what this program puts there can be seen missing */
+	} else if (empty_texture_draw(e)) {
+		/* V34: an empty texture on unit 0 would draw an opaque black rectangle */
 	} else if (group_draw_begin(e, enabled)) {
 		glDrawArrays(mode, first, count);
 		group_draw_end(e, enabled);
@@ -3993,6 +4192,8 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	variant = draw_variant_begin(e);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: see my_glDrawArrays */
+	} else if (empty_texture_draw(e)) {
+		/* V34: see my_glDrawArrays */
 	} else if (group_draw_begin(e, enabled)) {
 		glDrawElements(mode, count, type, indices);
 		group_draw_end(e, enabled);
@@ -4070,6 +4271,12 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 	EAGL_ENTER(e, 0x1e0);
 	clear_now(e);
 	for (GLsizei i = 0; i < n; i++) {
+		name_note(e, textures[i], 'D', 0);
+		for (unsigned u = 0; u < 8; u++) {
+			if (t_bound[u] == textures[i]) {
+				t_bound[u] = 0;         /* (V34: OpenGL ES unbinds a deleted texture here) */
+			}
+		}
 		image_forget(e, textures[i]);
 		vblur_forget(e, textures[i]);
 		group_forget(e, textures[i]);
@@ -4148,6 +4355,9 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 	EAGL_ENTER(e, 0x970);
 	if (level == 0) {
 		note_format(pixels ? "filled" : "empty", (GLenum)internal, format, type, width, height);
+		if (t_unit < 8) {
+			name_note(e, t_bound[t_unit], pixels ? 'I' : 'i', ((uint32_t)width << 16) | ((uint32_t)height & 0xffff));
+		}
 	}
 	if (eagl_tracing) {
 		eagl_trace("glTexImage2D(%#x, %d, %#x, %d, %d, %d, %#x, %#x, %p)\n", target, level, internal, width, height, border,
@@ -4184,6 +4394,9 @@ my_glTexSubImage2D(void *context, GLenum target, GLint level, GLint x, GLint y, 
 	if (eagl_tracing) {
 		eagl_trace("glTexSubImage2D(%#x, %d, %d, %d, %d, %d, %#x, %#x, %p)\n", target, level, x, y, width, height, format, type,
 		    pixels);
+	}
+	if (level == 0 && t_unit < 8) {
+		name_note(e, t_bound[t_unit], 'S', ((uint32_t)width << 16) | ((uint32_t)height & 0xffff));
 	}
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8 && e->groups != NULL) {
@@ -4308,6 +4521,9 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	EAGL_ENTER(e, 0xbe8);
 	if (level == 0) {
 		note_format("compressed", internal, 0, 0, width, height);
+		if (t_unit < 8) {
+			name_note(e, t_bound[t_unit], 'C', ((uint32_t)width << 16) | ((uint32_t)height & 0xffff));
+		}
 	}
 	if (told < 40) {
 		(void)glGetError();             /* so that what is left behind is this call's own */
@@ -4914,6 +5130,9 @@ my_glLinkProgram(void *context, GLuint program)
 	glLinkProgram(program);
 	glGetProgramiv(program, GL_LINK_STATUS, &good);
 	e->programs++;
+	if (program < sizeof(program_unit0)) {
+		program_unit0[program] = 0;     /* (V34: its samplers are asked again) */
+	}
 	if (!good) {
 		glGetProgramInfoLog(program, sizeof(said), NULL, said);
 		say("hakios-gl: A PROGRAM DOES NOT LINK (program %u): %s\n", program, said);
@@ -5089,6 +5308,7 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
 	}
+	name_note(e, (GLuint)texture, 'F', IOSurfaceGetID(surface) | (image->shared ? 0x80000000u : 0));
 	e->attaching += now_us() - began;
 	eagl_leave(e, 0x970);
 	return YES;
@@ -5132,6 +5352,7 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	image->target = true;
 	image->to = GL_TEXTURE_2D;
 	image->invert = inverted;
+	name_note(e, (GLuint)texture, 'A', IOSurfaceGetID(surface));
 	image->width = (GLsizei)IOSurfaceGetWidth(surface);
 	image->height = (GLsizei)IOSurfaceGetHeight(surface);
 	image->internal = image->format = GL_BGRA;
@@ -5342,6 +5563,10 @@ install(void)
 			slow_calls_us = strtoull(argument + 7, NULL, 10);
 		}
 		full_precision = strstr(arguments, "glprecision=0") == NULL;
+		empty_skip = strstr(arguments, "glempty=0") == NULL;
+		empty_rebind = strstr(arguments, "glrebind=0") == NULL;
+		say("hakios-gl: V34: draws with an empty texture on unit 0 %s, lost bindings %s\n", empty_skip ? "left out" :
+		    "drawn", empty_rebind ? "bound again" : "left");
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;
 		if ((argument = strstr(arguments, "glplain=")) != NULL) {
 			plain_draws = (int)strtoul(argument + 8, NULL, 10);

@@ -10,3 +10,10 @@ same userland artifacts (`libs21drm`, Mesa EGL/GLESv2/gallium, `libs21eagl`,
 `s21-gpu-test`) for the p3s. Nothing here runs on the build machine of this
 session; the build runs on GitHub's macOS runner. The Mesa tarball is pinned by
 SHA-256 in `build-ios-mesa.sh`.
+
+Local changes since the import:
+
+- 2026-12-02, `eagl/src/eagl.c` V34 (p3s): empty-texture check before CoreAnimation's
+  textured draws (the black box over the status-bar clock), per-thread record of
+  texture bindings, a short history per texture name, boot-args `glempty=0` and
+  `glrebind=0`. See `NOTES.md` ("V34").
