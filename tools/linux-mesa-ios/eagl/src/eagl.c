@@ -5691,7 +5691,7 @@ display_waits(void)
 	return waits;
 }
 
-__attribute__((constructor)) /*
+/*
  * V38 (log 35): the empty textures are not old names. Program 82 (the clock's alpha-tint program) draws, in the same
  * frame, once with its own texture (41: glTexImage2D 121 x 43, alive the whole run) and once with a name made by
  * glGenTextures right after a screen snapshot (G ... F IOSurface ... R ... D, then G again) that nothing EAGL sees
@@ -5717,8 +5717,13 @@ my_texImageIOSurface8(id self, SEL selector, IOSurfaceRef surface, unsigned long
 	return my_texImageIOSurface(self, selector, surface, target, internal, width, height, format, type, plane, NO);
 }
 
-static void
-install(void)
+/*
+ * V39 (log 36): V38 put its function between this attribute and install(), so the attribute went to
+ * my_texImageIOSurface8 and install() never ran: no EAGLContext method was replaced, no hakios-gl line was
+ * written, and QuartzCore drew everything with the CPU (backboardd 150-250 % CPU, a full cache flush for every
+ * frame, the App Library's blurred backdrop white). The attribute now sits on install()'s own line.
+ */
+static void __attribute__((constructor)) install(void)
 {
 	static const struct {
 		const char *name;

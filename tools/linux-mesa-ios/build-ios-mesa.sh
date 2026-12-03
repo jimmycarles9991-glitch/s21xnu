@@ -202,6 +202,11 @@ GL_XML="$MESA/src/mesa/glapi/glapi/registry/gl.xml"
 python3 "$EAGL/mkeagl.py" "$EAGL/src/eagl_slots.txt" \
    "$GL_XML" "$EAGL_OBJ/exported-gl.txt" \
    "$EAGL/src/eagl.c" > "$EAGL_OBJ/eagl_gen.h"
+# The library does nothing unless install() runs when it is loaded; EAGL V38 lost that by putting a
+# function between the attribute and install() (-w hides clang's warning), so check it here.
+grep -Eq '^static void __attribute__\(\(constructor\)\) install\(void\)$' "$EAGL/src/eagl.c" &&
+   [[ "$(grep -c '__attribute__((constructor))' "$EAGL/src/eagl.c")" == 1 ]] ||
+   { echo "ERROR: eagl.c: install() must be the one load-time constructor" >&2; exit 1; }
 CF_EAGL="-O2 -g -w -I$EAGL_OBJ -I$EAGL/src -I$EAGL/include -I$HERE/include -I$HERE/shim -I$MESA/include"
 xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
    $CF_EAGL -c "$EAGL/src/eagl.c" -o "$EAGL_OBJ/eagl.o"

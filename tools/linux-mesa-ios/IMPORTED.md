@@ -30,3 +30,6 @@ Local changes since the import:
 - 2026-12-03, `eagl/src/eagl.c` V38 (p3s): the eight-argument
   `-texImageIOSurface:target:internalFormat:width:height:format:type:plane:` is replaced too
   (as the nine-argument one with invert NO), and EAGLContext's methods are listed at start.
+- 2026-12-03, `eagl/src/eagl.c` V39 (p3s): `__attribute__((constructor))` is back on
+  `install()` (V38 had moved it onto its new function, so nothing was installed), on the same
+  line; `build-ios-mesa.sh` stops the build if `install()` is not the one constructor.
