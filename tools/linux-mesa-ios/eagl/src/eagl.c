@@ -181,6 +181,9 @@ static long eagl_missing(void *context, unsigned offset);
 #include "eagl_gen.h"
 #undef EAGL_GEN_DECLARATIONS
 
+static void install_report(void);
+static unsigned install_replaced, install_methods, texImageIOSurface8_calls;
+
 static void
 say(const char *format, ...)
 {
@@ -1451,7 +1454,7 @@ static GLuint shown_texture;
 #endif
 #define NAME_HISTORY    1024
 #define NAME_EVENTS     16
-#define EMPTY_TOLD      8
+#define EMPTY_TOLD      3               /* (V40: was 8; the kernel keeps the last 16 gl-at lines) */
 struct name_event {
 	uint32_t name, frame, last, arg;
 	uint16_t thread, repeat;        /* (V35: the same event again, on the frames frame..last) */
@@ -1953,6 +1956,9 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
+	if (e->frames == 600) {
+		install_report();       /* (V40: install()'s own lines never reach the log) */
+	}
 	if (latency_lines) {
 		/* "tl: g FRAME began US ended US DRAWS": microseconds of mach_absolute_time (tools/latency.py) */
 		say("tl: g %u began %llu ended %llu %u\n", e->frames, e->began, after, e->draws);
@@ -4194,6 +4200,47 @@ my_glVertexAttribPointer(void *context, GLuint index, GLint size, GLenum type, G
 	EAGL_LEAVE(e, 0x1000);
 }
 
+/*
+ * V40 (log 37): backboardd died in glDrawElements (libs21eagl my_glDrawElements+0x390, the call to Mesa's), in a
+ * memmove from address 0: Mesa copying client indices from NULL. CoreAnimation passes an offset into an element
+ * buffer, and none is bound in this context. (Each thread has its own context in the share group, and the element
+ * buffer binding is per context.) No client memory of a 64-bit iOS process is below 4 GB (__PAGEZERO), so such a
+ * draw can only crash: it is left out, and the first INDICES_TOLD are written down ("gl-at: V40 ..." lines, kept by
+ * the kernel for the recovery reboot); later ones get a "hakios-gl: V40" line at 4, 8, 16, ... cases.
+ */
+#ifndef GL_ELEMENT_ARRAY_BUFFER_BINDING
+#define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
+#endif
+#ifndef GL_VERTEX_ARRAY_BINDING
+#define GL_VERTEX_ARRAY_BINDING         0x85b5
+#endif
+#define INDICES_TOLD    3
+static unsigned indices_missing_count;
+
+static bool
+indices_missing(struct eagl *e, GLenum mode, GLsizei count, GLenum type, const void *indices)
+{
+	GLint buffer = 0, program = 0, array = 0;
+
+	if ((uintptr_t)indices >= 0x100000000ull || count <= 0) {
+		return false;
+	}
+	glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &buffer);
+	if (buffer != 0) {
+		return false;
+	}
+	indices_missing_count++;
+	if (indices_missing_count <= INDICES_TOLD || (indices_missing_count & (indices_missing_count - 1)) == 0) {
+		glGetIntegerv(0x8b8d /* GL_CURRENT_PROGRAM */, &program);
+		glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &array);
+		say("%s: V40 f%u d%u: glDrawElements(%#x, %d, %#x, %p) with no element buffer bound, left out (%u so far): "
+		    "program %d (EAGL's %u), vertex array %d, thread %x, context %p\n",
+		    indices_missing_count <= INDICES_TOLD ? "gl-at" : "hakios-gl", e->frames + 1, e->draws, mode, count, type,
+		    indices, indices_missing_count, program, e->program, array, thread_number(), (void *)e);
+	}
+	return true;
+}
+
 static void
 my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 {
@@ -4263,6 +4310,8 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	variant = draw_variant_begin(e);
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: see my_glDrawArrays */
+	} else if (indices_missing(e, mode, count, type, indices)) {
+		/* V40: see indices_missing() */
 	} else if (empty_texture_draw(e)) {
 		/* V34: see my_glDrawArrays */
 	} else if (group_draw_begin(e, enabled)) {
@@ -5503,6 +5552,30 @@ my_getMacroContextPrivate(id self, SEL selector)
 	return e ? e->table : NULL;
 }
 
+/*
+ * V40: -texImageIOSurface: and -attachImage: used to return NO without a word when the context is not one EAGL made
+ * (or there is no surface). The clock's empty texture (logs 35, 37) is made right after a screen snapshot and nothing
+ * EAGL sees fills it: if Apple's code asks for it on such a context, it ends here. Now the name gets an 'f' event
+ * (arg 1: no context of ours, 2: no surface; +4 for -attachImage:) and the first 3 get a "gl-at: V40" line.
+ */
+static void
+fill_refused(id self, const char *method, IOSurfaceRef surface, unsigned why)
+{
+	static unsigned told;
+	GLint texture = 0;
+
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+	name_note(NULL, (GLuint)texture, 'f', why);
+	if (told++ < 3) {
+		say("gl-at: V40: %s refused, %s: object %p, surface %u ('%.4s' %zu x %zu), texture %d bound here, thread %x\n",
+		    method, (why & 3) == 1 ? "not a context EAGL made" : "no surface", (void *)self,
+		    surface != NULL ? IOSurfaceGetID(surface) : 0,
+		    (const char *)&(uint32_t){ surface != NULL ? __builtin_bswap32(IOSurfaceGetPixelFormat(surface)) : 0 },
+		    surface != NULL ? IOSurfaceGetWidth(surface) : 0, surface != NULL ? IOSurfaceGetHeight(surface) : 0, texture,
+		    thread_number());
+	}
+}
+
 /* (the types are the method's own: the last three arrive on the stack, where sizes matter) */
 static BOOL
 my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long target, unsigned long internal,
@@ -5516,6 +5589,7 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 
 	(void)selector;
 	if (e == NULL || surface == NULL) {
+		fill_refused(self, "-texImageIOSurface:", surface, e == NULL ? 1 : 2);
 		return NO;
 	}
 	eagl_enter(e, 0);
@@ -5576,6 +5650,7 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 
 	(void)selector;
 	if (e == NULL || surface == NULL) {
+		fill_refused(self, "-attachImage:", surface, 4 | (e == NULL ? 1 : 2));
 		return NO;
 	}
 	eagl_enter(e, 0);
@@ -5708,6 +5783,7 @@ my_texImageIOSurface8(id self, SEL selector, IOSurfaceRef surface, unsigned long
 {
 	static unsigned told;
 
+	texImageIOSurface8_calls++;
 	if (told < 8) {
 		told++;
 		say("hakios-gl: V38: -texImageIOSurface:...plane: (no invert) surface %u, target %#lx, %d x %d, format %#lx, "
@@ -5931,32 +6007,45 @@ static void __attribute__((constructor)) install(void)
 	}
 	say("hakios-gl: %u of %zu methods of EAGLContext are ours; OpenGL ES by %s\n", replaced,
 	    sizeof(methods) / sizeof(methods[0]), hakios_gl_library());
-	/* V38: every method EAGLContext has (its own, not its superclass's), a few to a line */
-	{
-		unsigned count = 0;
-		Method *list = class_copyMethodList(class, &count);
-		char line[136] = "";
-		size_t used = 0;
+	install_replaced = replaced;
+	install_methods = (unsigned)(sizeof(methods) / sizeof(methods[0]));
+}
 
-		say("hakios-gl: V38: EAGLContext has %u methods of its own\n", count);
-		for (unsigned i = 0; list != NULL && i < count; i++) {
-			const char *name = sel_getName(method_getName(list[i]));
-			size_t len = strlen(name);
+/*
+ * V40: what install() did, and every method EAGLContext has (its own, not its superclass's), written at the 600th
+ * frame: lines written while the library is being loaded never reach the kernel's log (none of install()'s did in
+ * logs 35-37, so V38's list was never seen). "gl-at:" lines, so that the kernel keeps them for the recovery reboot.
+ */
+static void
+install_report(void)
+{
+	static bool done;
+	Class class = objc_getClass("EAGLContext");
+	unsigned count = 0;
+	Method *list;
+	char line[392];
+	size_t used;
 
-			if (used != 0 && used + 1 + len >= sizeof(line)) {
-				say("hakios-gl: V38 m: %s\n", line);
-				used = 0;
-				line[0] = 0;
-			}
-			if (len >= sizeof(line) - 1) {
-				say("hakios-gl: V38 m: %.120s\n", name);
-				continue;
-			}
-			used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%s", used != 0 ? " " : "", name);
-		}
-		if (used != 0) {
-			say("hakios-gl: V38 m: %s\n", line);
-		}
-		free(list);
+	if (done || class == Nil) {
+		return;
 	}
+	done = true;
+	list = class_copyMethodList(class, &count);
+	used = (size_t)snprintf(line, sizeof(line), "gl-at: V40 m: %u of %u replaced, 8-argument -texImageIOSurface: called %u "
+	    "times; EAGLContext's %u:", install_replaced, install_methods, texImageIOSurface8_calls, count);
+	for (unsigned i = 0; list != NULL && i < count; i++) {
+		const char *name = sel_getName(method_getName(list[i]));
+		size_t len = strlen(name);
+
+		if (used + 1 + len >= sizeof(line) - 1) {
+			say("%s\n", line);
+			used = (size_t)snprintf(line, sizeof(line), "gl-at: V40 m:");
+		}
+		used += (size_t)snprintf(line + used, sizeof(line) - used, " %.*s", (int)(sizeof(line) - 16), name);
+		if (used >= sizeof(line) - 1) {
+			used = sizeof(line) - 1;
+		}
+	}
+	say("%s\n", line);
+	free(list);
 }

@@ -33,3 +33,8 @@ Local changes since the import:
 - 2026-12-03, `eagl/src/eagl.c` V39 (p3s): `__attribute__((constructor))` is back on
   `install()` (V38 had moved it onto its new function, so nothing was installed), on the same
   line; `build-ios-mesa.sh` stops the build if `install()` is not the one constructor.
+- 2026-12-03, `eagl/src/eagl.c` V40 (p3s): a `glDrawElements` with an offset for indices and no
+  element buffer bound is left out (log 37: backboardd died in Mesa's copy from address 0);
+  `-texImageIOSurface:` / `-attachImage:` refusals (a context EAGL did not make, no surface) are
+  written down; install()'s report and EAGLContext's method list are written at frame 600 as
+  `gl-at:` lines; V37 episode lines capped at 3.
