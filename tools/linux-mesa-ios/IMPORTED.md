@@ -50,3 +50,5 @@ Local changes since the import:
   each "after N frames" summary adds a `V43 kept:` line (quarantine and empty-texture counts).
 - 2026-12-03, `eagl/src/eagl.c` V44 (p3s): `gltrace_place` leaves out draws whose scissor box
   keeps them away from the rectangle.
+- 2026-12-03, `eagl/src/eagl.c` V45 (p3s): a draw with no program listed by `gltrace_place` gets
+  one more `gl-at` line: CoreAnimation's function, its numbers and the pixel before the draw.

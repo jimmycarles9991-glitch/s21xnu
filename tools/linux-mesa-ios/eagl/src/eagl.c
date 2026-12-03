@@ -2535,6 +2535,9 @@ half_float(uint16_t half)
 	return half & 0x8000 ? -value : value;
 }
 
+static bool trace_middle_pixel(struct eagl *e, uint8_t pixel[4], int *px, int *py);
+static size_t noprog_text(char *out, size_t n);
+
 /* gltrace_place: a line about a draw, if any of its first corners is inside the rectangle (or the rectangle inside them). */
 static void
 trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
@@ -2631,11 +2634,28 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 	    (double)high[0], (double)high[1], e->program, textures, (double)colour[0], (double)colour[1], (double)colour[2],
 	    (double)colour[3], (double)where[0], (double)where[1], glIsEnabled(GL_BLEND) ? "on" : "off", blend[0], blend[1],
 	    glIsEnabled(GL_SCISSOR_TEST) ? "on" : "off", scissor[0], scissor[1], scissor[2], scissor[3]);
+	/*
+	 * V45 (log 42): the Control Center's white toggles are a draw with no program (draw 81: texture 100, 171 x 378, a
+	 * 162 x 162 scissor round the toggle) that leaves 255 255 255 255. Which of CoreAnimation's functions it is, the
+	 * numbers it was given (a colour matrix for "vcm"), and the pixel there before it, on a line of its own.
+	 */
+	if (e->program == 0) {
+		char text[300];
+		size_t at = noprog_text(text, sizeof(text));
+		uint8_t pixel[4] = { 0, 0, 0, 0 };
+		int px = 0, py = 0;
+
+		if (trace_look && at < sizeof(text) - 48 && trace_middle_pixel(e, pixel, &px, &py)) {
+			snprintf(text + at, sizeof(text) - at, "; before it %u %u %u %u at %d,%d", pixel[0], pixel[1], pixel[2], pixel[3],
+			    px, py);
+		}
+		say("gl-at:     no program: %s\n", text);
+	}
 }
 
 /* gltrace_look: the pixel a listed draw has left in the middle of itself (the matrix is CoreAnimation's, the last it gave). */
-static void
-trace_placed_look(struct eagl *e)
+static bool
+trace_middle_pixel(struct eagl *e, uint8_t pixel[4], int *px, int *py)
 {
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	const GLfloat *m = e->matrix != NULL ? e->matrix : identity;
@@ -2643,17 +2663,27 @@ trace_placed_look(struct eagl *e)
 	float y = m[1] * trace_middle[0] + m[5] * trace_middle[1] + m[13];
 	float w = m[3] * trace_middle[0] + m[7] * trace_middle[1] + m[15];
 	GLint view[4] = { 0, 0, 0, 0 };
-	uint8_t pixel[4] = { 0, 0, 0, 0 };
-	int px, py;
 
-	trace_listed = 0;
-	if (!trace_look || w == 0) {
-		return;
+	if (w == 0) {
+		return false;
 	}
 	glGetIntegerv(GL_VIEWPORT, view);
-	px = view[0] + (int)((x / w + 1) / 2 * (float)view[2]);
-	py = view[1] + (int)((y / w + 1) / 2 * (float)view[3]);
-	glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+	*px = view[0] + (int)((x / w + 1) / 2 * (float)view[2]);
+	*py = view[1] + (int)((y / w + 1) / 2 * (float)view[3]);
+	glReadPixels(*px, *py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+	return true;
+}
+
+static void
+trace_placed_look(struct eagl *e)
+{
+	uint8_t pixel[4] = { 0, 0, 0, 0 };
+	int px = 0, py = 0;
+
+	trace_listed = 0;
+	if (!trace_look || !trace_middle_pixel(e, pixel, &px, &py)) {
+		return;
+	}
 	say("gl-at:     it left %u %u %u %u (red green blue alpha) at %d,%d of the framebuffer%s\n", pixel[0], pixel[1], pixel[2],
 	    pixel[3], px, py, glGetError() ? " (not readable)" : "");
 }
@@ -3328,6 +3358,20 @@ census_name(unsigned function)
 
 	memcpy(name, function < 90 ? names + 4 * function : "?  ", 3);
 	return name;
+}
+
+/* V45: which of CoreAnimation's functions a draw with no program is, and its numbers (for gltrace_place) */
+static size_t
+noprog_text(char *out, size_t n)
+{
+	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
+	size_t used = (size_t)snprintf(out, n, "function %u (%s), %u numbers:", function, function < 90 ? census_name(function) :
+	    "not known", function < 90 ? function_given[function] : 0);
+
+	for (unsigned i = 0; function < 90 && i < function_given[function] && i < 20 && used < n - 12; i++) {
+		used += (size_t)snprintf(out + used, n - used, " %.3g", (double)function_values[function][i]);
+	}
+	return used < n ? used : n - 1;
 }
 
 /* From inject.c: CoreAnimation asked whether the function it is about to use exists, and was told no. */
