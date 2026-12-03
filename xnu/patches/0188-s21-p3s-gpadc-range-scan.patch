@@ -1,0 +1,83 @@
+S21 Ultra (p3s): a GPADC reading outside the battery table is not a temperature, and every GPADC channel is logged
+once. Log 29 (kit 45, 0187): channel 5, the battery thermistor in the p3s device tree, read 3930, past the table's
+-20 C end (3570), so iOS was told -20.0 C, while FG TEMP said 38.3 C and channels 4 (charger) and 1 (USB port) read
+42-50 C and 32-33 C. Now a reading outside the table makes mx_therm() return -2000; for channel 5 that turns the
+battery thermistor off for the boot (FG TEMP kept, as before 0187) with one line saying so, and the once-a-minute
+thermistor line keeps the raw channel 5 reading. On the first poll the raw readings of channels 0-12 are logged, to
+see which one follows the battery.
+
+diff --git a/bsd/dev/sweet_max77705.c b/bsd/dev/sweet_max77705.c
+index 63265cb..a890f08 100644
+--- a/bsd/dev/sweet_max77705.c
++++ b/bsd/dev/sweet_max77705.c
+@@ -60,7 +60,11 @@ mx_tbl_temp(unsigned i)
+ {
+ 	return 900 - 50 * (int)i;
+ }
+-/* five GPADC readings of chan, the highest and lowest dropped, into 0.1 C by tbl; -1000 if the GPADC failed */
++/*
++ * five GPADC readings of chan, the highest and lowest dropped, into 0.1 C by tbl; -1000 if the GPADC failed, -2000
++ * if the reading is outside the table (0188: log 29's channel 5 read 3930, past the table's -20 C end at 3570, while
++ * FG TEMP said 38.3 C and channels 4 and 1 gave 42-50 and 32-33 C: an end of the table is not a temperature)
++ */
+ static int
+ mx_therm(unsigned chan, const uint16_t *tbl, int *adc_out)
+ {
+@@ -76,11 +80,11 @@ mx_therm(unsigned chan, const uint16_t *tbl, int *adc_out)
+ 	}
+ 	int adc = (sum - hi - lo) / 3;
+ 	*adc_out = adc;
+-	if (adc <= tbl[0]) {
+-		return mx_tbl_temp(0);
++	if (adc < tbl[0] || adc > tbl[22]) {
++		return -2000;
+ 	}
+-	if (adc >= tbl[22]) {
+-		return mx_tbl_temp(22);
++	if (adc == tbl[0]) {
++		return mx_tbl_temp(0);
+ 	}
+ 	unsigned i = 1;
+ 	while (i < 22 && tbl[i] < adc) {
+@@ -407,9 +411,21 @@ mx_poll(void)
+ 			}
+ 		}
+ 		int fg10 = t10;
++		if (first) {      /* 0188: every GPADC channel once, to tell which one follows the battery */
++			char line[160];
++			int used = snprintf(line, sizeof(line), "chg: gpadc raw ch0-12:");
++			for (unsigned c = 0; c <= 12 && used > 0 && used < (int)sizeof(line) - 8; c++) {
++				used += snprintf(line + used, sizeof(line) - (size_t)used, " %d", sweet_gpadc_read(c));
++			}
++			mx_log("%s", line);
++		}
+ 		if (mx_battadc > 0) {
+ 			int adc = -1, b10 = mx_therm(5, mx_tbl_bat, &adc);
+-			if (b10 > -1000) {
++			if (b10 == -2000) {
++				mx_log("chg: GPADC ch 5 reads %d, outside the battery table (%d-%d): not used; FG TEMP %d.%d C kept", adc,
++				    mx_tbl_bat[0], mx_tbl_bat[22], fg10 / 10, (fg10 < 0 ? -fg10 : fg10) % 10);
++				mx_battadc = -1;   /* off for the temperature; the minute line keeps logging the raw reading */
++			} else if (b10 > -1000) {
+ 				if (mx_adc_fails || mx_battadc == 1) {
+ 					mx_log("chg: battery thermistor (PMIC GPADC ch 5) %d.%d C, adc %d; FG TEMP said %d.%d C", b10 / 10,
+ 					    (b10 < 0 ? -b10 : b10) % 10, adc, fg10 / 10, (fg10 < 0 ? -fg10 : fg10) % 10);
+@@ -485,11 +501,13 @@ mx_poll(void)
+ 		}
+ 	}
+ 	mx_charger_service(first);
+-	if (mx_battadc == 2 && (first || (mx_polls % 6) == 0)) {   /* 0187: the other two thermistors, once a minute */
+-		int ua = -1, ca = -1, u10 = mx_therm(1, mx_tbl_usb, &ua), c10 = mx_therm(4, mx_tbl_chg, &ca);
+-		mx_log("chg: thermistors battery %d.%d, charger %d.%d, usb port %d.%d C (adc %d %d)", mx_info.temp_x10 / 10,
+-		    (mx_info.temp_x10 < 0 ? -mx_info.temp_x10 : mx_info.temp_x10) % 10, c10 / 10, (c10 < 0 ? -c10 : c10) % 10, u10 / 10,
+-		    (u10 < 0 ? -u10 : u10) % 10, ca, ua);
++	if ((mx_battadc == 2 || mx_battadc == -1) && (first || (mx_polls % 6) == 0)) {   /* 0187: thermistors, once a minute */
++		int ua = -1, ca = -1, ba = -1, u10 = mx_therm(1, mx_tbl_usb, &ua), c10 = mx_therm(4, mx_tbl_chg, &ca);
++		(void)mx_therm(5, mx_tbl_bat, &ba);
++		mx_log("chg: thermistors battery %d.%d%s, charger %d.%d, usb port %d.%d C (adc ch5 %d ch4 %d ch1 %d)",
++		    mx_info.temp_x10 / 10, (mx_info.temp_x10 < 0 ? -mx_info.temp_x10 : mx_info.temp_x10) % 10,
++		    mx_battadc == 2 ? "" : " (FG)", c10 / 10, (c10 < 0 ? -c10 : c10) % 10, u10 / 10, (u10 < 0 ? -u10 : u10) % 10, ba, ca,
++		    ua);
+ 	}
+ 	if (first || (mx_polls % 6) == 0) {   /* once a minute: temperature and current over time */
+ 		mx_log("chg: soc %u.%u%% %u mV %d mA chgin %d dtls01 %02x mode %u errs %u temp %d", mx_info.soc_x10 / 10,
