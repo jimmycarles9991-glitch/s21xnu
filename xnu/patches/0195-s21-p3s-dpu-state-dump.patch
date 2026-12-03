@@ -1,0 +1,102 @@
+S21 Ultra (p3s): read how the display controller is set (read only), at the first present and at the 600th. The panel
+is fed from the boot framebuffer (0xfa000000, 1440 x 3200) that S-Boot set up, with a GPU copy of each iOS frame into
+it (~4.4 ms a job). After 0194 (screen-size surfaces in one physical run), the next step is to point a DPP channel
+that can scale at an iOS surface instead, so first: which DECON0 windows are on, which channel each reads, and how
+DPU0's eight DMA channels and their DPPs are set ("dpu N win W: ...", "dpu N windows off: ...", "dpu N ch C: rdma ...
+base ... (active ...) ...; dpp img ... scaled ... ratio ..."). Layout from the Exynos 2100 DPU driver (dpu30,
+cal_2100) and exynos2100.dts: windows at 0x19f10000 + 0x1000 n and their enable/channel at 0x19f30000 + 0x1000 n;
+RDMA at 0x19cb0000 + 0x1000 n (active copies +0x400), DPP at 0x19cd0000 + 0x1000 n; scaler registers read only on
+channels 1, 3 and 7 (the ones with the scale attribute). DPUF1's channels (0x1aeb....) are not read. Boot-arg
+sweetdpudump=0 turns it off.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 61eb75f..d8c90e9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -867,11 +867,86 @@ AppleCLCD::swap(const uint8_t *rec, task_t task)
+ 	}
+ }
+ 
++/*
++ * 0195 (p3s): how the display controller is set, read only, at the first present and at the 600th. The panel is fed
++ * from the boot framebuffer (0xfa000000, 1440 x 3200), which S-Boot set up; the next step after 0194 (screen-size
++ * surfaces in one physical run) is to point a channel that can scale at an iOS surface instead of copying each frame
++ * with the GPU, so first: which DECON0 window is on, which DPP channel it reads, and how that channel is set.
++ * Layout from the Exynos 2100 DPU driver (dpu30, cal_2100; device tree exynos2100.dts): DECON0 windows at
++ * 0x19f10000 + 0x1000 n (+0x4 FUNC_CON_0, +0xc start, +0x10 end), their enable and channel at 0x19f30000 + 0x1000 n
++ * (bit 0, bits 7:4); DPU0's eight DMA channels at 0x19cb0000 + 0x1000 n (RDMA: +0x0 enable, +0x8 IN_CTRL_0 with the
++ * format in bits 13:8, +0x10 source size, +0x14 source offset, +0x18 image size, +0x40 base address, +0x50 stride;
++ * the active copies 0x400 higher) and their DPPs at 0x19cd0000 + 0x1000 n (+0x3c image size; the scaler, +0x200
++ * scaled size and +0x204/0x208 ratios, only on channels 1, 3 and 7, the ones the device tree gives one, as reading a
++ * register a channel does not have may fault). Channels 8-16 are on DPUF1 and are not read. sweetdpudump=0: off.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++static void
++sweet_dpu_dump(uint32_t when)
++{
++	static volatile uint32_t *win, *wincon, *idma, *dpp;
++	static int on = -1;
++	char line[224];
++
++	if (on < 0) {
++		int v = 1;
++		PE_parse_boot_argn("sweetdpudump", &v, sizeof(v));
++		on = v != 0;
++		if (on) {
++			win = (volatile uint32_t *)ml_io_map(0x19f10000, 0x10000);
++			wincon = (volatile uint32_t *)ml_io_map(0x19f30000, 0x10000);
++			idma = (volatile uint32_t *)ml_io_map(0x19cb0000, 0x8000);
++			dpp = (volatile uint32_t *)ml_io_map(0x19cd0000, 0x8000);
++			on = win != NULL && wincon != NULL && idma != NULL && dpp != NULL;
++		}
++	}
++	if (!on) {
++		return;
++	}
++	uint32_t off = 0;
++	for (uint32_t w = 0; w < 16; w++) {
++		uint32_t con = wincon[(0x1000 * w) / 4];
++		if ((con & 1) == 0) {
++			off |= 1u << w;
++			continue;
++		}
++		uint32_t start = win[(0x1000 * w + 0xc) / 4], end = win[(0x1000 * w + 0x10) / 4];
++		snprintf(line, sizeof(line), "dpu %u win %u: con %x (on, channel %u) from %u,%u to %u,%u func %x", when, w, con,
++		    (con >> 4) & 0xf, start & 0x3fff, (start >> 16) & 0x3fff, end & 0x3fff, (end >> 16) & 0x3fff,
++		    win[(0x1000 * w + 0x4) / 4]);
++		sweet_mali_log_str(line);
++	}
++	snprintf(line, sizeof(line), "dpu %u windows off: %x", when, off);
++	sweet_mali_log_str(line);
++	for (uint32_t c = 0; c < 8; c++) {
++		volatile uint32_t *i = idma + (0x1000 * c) / 4, *d = dpp + (0x1000 * c) / 4;
++		uint32_t src = i[0x10 / 4], img = i[0x18 / 4], soff = i[0x14 / 4];
++		int L = snprintf(line, sizeof(line), "dpu %u ch %u: rdma %x ctrl %x (format %u) src %ux%u at %u,%u img %ux%u "
++		    "base %x (active %x) stride %x; dpp img %x", when, c, i[0], i[0x8 / 4], (i[0x8 / 4] >> 8) & 0x3f,
++		    src & 0xffff, src >> 16, soff & 0x3fff, (soff >> 16) & 0x3fff, img & 0x3fff, (img >> 16) & 0x3fff,
++		    i[0x40 / 4], i[(0x400 + 0x40) / 4], i[0x50 / 4], d[0x3c / 4]);
++		if (c == 1 || c == 3 || c == 7) {
++			snprintf(line + L, sizeof(line) - (size_t)L, " scaled %x ratio %x %x", d[0x200 / 4], d[0x204 / 4],
++			    d[0x208 / 4]);
++		}
++		sweet_mali_log_str(line);
++	}
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 
++	{
++		static uint32_t presents;   /* 0195 */
++		presents++;
++		if (presents == 1 || presents == 600) {
++			sweet_dpu_dump(presents);
++		}
++	}
++
+ 
+ 	if (!fConsolePaused) {
+ 		int quiet = 0;

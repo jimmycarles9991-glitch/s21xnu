@@ -2,13 +2,14 @@ S21 Ultra (p3s): the render server's screen-size BGRA surfaces in one physical r
 surface (1125 x 2436 BGRA, 11 MB) in 686 scattered 16 KiB pages (logs 35 and 44), so the display controller's DMA
 (DECON/DPP) cannot read it directly and every frame is copied by the GPU into the panel's buffer (~4.4 ms a job),
 the largest cost on the way to 120 Hz. Surfaces made by backboardd with 4 bytes a pixel, at least 1000 x 2000 and
-8 MB, are now first asked for as physically contiguous memory (kIOMemoryHostPhysicallyContiguous); when there is
-none, the surface is made as before. "surf contig: WxH (N bytes) for backboardd: one run at PA (M made, F failed)"
+8 MB, are now first asked for as physically contiguous memory below 4 GB (the DPP's DMA base registers,
+RDMA_BASEADDR_Y8, are 32 bits; the boot framebuffer is at 0xfa000000); when there is none, the surface is made as
+before. "surf contig: WxH (N bytes) for backboardd: one run at PA (M made, F failed)"
 for the first 12 tries and the first 12 failures; 0192's "fb layer ... (one run)" shows whether the panel's layer is
 one of them. Boot-arg sweetcontig=0 turns it off. Only the allocation changes: the panel is still fed by the copy.
 
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index f9cd5f5..632bf44 100644
+index f9cd5f5..02a646b 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
 @@ -39,6 +39,7 @@
@@ -19,14 +20,15 @@ index f9cd5f5..632bf44 100644
  
  enum {
  	kSweetSurfaceCreate             = 0,
-@@ -75,6 +76,37 @@ static uint32_t      sweet_surface_creates_logged;
+@@ -75,6 +76,38 @@ static uint32_t      sweet_surface_creates_logged;
  static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
  #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
  
 +/*
 + * 0194 (p3s): the render server's screen-size BGRA surfaces (backboardd, 1125 x 2436, 4 bytes a pixel) in one
 + * physical run, so that the display's DMA (DPP) can later read them directly instead of the per-frame GPU copy
-+ * into the panel's buffer. 0192 (log 44) found them in 686 runs of 16 KB. Contiguous memory is tried first and,
++ * into the panel's buffer. 0192 (log 44) found them in 686 runs of 16 KB. Contiguous memory below 4 GB (the DPP's
++ * DMA addresses are 32 bits; the boot framebuffer is at 0xfa000000) is tried first and,
 + * if there is none, the surface is made as before. Boot-arg sweetcontig=0 turns it off. Only the allocation
 + * changes here: the panel still gets the GPU copy.
 + */
@@ -57,16 +59,17 @@ index f9cd5f5..632bf44 100644
  OSDefineMetaClassAndStructors(SweetSurface, OSObject);
  
  void
-@@ -699,8 +731,28 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+@@ -699,8 +732,29 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  		IOBufferMemoryDescriptor *mem = NULL;
  		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
  		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
 -			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 -			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
 +			if (sweet_surface_wants_contig(s)) {
-+				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-+				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryHostPhysicallyContiguous,
-+				    s->allocSize, page_size);
++				/* below 4 GB: the DPP's DMA base registers (RDMA_BASEADDR_Y8) are 32 bits */
++				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous |
++				    kIOMemoryHostPhysicallyContiguous, s->allocSize, 0x00000000FFFFF000ULL);
 +				if (mem != NULL) {
 +					sweet_contig_made++;
 +				} else {
