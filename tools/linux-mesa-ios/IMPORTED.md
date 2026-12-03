@@ -17,3 +17,6 @@ Local changes since the import:
   textured draws (the black box over the status-bar clock), per-thread record of
   texture bindings, a short history per texture name, boot-args `glempty=0` and
   `glrebind=0`. See `NOTES.md` ("V34").
+- 2026-12-02, `eagl/src/eagl.c` V35 (p3s): the texture-name history keeps 10 events,
+  counts repeats, and adds glGenTextures ('G') and colour attachments ('R'); one V35 line
+  per new (texture, program) pair.

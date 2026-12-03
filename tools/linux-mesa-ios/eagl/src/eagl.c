@@ -1449,12 +1449,12 @@ static GLuint shown_texture;
 #define GL_ACTIVE_UNIFORMS              0x8b86
 #endif
 #define NAME_HISTORY    2048
-#define NAME_EVENTS     4
+#define NAME_EVENTS     10
 #define EMPTY_TOLD      14
 struct name_event {
-	uint32_t name, frame, arg;
-	uint16_t thread;
-	char op, spare;
+	uint32_t name, frame, last, arg;
+	uint16_t thread, repeat;        /* (V35: the same event again, on the frames frame..last) */
+	char op, spare[3];
 };
 static struct name_event name_events[NAME_HISTORY][NAME_EVENTS];
 static uint8_t name_next[NAME_HISTORY];
@@ -1474,15 +1474,30 @@ static void
 name_note(struct eagl *e, GLuint name, char op, uint32_t arg)
 {
 	unsigned slot = name % NAME_HISTORY;
-	struct name_event *ev = &name_events[slot][name_next[slot]++ % NAME_EVENTS];
+	uint32_t frame = e != NULL ? e->frames + 1 : 0;
+	uint16_t thread;
+	struct name_event *ev, *before;
 
 	if (name == 0) {
 		return;
 	}
+	thread = thread_number();
+	/* V35: a repeat of the event before (a bind every frame) is counted, not written again */
+	before = &name_events[slot][(name_next[slot] + NAME_EVENTS - 1) % NAME_EVENTS];
+	if (before->name == name && before->op == op && before->arg == arg && before->thread == thread) {
+		if (before->repeat != 0xffff) {
+			before->repeat++;
+		}
+		before->last = frame;
+		return;
+	}
+	ev = &name_events[slot][name_next[slot]];
+	name_next[slot] = (uint8_t)((name_next[slot] + 1) % NAME_EVENTS);
 	ev->name = name;
-	ev->frame = e != NULL ? e->frames + 1 : 0;
+	ev->frame = ev->last = frame;
 	ev->arg = arg;
-	ev->thread = thread_number();
+	ev->thread = thread;
+	ev->repeat = 0;
 	ev->op = op;
 }
 
@@ -1506,7 +1521,19 @@ name_history(GLuint name, char *to, size_t room)
 		if (ev->op == 0 || ev->name != name || used >= room) {
 			continue;
 		}
-		n = snprintf(to + used, room - used, " f%u %c%x t%x", ev->frame, ev->op, ev->arg, ev->thread);
+		/* V35: "157-170 B0*14" for a repeated event; "@t" only for another thread than this one */
+		char span[24] = "", times[12] = "", other[12] = "";
+
+		if (ev->last != ev->frame) {
+			snprintf(span, sizeof(span), "-%u", ev->last);
+		}
+		if (ev->repeat != 0) {
+			snprintf(times, sizeof(times), "*%u", ev->repeat + 1u);
+		}
+		if (ev->thread != thread_number()) {
+			snprintf(other, sizeof(other), "@%x", ev->thread);
+		}
+		n = snprintf(to + used, room - used, " %u%s %c%x%s%s", ev->frame, span, ev->op, ev->arg, times, other);
 		if (n > 0) {
 			used += (size_t)n < room - used ? (size_t)n : room - used - 1;
 		}
@@ -1589,9 +1616,19 @@ empty_texture_draw(struct eagl *e)
 	empty_rebound += rebound;
 	empty_skipped += width == 0 && empty_skip;
 	cases = empty_lost + (width == 0 ? empty_skipped + !empty_skip : 0);
-	told_now = empty_told < EMPTY_TOLD;
+	/* V35: one line for each new (texture, program) pair, so that one long episode does not use up the lines */
+	{
+		static GLuint last_name, last_program;
+		GLuint name_now = wanted != 0 ? wanted : (GLuint)actual;
+
+		told_now = empty_told < EMPTY_TOLD && (name_now != last_name || e->program != last_program);
+		if (told_now) {
+			last_name = name_now;
+			last_program = e->program;
+		}
+	}
 	if (told_now) {
-		char history[300] = "";
+		char history[280] = "";
 		size_t used = name_history(wanted != 0 ? wanted : (GLuint)actual, history, sizeof(history));
 
 		if ((GLuint)actual != wanted && actual != 0) {
@@ -1601,8 +1638,7 @@ empty_texture_draw(struct eagl *e)
 			name_history(e->bound[0], history + used, sizeof(history) - used);
 		}
 		empty_told++;
-		say("gl-at: V34 frame %u draw %u program %u into %u, thread %x: unit 0 holds %d, bound here %u, by the context %u%s; "
-		    "%d x %d -> %s; history%s\n", e->frames + 1, e->draws, e->program, e->framebuffer, thread_number(), actual,
+		say("gl-at: V35 f%u d%u p%u fb%u t%x: unit0 %d, here %u, ctx %u%s; %dx%d -> %s; history%s\n", e->frames + 1, e->draws, e->program, e->framebuffer, thread_number(), actual,
 		    wanted, e->bound[0], rebound ? " (bound again)" : "", width, height, width == 0 ? (empty_skip ? "not drawn" :
 		    "drawn black") : "drawn", history);
 	}
@@ -4263,6 +4299,20 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	EAGL_LEAVE(e, 0xeb8);
 }
 
+/* V35: the names CoreAnimation is given, for the history of each name (see name_note()) */
+static void
+my_glGenTextures(void *context, GLsizei n, GLuint *textures)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x318);
+	glGenTextures(n, textures);
+	for (GLsizei i = 0; i < n; i++) {
+		name_note(e, textures[i], 'G', (uint32_t)n);
+	}
+	EAGL_LEAVE(e, 0x318);
+}
+
 static void
 my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 {
@@ -4606,6 +4656,7 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 	clear_now(e);
 	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
 		e->colour = texture;
+		name_note(e, texture, 'R', e->framebuffer);    /* (V35) */
 	}
 	if (eagl_tracing) {
 		eagl_trace("glFramebufferTexture2D(%#x, %#x, %#x, %u, %d)\n", target, attachment, to, texture, level);
@@ -5565,7 +5616,7 @@ install(void)
 		full_precision = strstr(arguments, "glprecision=0") == NULL;
 		empty_skip = strstr(arguments, "glempty=0") == NULL;
 		empty_rebind = strstr(arguments, "glrebind=0") == NULL;
-		say("hakios-gl: V34: draws with an empty texture on unit 0 %s, lost bindings %s\n", empty_skip ? "left out" :
+		say("hakios-gl: V35: draws with an empty texture on unit 0 %s, lost bindings %s\n", empty_skip ? "left out" :
 		    "drawn", empty_rebind ? "bound again" : "left");
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;
 		if ((argument = strstr(arguments, "glplain=")) != NULL) {
