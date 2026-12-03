@@ -251,6 +251,54 @@ sm_civac_page(uint64_t pa)
 	}
 }
 static int sm_fastflush = 1;    /* boot-arg sweetfastflush=0: per-page flush_dcache64 as before */
+/* 0181: a BO allocation (wired kernel pages + bzero) and an IOSurface import (prepare() wires the client's pages) can
+ * wait for free pages while an app opens, and done under sm_lock every GPU client waits for it. Boot-arg
+ * sweetmalilock=1 (default) does that VM work before taking sm_lock; 0 = as before. */
+static int sm_vm_unlocked = 1;
+/* log sm_lock holds (or VM work before the lock) longer than 100 ms, with what held it; at most 32 lines */
+static void
+sm_hold_note(const char *what, uint64_t t0, uint64_t vm_ns)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	if (ns < 100000000ULL && vm_ns < 100000000ULL) {
+		return;
+	}
+	static int nl;
+	if (nl++ < 32) {
+		sm_log("long hold: %s held sm_lock %llu ms, vm work before the lock %llu ms", what, ns / 1000000ULL,
+		    vm_ns / 1000000ULL);
+	}
+}
+/* 0185: one line per BO create, map and free filled the 128 KiB log ring. With boot-arg sweetbolog=0 (default) those
+ * lines are counted instead and the gpucomp summary prints the counts; sweetbolog=1 logs each one as before.
+ * Imported IOSurfaces count as created too: they are freed by the same freeBo() path, so without that "live" would
+ * underflow. */
+static int sm_bolog = 0;
+static uint64_t sm_bo_created, sm_bo_created_pages, sm_bo_mapped, sm_bo_freed, sm_bo_freed_pages;
+/* 0186: EAGL's GL call table and ASTC block dumps are dropped from the kernel log ring; one "V29: small picture"
+ * line per small picture per frame is kept at most 4 times in 10 s. Boot-arg sweetuserlog=0 keeps every line. */
+static int sm_userlog = 1;
+static uint64_t sm_user_dropped;
+static bool
+sm_user_drop(const char *s)
+{
+	static uint64_t win;
+	static uint32_t in_win;
+	if (!strncmp(s, "hakios-gl:   gl", 15) || !strncmp(s, "hakios-gl: astc ", 16)) {
+		return true;
+	}
+	if (!strncmp(s, "hakios-gl: V29: small picture", 29)) {
+		uint64_t now = mach_absolute_time(), ns = 0;
+		absolutetime_to_nanoseconds(now - win, &ns);
+		if (win == 0 || ns > 10000000000ULL) {
+			win = now;
+			in_win = 0;
+		}
+		return ++in_win > 4;
+	}
+	return false;
+}
 
 extern "C" int sweet_mali_coherent(void);   /* 0111: 2 = GPU snoops the CPU caches, no maintenance needed */
 /* clean+invalidate pages [p0, p1) of a buffer */
@@ -537,6 +585,9 @@ SweetMali::start(IOService *provider)
 	}
 	PE_parse_boot_argn("sweetflushro", &sm_flush_ro, sizeof(sm_flush_ro));
 	PE_parse_boot_argn("sweetfastflush", &sm_fastflush, sizeof(sm_fastflush));
+	PE_parse_boot_argn("sweetmalilock", &sm_vm_unlocked, sizeof(sm_vm_unlocked));
+	PE_parse_boot_argn("sweetbolog", &sm_bolog, sizeof(sm_bolog));
+	PE_parse_boot_argn("sweetuserlog", &sm_userlog, sizeof(sm_userlog));
 	{
 		int metal = 0;
 		if (PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal)) && metal != 0) {
@@ -611,8 +662,12 @@ SweetMaliUserClient::freeBo(uint32_t i)
 	if (b->md == NULL) {
 		return;
 	}
-	sm_log("bo free h=%llu va=%llx pages=%llu ctx=%llu", (uint64_t)i + 1,
-	    b->va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
+	sm_bo_freed++;
+	sm_bo_freed_pages += b->pages;
+	if (sm_bolog) {
+		sm_log("bo free h=%llu va=%llx pages=%llu ctx=%llu", (uint64_t)i + 1,
+		    b->va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
+	}
 	if (b->mapped) {
 		for (uint32_t k = 0; k < b->pages; k++) {
 			sweet_mali_ctx_unmap(fCtx, b->va + ((uint64_t)k << 12));
@@ -641,6 +696,7 @@ SweetMaliUserClient::clientClose(void)
 		sweet_fb_gpu_kick();   /* a frame gated on this task is free to show */
 	}
 	IOLockLock(sm_lock);
+	uint64_t hold0 = mach_absolute_time();
 	for (uint32_t i = 0; i < SM_MAX_BO; i++) {
 		freeBo(i);
 	}
@@ -649,6 +705,7 @@ SweetMaliUserClient::clientClose(void)
 		fCtx = -1;
 	}
 	IOLockUnlock(sm_lock);
+	sm_hold_note("client close", hold0, 0);
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -789,6 +846,45 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		args->scalarOutputCount = outs < 16 ? outs : 16;
 		return kIOReturnSuccess;
 	}
+	/* 0181: the VM work of kSMCreateBO / kSMImportUser, before sm_lock. The checks under the lock stay as they were;
+	 * whatever they do not take is released after the unlock. */
+	IOBufferMemoryDescriptor *pre_bmd = NULL;
+	IOMemoryDescriptor *pre_imd = NULL;
+	bool pre_ro = false, pre_tried = false;
+	uint64_t pre_ns = 0;
+	if (sm_vm_unlocked) {
+		uint64_t v0 = mach_absolute_time();
+		if (selector == kSMCreateBO && ins >= 1 && outs >= 2) {
+			uint64_t size = (args->scalarInput[0] + page_size - 1) & ~((uint64_t)page_size - 1);
+			if (size != 0 && size <= SM_MAX_BO_BYTES) {
+				pre_tried = true;
+				pre_bmd = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, (vm_size_t)size,
+				    page_size);
+				if (pre_bmd != NULL) {
+					bzero(pre_bmd->getBytesNoCopy(), (size_t)size);
+				}
+			}
+		} else if (selector == kSMImportUser && ins >= 3 && outs >= 1) {
+			uint64_t uva = args->scalarInput[0], len = args->scalarInput[1];
+			if (!(uva & 0xFFF) && !(len & 0xFFF) && len != 0 && len <= SM_MAX_BO_BYTES) {
+				pre_tried = true;
+				pre_imd = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)uva, (mach_vm_size_t)len,
+				    kIODirectionInOut, current_task());
+				if (pre_imd != NULL && pre_imd->prepare() != kIOReturnSuccess) {
+					/* read-only client memory: wire it for device reads, as under the lock before */
+					pre_imd->release();
+					pre_imd = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)uva, (mach_vm_size_t)len,
+					    kIODirectionOut, current_task());
+					pre_ro = true;
+					if (pre_imd != NULL && pre_imd->prepare() != kIOReturnSuccess) {
+						pre_imd->release();
+						pre_imd = NULL;
+					}
+				}
+			}
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - v0, &pre_ns);
+	}
 	uint64_t lk0 = mach_absolute_time();
 	IOLockLock(sm_lock);
 	uint64_t lk1 = mach_absolute_time();   /* lock wait (vsync panel copies hold the lock), returned by kSMSubmitRange */
@@ -826,13 +922,20 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			ret = kIOReturnNoResources;
 			break;
 		}
-		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-		    kIODirectionInOut, (vm_size_t)size, page_size);
+		IOBufferMemoryDescriptor *md;
+		if (pre_tried) {
+			md = pre_bmd;   /* allocated and zeroed before the lock (0181) */
+			pre_bmd = NULL;
+		} else {
+			md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, (vm_size_t)size, page_size);
+			if (md != NULL) {
+				bzero(md->getBytesNoCopy(), (size_t)size);
+			}
+		}
 		if (md == NULL) {
 			ret = kIOReturnNoMemory;
 			break;
 		}
-		bzero(md->getBytesNoCopy(), (size_t)size);
 		IOByteCount len = 0;
 		addr64_t pa = md->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
 		fBo[slot].md = md;
@@ -842,8 +945,12 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		args->scalarOutput[0] = slot + 1;
 		args->scalarOutput[1] = pa;
 		args->scalarOutputCount = 2;
-		sm_log("bo create h=%llu size=%llx pages=%llu pa=%llx",
-		    (uint64_t)slot + 1, size, (uint64_t)fBo[slot].pages, pa);
+		sm_bo_created++;
+		sm_bo_created_pages += fBo[slot].pages;
+		if (sm_bolog) {
+			sm_log("bo create h=%llu size=%llx pages=%llu pa=%llx",
+			    (uint64_t)slot + 1, size, (uint64_t)fBo[slot].pages, pa);
+		}
 		ret = kIOReturnSuccess;
 		break;
 	}
@@ -887,8 +994,11 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		if (ret == kIOReturnSuccess) {
 			b->va = va;
 			b->mapped = true;
-			sm_log("bo map h=%llu va=%llx pages=%llu ctx=%llu",
-			    h, va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
+			sm_bo_mapped++;
+			if (sm_bolog) {
+				sm_log("bo map h=%llu va=%llx pages=%llu ctx=%llu",
+				    h, va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
+			}
 			/* the bzero at create went through the kernel's cached mapping: write it back once, so a client that maps
 			 * the BO write-combined (and so never flushes it) cannot have zero lines evicted over GPU data later */
 			sm_flush_md(b->md, b->pages);
@@ -1139,13 +1249,29 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			}
 		}
 		bool ro = false;
-		IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)uva, (mach_vm_size_t)len,
-		    kIODirectionInOut, current_task());
+		IOMemoryDescriptor *md;
+		if (pre_tried) {
+			/* wired before the lock (0181) */
+			md = pre_imd;
+			ro = pre_ro;
+			pre_imd = NULL;
+			if (md == NULL) {
+				static int nlp;
+				if (nlp++ < 8) {
+					sm_log("import prepare failed: uva %llx len %llx", uva, len, 0);
+				}
+				ret = kIOReturnVMError;
+				break;
+			}
+		} else {
+			md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)uva, (mach_vm_size_t)len,
+			    kIODirectionInOut, current_task());
+		}
 		if (md == NULL) {
 			ret = kIOReturnNoMemory;
 			break;
 		}
-		if (md->prepare() != kIOReturnSuccess) {
+		if (!pre_tried && md->prepare() != kIOReturnSuccess) {
 			/* read-only client memory (decoded images, file mappings) cannot be wired for writing:
 			 * the GPU only samples it, so wire it for device reads */
 			md->release();
@@ -1189,6 +1315,8 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		fBo[slot].wired = true;
 		fBo[slot].ro = ro;
 		sm_total += len;
+		sm_bo_created++;
+		sm_bo_created_pages += pages;
 		args->scalarOutput[0] = slot + 1;
 		args->scalarOutputCount = 1;
 		break;
@@ -1230,6 +1358,17 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		memcpy(buf, "user: ", 6);
 		memcpy(buf + 6, args->structureInput, n);
 		buf[6 + n] = 0;
+		if (sm_userlog) {
+			size_t len = strlen(buf);
+			while (len > 6 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+				buf[--len] = 0;
+			}
+			if (sm_user_drop(buf + 6)) {
+				sm_user_dropped++;
+				ret = kIOReturnSuccess;
+				break;
+			}
+		}
 		sweet_mali_log_str(buf);
 		ret = kIOReturnSuccess;
 		break;
@@ -1238,6 +1377,15 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		break;
 	}
 	IOLockUnlock(sm_lock);
+	sm_hold_note(selector == kSMCreateBO ? "create" : selector == kSMImportUser ? "import" :
+	    selector == kSMMapBO ? "map" : selector == kSMDestroyBO ? "destroy" : "submit/other", lk1, pre_ns);
+	if (pre_bmd != NULL) {
+		pre_bmd->release();
+	}
+	if (pre_imd != NULL) {
+		pre_imd->complete();
+		pre_imd->release();
+	}
 	return ret;
 }
 
@@ -1465,6 +1613,7 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
 		return -1;
 	}
 	IOLockLock(sm_lock);
+	uint64_t hold0 = mach_absolute_time();
 	int ret = -1;
 	uint64_t bt0 = 0, bt1 = 0;
 	uint64_t sva = 0, last = srcoff + (uint64_t)(h - 1) * srcbpr + (uint64_t)w * 4;
@@ -1571,10 +1720,15 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
 			sm_log("gpucomp: avg flush %llu us job %llu us, full flushes %llu", smb_fl_ns / 1000 / (smb_ok ? smb_ok : 1),
 			    smb_job_ns / 1000 / (smb_ok ? smb_ok : 1), smb_flushes);
 			sm_log("gpucomp: copy4 %llu jobs avg %llu us (last w %llu)", smb_n4, smb_job4_ns / 1000 / (smb_n4 ? smb_n4 : 1), (uint64_t)w);
+			sm_log("gpucomp bo: %llu created (%llu MB), %llu mapped, %llu freed (%llu MB); %llu live, %llu MB; "
+			    "user lines dropped %llu", sm_bo_created, sm_bo_created_pages >> 8, sm_bo_mapped, sm_bo_freed,
+			    sm_bo_freed_pages >> 8, sm_bo_created - sm_bo_freed, (sm_bo_created_pages - sm_bo_freed_pages) >> 8,
+			    sm_user_dropped);
 		}
 	}
 out:
 	IOLockUnlock(sm_lock);
+	sm_hold_note("panel copy", hold0, 0);
 	return ret;
 }
 

@@ -273,13 +273,19 @@ pa2va(uint64_t pa)
 	return (volatile uint32_t *)(mali.pool_va + (vm_offset_t)(pa - mali.pool_pa));
 }
 
-/* A page-table page is 512 LPAE entries, stored as two 32-bit words each. */
+/* A page-table page is 512 LPAE entries, stored as two 32-bit words each.
+ * 0183: the scan starts at word `from` and wraps. The pool is mapped as device memory (ml_io_map), so every read is
+ * slow; freeing a BO unmaps its pages in VA order, and a scan from word 0 walked over all the entries already
+ * cleared before it found a live one: about 512*512/2 reads per leaf table, ~200 ms of sm_lock to free one
+ * full-screen BO. Started next to the entry just cleared, the scan finds the next live entry at once; the answer is
+ * the same. */
 static int
-table_empty(uint64_t table_pa)
+table_empty(uint64_t table_pa, uint32_t from)
 {
 	volatile uint32_t *t = pa2va(table_pa);
-	for (uint32_t i = 0; i < 1024; i++) {
-		if (t[i]) {
+	from &= 1023U;
+	for (uint32_t n = 0; n < 1024; n++) {
+		if (t[(from + n) & 1023U]) {
 			return 0;
 		}
 	}
@@ -1524,7 +1530,9 @@ sweet_mali_ctx_unmap(int id, uint64_t va)
 	 * MAP_BO began failing. Reclaim a table as soon as its last PTE is gone;
 	 * mali_pt_gen forces the next submit to flush the stale GPU TLB. */
 	for (int l = 2; l >= 0; l--) {
-		if (!table_empty(tab[l + 1])) {
+		/* start after the entry just cleared at this level: the leaf's next page, or the next table */
+		uint32_t from = l == 2 ? (li + 1) * 2 : (idx[l + 1] + 1) * 2;
+		if (!table_empty(tab[l + 1], from)) {
 			break;
 		}
 		pool_free_pa(tab[l + 1]);
