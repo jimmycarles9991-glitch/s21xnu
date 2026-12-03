@@ -399,6 +399,24 @@ static void program_variants(struct eagl *e, GLuint program, GLuint *shaders, GL
 static GLuint draw_variant_begin(struct eagl *e);
 static void draw_variant_end(struct eagl *e, GLuint variant);
 static __thread struct eagl *current;
+/*
+ * V41 (logs 35-38): the textures drawn empty are names made by glGenTextures and bound, and nothing EAGL writes
+ * down fills them (no glTexImage2D, -texImageIOSurface:, attach; no refused call, V40). The next WATCH_CALLS calls this
+ * thread makes after the first bind of a fresh name are kept (slot / 8; 0x8000: the call left an error), whatever
+ * they are -- the ones EAGL passes straight to Mesa too (glCopyTexImage2D, glTexStorage2D, glBlitFramebuffer, ...) --
+ * and a texture drawn empty gets a "gl-at: V41" line with them.
+ */
+#define WATCH_CALLS     24
+#define WATCH_NAMES     1024
+struct watch {
+	GLuint name;
+	uint32_t frame;
+	uint16_t calls[WATCH_CALLS];
+	uint8_t n;
+};
+static struct watch watches[WATCH_NAMES];
+static uint8_t fresh_name[WATCH_NAMES];
+static __thread GLuint t_watch;         /* the fresh name being watched on this thread (0: none) */
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
@@ -461,6 +479,15 @@ eagl_enter(struct eagl *e, unsigned offset)
 	}
 	slot_calls[offset / 8]++;
 	e->calls++;
+	if (t_watch != 0) {
+		struct watch *w = &watches[t_watch % WATCH_NAMES];
+
+		if (w->name == t_watch && w->n < WATCH_CALLS) {
+			w->calls[w->n++] = (uint16_t)(offset / 8);
+		} else {
+			t_watch = 0;
+		}
+	}
 	if (slow_calls_us != 0) {
 		call_began_us = now_us();
 	}
@@ -471,9 +498,20 @@ static unsigned last_function = 255;    /* the function CoreAnimation last gave 
 static void
 eagl_leave(struct eagl *e, unsigned offset)
 {
-	GLenum error;
+	GLenum error = 0;
+	bool watching = t_watch != 0 && offset != 0x338;
 
-	if (check_errors && offset != 0x338 && (error = glGetError()) != 0) {
+	if ((check_errors || watching) && offset != 0x338) {
+		error = glGetError();
+	}
+	if (watching && error != 0) {
+		struct watch *w = &watches[t_watch % WATCH_NAMES];
+
+		if (w->name == t_watch && w->n > 0) {
+			w->calls[w->n - 1] |= 0x8000;   /* (V41: this call left an error) */
+		}
+	}
+	if (check_errors && error != 0) {
 		/* (Galaxy S7 port) which draw it was, the first three of each kind (call, error, function, program): one kind
 		   alone (glUniform1fv in sb3's program) used to take all 60 lines before the blurs that come out black */
 		static struct { unsigned offset, error, function; GLint program, seen; } kinds[48];
@@ -1665,14 +1703,33 @@ empty_texture_draw(struct eagl *e)
 		say("gl-at: V37 f%u d%u p%u fb%u t%x: unit0 %d, here %u, ctx %u%s; %dx%d -> %s; history%s\n", e->frames + 1, e->draws, e->program, e->framebuffer, thread_number(), actual,
 		    wanted, e->bound[0], rebound ? " (bound again)" : "", width, height, width == 0 ? (empty_skip ? "not drawn" :
 		    "drawn black") : "drawn", history);
-		/* V37: and what this program drew with the last time it had a picture */
-		if (e->program < 1024 && program_last[e->program].texture != 0) {
-			GLuint last = program_last[e->program].texture;
+		/* V41: what this thread did right after it first bound the name (the V37 "last drew with" line made room) */
+		{
+			GLuint drawn = wanted != 0 ? wanted : (GLuint)actual;
+			struct watch *w = &watches[drawn % WATCH_NAMES];
+			char calls[360];
+			size_t at = 0;
 
-			history[0] = 0;
-			name_history(last, history, sizeof(history));
-			say("gl-at: V37 p%u last drew with %u at f%u%s; history%s\n", e->program, last, program_last[e->program].frame,
-			    last == (wanted != 0 ? wanted : (GLuint)actual) ? " (this name)" : "", history);
+			if (w->name == drawn && w->n != 0) {
+				for (unsigned i = 0; i < w->n && at < sizeof(calls) - 40; ) {
+					unsigned slot = w->calls[i] & 0x7fff, k = i + 1;
+					const char *fn = slot == 0 ? "(objc)" : eagl_slot_name(slot * 8);
+
+					while (k < w->n && w->calls[k] == w->calls[i]) {
+						k++;
+					}
+					at += (size_t)snprintf(calls + at, sizeof(calls) - at, " %s%s", strncmp(fn, "gl", 2) == 0 ? fn + 2 : fn,
+					    (w->calls[i] & 0x8000) != 0 ? "!" : "");
+					if (k - i > 1 && at < sizeof(calls) - 8) {
+						at += (size_t)snprintf(calls + at, sizeof(calls) - at, "*%u", k - i);
+					}
+					i = k;
+				}
+				say("gl-at: V41 %u bound new at f%u, then (%u calls, ! = error):%s\n", drawn, w->frame, w->n, calls);
+			} else {
+				say("gl-at: V41 %u: no calls kept after its first bind (bound before it was made here, or on another "
+				    "thread)\n", drawn);
+			}
 		}
 	}
 	if (cases != 0 && (cases & (cases - 1)) == 0) {
@@ -2172,6 +2229,15 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 		t_bound[t_unit] = texture;              /* (V34: this thread's) */
 		name_note(e, texture, 'B', t_unit);
 		quarantine_bound(e, texture);           /* (V36: a name CoreAnimation deleted, bound again) */
+		if (texture != 0 && fresh_name[texture % WATCH_NAMES]) {
+			struct watch *w = &watches[texture % WATCH_NAMES];
+
+			fresh_name[texture % WATCH_NAMES] = 0;          /* (V41: from the next call on) */
+			w->name = texture;
+			w->frame = e->frames + 1;
+			w->n = 0;
+			t_watch = texture;
+		}
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
 		if (image->shared) {
@@ -4393,6 +4459,7 @@ my_glGenTextures(void *context, GLsizei n, GLuint *textures)
 	glGenTextures(n, textures);
 	for (GLsizei i = 0; i < n; i++) {
 		name_note(e, textures[i], 'G', (uint32_t)n);
+		fresh_name[textures[i] % WATCH_NAMES] = 1;      /* (V41) */
 	}
 	EAGL_LEAVE(e, 0x318);
 }
@@ -6031,7 +6098,7 @@ install_report(void)
 	}
 	done = true;
 	list = class_copyMethodList(class, &count);
-	used = (size_t)snprintf(line, sizeof(line), "gl-at: V40 m: %u of %u replaced, 8-argument -texImageIOSurface: called %u "
+	used = (size_t)snprintf(line, sizeof(line), "hakios-gl: V40 m: %u of %u replaced, 8-argument -texImageIOSurface: called %u "
 	    "times; EAGLContext's %u:", install_replaced, install_methods, texImageIOSurface8_calls, count);
 	for (unsigned i = 0; list != NULL && i < count; i++) {
 		const char *name = sel_getName(method_getName(list[i]));
@@ -6039,7 +6106,7 @@ install_report(void)
 
 		if (used + 1 + len >= sizeof(line) - 1) {
 			say("%s\n", line);
-			used = (size_t)snprintf(line, sizeof(line), "gl-at: V40 m:");
+			used = (size_t)snprintf(line, sizeof(line), "hakios-gl: V40 m:");
 		}
 		used += (size_t)snprintf(line + used, sizeof(line) - used, " %.*s", (int)(sizeof(line) - 16), name);
 		if (used >= sizeof(line) - 1) {

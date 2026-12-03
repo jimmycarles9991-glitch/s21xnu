@@ -38,3 +38,7 @@ Local changes since the import:
   `-texImageIOSurface:` / `-attachImage:` refusals (a context EAGL did not make, no surface) are
   written down; install()'s report and EAGLContext's method list are written at frame 600 as
   `gl-at:` lines; V37 episode lines capped at 3.
+- 2026-12-03, `eagl/src/eagl.c` V41 (p3s): after the first bind of a name glGenTextures just
+  gave, the next 24 calls of that thread are kept (every slot, the passed-through ones too, with
+  a mark for a call that left an error); a texture drawn empty gets a `gl-at: V41` line with
+  them, in place of V37's "last drew with" line. The method list is now a normal log line.
