@@ -1449,9 +1449,9 @@ static GLuint shown_texture;
 #ifndef GL_ACTIVE_UNIFORMS
 #define GL_ACTIVE_UNIFORMS              0x8b86
 #endif
-#define NAME_HISTORY    2048
-#define NAME_EVENTS     10
-#define EMPTY_TOLD      14
+#define NAME_HISTORY    1024
+#define NAME_EVENTS     16
+#define EMPTY_TOLD      8
 struct name_event {
 	uint32_t name, frame, last, arg;
 	uint16_t thread, repeat;        /* (V35: the same event again, on the frames frame..last) */
@@ -1464,6 +1464,14 @@ static __thread unsigned t_unit;
 static int empty_skip = 1, empty_rebind = 1;
 static unsigned empty_told, empty_skipped, empty_rebound, empty_lost;
 static int8_t program_unit0[1024];      /* 0 not asked yet, 1 samples unit 0, -1 does not */
+/* V37: the texture each program last drew with (with a picture), and each name's drawing program, for the lines */
+static struct {
+	GLuint texture;
+	uint32_t frame;
+} program_last[1024];
+static struct {
+	GLuint name, program;
+} name_owner[NAME_HISTORY];
 
 static uint16_t
 thread_number(void)
@@ -1611,6 +1619,18 @@ empty_texture_draw(struct eagl *e)
 		glActiveTexture((GLenum)active);
 	}
 	if (!lost && width > 0) {
+		/* V37: who draws with what: the program's last good texture, and a 'P' event when a name's program changes */
+		if (e->program < 1024) {
+			unsigned slot = (GLuint)actual % NAME_HISTORY;
+
+			program_last[e->program].texture = (GLuint)actual;
+			program_last[e->program].frame = e->frames + 1;
+			if (name_owner[slot].name != (GLuint)actual || name_owner[slot].program != e->program) {
+				name_owner[slot].name = (GLuint)actual;
+				name_owner[slot].program = e->program;
+				name_note(e, (GLuint)actual, 'P', e->program);
+			}
+		}
 		return false;
 	}
 	empty_lost += lost;
@@ -1635,13 +1655,22 @@ empty_texture_draw(struct eagl *e)
 		if ((GLuint)actual != wanted && actual != 0) {
 			used += name_history((GLuint)actual, history + used, sizeof(history) - used);
 		}
-		if (e->bound[0] != wanted && e->bound[0] != (GLuint)actual) {
+		if (e->bound[0] != 0 && e->bound[0] != wanted && e->bound[0] != (GLuint)actual) {
 			name_history(e->bound[0], history + used, sizeof(history) - used);
 		}
 		empty_told++;
-		say("gl-at: V35 f%u d%u p%u fb%u t%x: unit0 %d, here %u, ctx %u%s; %dx%d -> %s; history%s\n", e->frames + 1, e->draws, e->program, e->framebuffer, thread_number(), actual,
+		say("gl-at: V37 f%u d%u p%u fb%u t%x: unit0 %d, here %u, ctx %u%s; %dx%d -> %s; history%s\n", e->frames + 1, e->draws, e->program, e->framebuffer, thread_number(), actual,
 		    wanted, e->bound[0], rebound ? " (bound again)" : "", width, height, width == 0 ? (empty_skip ? "not drawn" :
 		    "drawn black") : "drawn", history);
+		/* V37: and what this program drew with the last time it had a picture */
+		if (e->program < 1024 && program_last[e->program].texture != 0) {
+			GLuint last = program_last[e->program].texture;
+
+			history[0] = 0;
+			name_history(last, history, sizeof(history));
+			say("gl-at: V37 p%u last drew with %u at f%u%s; history%s\n", e->program, last, program_last[e->program].frame,
+			    last == (wanted != 0 ? wanted : (GLuint)actual) ? " (this name)" : "", history);
+		}
 	}
 	if (cases != 0 && (cases & (cases - 1)) == 0) {
 		say("hakios-gl: V34: %u draws with an empty texture left out, %u lost bindings (%u bound again), frame %u\n",
@@ -4333,13 +4362,15 @@ my_glGenTextures(void *context, GLsizei n, GLuint *textures)
  * clock comes back with its picture is the test. Boot-arg glkeep=0: deleted at once, as before. As OpenGL ES does,
  * a deleted texture is unbound from this thread's units.
  */
-#define QUARANTINE_N            32
-#define QUARANTINE_FRAMES       300
+#define QUARANTINE_N            128
+#define QUARANTINE_FRAMES       3600
 #define QUARANTINE_PIXELS       (512u * 512u)
+#define QUARANTINE_BYTES        (32u << 20)     /* (V37: at four bytes a pixel, what the kept ones may hold) */
 struct quarantined {
 	GLuint name;
-	uint32_t deleted, bound, binds;
+	uint32_t deleted, bound, binds, bytes;
 };
+static uint32_t quarantine_bytes;
 static struct quarantined quarantine[QUARANTINE_N];
 static unsigned quarantine_count;
 static int quarantine_on = 1;
@@ -4364,6 +4395,7 @@ quarantine_drop(struct eagl *e, unsigned i)
 {
 	GLuint name = quarantine[i].name;
 
+	quarantine_bytes -= quarantine[i].bytes;
 	quarantine[i] = quarantine[--quarantine_count];
 	quarantine_freed++;
 	texture_delete_now(e, name);
@@ -4401,7 +4433,9 @@ quarantine_keep(struct eagl *e, GLuint name)
 	if (width <= 0 || height <= 0 || (uint64_t)width * (uint64_t)height > QUARANTINE_PIXELS) {
 		return false;
 	}
-	if (quarantine_count == QUARANTINE_N) {
+	while (quarantine_count != 0 && (quarantine_count == QUARANTINE_N ||
+	    quarantine_bytes + (uint32_t)width * (uint32_t)height * 4u > QUARANTINE_BYTES)) {
+		oldest = 0;
 		for (unsigned i = 1; i < quarantine_count; i++) {
 			uint32_t a = quarantine[i].bound > quarantine[i].deleted ? quarantine[i].bound : quarantine[i].deleted;
 			uint32_t b = quarantine[oldest].bound > quarantine[oldest].deleted ? quarantine[oldest].bound :
@@ -4416,6 +4450,8 @@ quarantine_keep(struct eagl *e, GLuint name)
 	quarantine[quarantine_count].name = name;
 	quarantine[quarantine_count].deleted = quarantine[quarantine_count].bound = e->frames + 1;
 	quarantine[quarantine_count].binds = 0;
+	quarantine[quarantine_count].bytes = (uint32_t)width * (uint32_t)height * 4u;
+	quarantine_bytes += quarantine[quarantine_count].bytes;
 	quarantine_count++;
 	quarantine_kept++;
 	return true;
@@ -4480,6 +4516,9 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 		}
 		kept = quarantine_keep(e, name);
 		name_note(e, name, 'D', kept);
+		if (name_owner[name % NAME_HISTORY].name == name) {
+			name_owner[name % NAME_HISTORY].name = 0;       /* (V37: the next program to draw with it is noted) */
+		}
 		for (unsigned u = 0; u < 8; u++) {
 			if (t_bound[u] == name) {
 				t_bound[u] = 0;         /* (V34: OpenGL ES unbinds a deleted texture here) */
@@ -5776,7 +5815,7 @@ install(void)
 		empty_skip = strstr(arguments, "glempty=0") == NULL;
 		empty_rebind = strstr(arguments, "glrebind=0") == NULL;
 		quarantine_on = strstr(arguments, "glkeep=0") == NULL;
-		say("hakios-gl: V36: draws with an empty texture on unit 0 %s, lost bindings %s, deleted textures %s\n",
+		say("hakios-gl: V37: draws with an empty texture on unit 0 %s, lost bindings %s, deleted textures %s\n",
 		    empty_skip ? "left out" : "drawn", empty_rebind ? "bound again" : "left", quarantine_on ? "kept a while" :
 		    "deleted at once");
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;

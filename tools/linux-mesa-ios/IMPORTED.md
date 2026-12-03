@@ -24,3 +24,6 @@ Local changes since the import:
   CoreAnimation deletes is kept alive under its name until nothing has bound it for 300
   frames (32 at most), so that a deleted name is not handed out again at once; boot-arg
   `glkeep=0` deletes at once.
+- 2026-12-03, `eagl/src/eagl.c` V37 (p3s): which program last drew with which texture
+  ('P' events, "last drew with" lines); the kept deleted textures get up to 3600 frames,
+  128 entries and 32 MB.
