@@ -27,3 +27,6 @@ Local changes since the import:
 - 2026-12-03, `eagl/src/eagl.c` V37 (p3s): which program last drew with which texture
   ('P' events, "last drew with" lines); the kept deleted textures get up to 3600 frames,
   128 entries and 32 MB.
+- 2026-12-03, `eagl/src/eagl.c` V38 (p3s): the eight-argument
+  `-texImageIOSurface:target:internalFormat:width:height:format:type:plane:` is replaced too
+  (as the nine-argument one with invert NO), and EAGLContext's methods are listed at start.

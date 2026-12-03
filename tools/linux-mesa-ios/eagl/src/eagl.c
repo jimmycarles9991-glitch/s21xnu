@@ -5691,7 +5691,33 @@ display_waits(void)
 	return waits;
 }
 
-__attribute__((constructor)) static void
+__attribute__((constructor)) /*
+ * V38 (log 35): the empty textures are not old names. Program 82 (the clock's alpha-tint program) draws, in the same
+ * frame, once with its own texture (41: glTexImage2D 121 x 43, alive the whole run) and once with a name made by
+ * glGenTextures right after a screen snapshot (G ... F IOSurface ... R ... D, then G again) that nothing EAGL sees
+ * ever fills: no glTexImage2D, glTexSubImage2D, compressed upload, glCopyTexSubImage2D target, attach or
+ * -texImageIOSurface:...invert:. So it is filled by a method of EAGLContext that is still Apple's, which does nothing
+ * without Apple's GPU driver. The likeliest is the eight-argument -texImageIOSurface:target:internalFormat:width:
+ * height:format:type:plane: (EAGLIOSurface.h; CoreVideo's texture cache uses it): it is now ours too, the same as the
+ * nine-argument one with invert NO, and its first calls are written down. install() also lists every method
+ * EAGLContext has, so that the next one can be found.
+ */
+static BOOL
+my_texImageIOSurface8(id self, SEL selector, IOSurfaceRef surface, unsigned long target, unsigned long internal,
+    GLsizei width, GLsizei height, unsigned long format, unsigned long type, uint32_t plane)
+{
+	static unsigned told;
+
+	if (told < 8) {
+		told++;
+		say("hakios-gl: V38: -texImageIOSurface:...plane: (no invert) surface %u, target %#lx, %d x %d, format %#lx, "
+		    "type %#lx, plane %u\n", surface != NULL ? IOSurfaceGetID(surface) : 0, target, width, height, format, type,
+		    plane);
+	}
+	return my_texImageIOSurface(self, selector, surface, target, internal, width, height, format, type, plane, NO);
+}
+
+static void
 install(void)
 {
 	static const struct {
@@ -5704,6 +5730,7 @@ install(void)
 		{ "setParameter:to:", (IMP)my_setParameter },
 		{ "getMacroContextPrivate", (IMP)my_getMacroContextPrivate },
 		{ "texImageIOSurface:target:internalFormat:width:height:format:type:plane:invert:", (IMP)my_texImageIOSurface },
+		{ "texImageIOSurface:target:internalFormat:width:height:format:type:plane:", (IMP)my_texImageIOSurface8 },
 		{ "attachImage:toCoreSurface:invertedRender:", (IMP)my_attachImage },
 		{ "dealloc", (IMP)my_dealloc },
 	};
@@ -5815,7 +5842,7 @@ install(void)
 		empty_skip = strstr(arguments, "glempty=0") == NULL;
 		empty_rebind = strstr(arguments, "glrebind=0") == NULL;
 		quarantine_on = strstr(arguments, "glkeep=0") == NULL;
-		say("hakios-gl: V37: draws with an empty texture on unit 0 %s, lost bindings %s, deleted textures %s\n",
+		say("hakios-gl: V38: draws with an empty texture on unit 0 %s, lost bindings %s, deleted textures %s\n",
 		    empty_skip ? "left out" : "drawn", empty_rebind ? "bound again" : "left", quarantine_on ? "kept a while" :
 		    "deleted at once");
 		vblur_on = strstr(arguments, "vblur=0") != NULL ? 0 : strstr(arguments, "vblur=2") != NULL ? 2 : 1;
@@ -5899,4 +5926,32 @@ install(void)
 	}
 	say("hakios-gl: %u of %zu methods of EAGLContext are ours; OpenGL ES by %s\n", replaced,
 	    sizeof(methods) / sizeof(methods[0]), hakios_gl_library());
+	/* V38: every method EAGLContext has (its own, not its superclass's), a few to a line */
+	{
+		unsigned count = 0;
+		Method *list = class_copyMethodList(class, &count);
+		char line[136] = "";
+		size_t used = 0;
+
+		say("hakios-gl: V38: EAGLContext has %u methods of its own\n", count);
+		for (unsigned i = 0; list != NULL && i < count; i++) {
+			const char *name = sel_getName(method_getName(list[i]));
+			size_t len = strlen(name);
+
+			if (used != 0 && used + 1 + len >= sizeof(line)) {
+				say("hakios-gl: V38 m: %s\n", line);
+				used = 0;
+				line[0] = 0;
+			}
+			if (len >= sizeof(line) - 1) {
+				say("hakios-gl: V38 m: %.120s\n", name);
+				continue;
+			}
+			used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%s", used != 0 ? " " : "", name);
+		}
+		if (used != 0) {
+			say("hakios-gl: V38 m: %s\n", line);
+		}
+		free(list);
+	}
 }
