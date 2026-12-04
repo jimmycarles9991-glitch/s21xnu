@@ -305,6 +305,26 @@ avg_u64(uint64_t sum, uint64_t n)
    return n != 0 ? sum / n : 0;
 }
 
+/*
+ * V50: refusals counted by reason and written with every stats line. Logs 53 and 54
+ * (2026-12-04): backboardd's GL calls failed with GL_OUT_OF_MEMORY (glTexImage2D and draws,
+ * 141 errors in log 54) at 330-520 MB of BOs, and none of the shim's first eight refusal
+ * lines reached the log: the kernel had dropped 116 user lines in the same burst. The counts
+ * say which limit it was even when every line about it was lost.
+ */
+static unsigned refusal_n[6];   /* too big, over the total, no VA hole, no slot, kernel no, bad handle */
+
+static unsigned
+refusal_kind(const char *why)
+{
+   static const char *const kinds[6] = { "too big", "over the total", "no GPU VA hole",
+                                         "no slot left", "the kernel said no", "bad kernel handle" };
+   for (unsigned i = 0; i < 6; i++)
+      if (strcmp(why, kinds[i]) == 0)
+         return i;
+   return 5;
+}
+
 static void
 log_stats(const struct s21_drm_stats *s)
 {
@@ -318,6 +338,12 @@ log_stats(const struct s21_drm_stats *s)
             (unsigned long long)s->drains, (unsigned long long)s->deferred,
             (unsigned long long)s->errors,
             (unsigned long long)s->hot_skipped);
+   s21_iokit_log(line);
+   snprintf(line, sizeof(line),
+            "S21DRM: V50 refusals: too big %u, over the total %u, no VA hole %u, no slot %u, kernel %u, "
+            "bad handle %u; now %llu MB of %llu, %u VA pieces",
+            refusal_n[0], refusal_n[1], refusal_n[2], refusal_n[3], refusal_n[4], refusal_n[5],
+            (unsigned long long)(C.total >> 20), (unsigned long long)(S21_TOTAL_MAX >> 20), C.nva);
    s21_iokit_log(line);
    if (s->timing_n == 0)
       return;
@@ -385,6 +411,7 @@ refused_locked(const char *what, const char *why, uint64_t size)
    char line[160];
    unsigned used = 0;
 
+   refusal_n[refusal_kind(why)]++;
    if (++count > 8 && count % 64 != 0)
       return;
    for (uint32_t i = 0; i < S21_MAX_BO; i++)

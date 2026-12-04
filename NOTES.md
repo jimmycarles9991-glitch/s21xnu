@@ -769,3 +769,13 @@ channel 1); windows 0,1,3-5 off. The photo shows the first open of Settings **sh
 1125 x 2436 (0x93b0, 2747808 bytes = 282 x 609 blocks), drawn about 1 px left per row (a block per row of blocks).
 **EAGL V50**: ASTC 4x4 uploads whose width or height is not a multiple of 4 go to Mesa as the next multiple (same
 bytes); `glastcalign=0` in s21-gl.args turns it off.
+
+**Log 54 (kit 56 + GPU v51, EAGL V50)**: the ASTC snapshots go in as 1128 x 2436 and 848 x 1828 and the driver takes
+them (no error), and the first open of Settings is no longer sheared (user). But the user saw white then black app
+openings and no previews in the app switcher, and a wallpaper that blinks on the way home: backboardd's GL got
+**GL_OUT_OF_MEMORY** (`glTexImage2D: error 0x505`, then draws 0x505/0x506), 141 errors from frame 284, at 330-520 MB
+of BOs and imports of 1024. Log 53 (V49, before the ASTC change) has them too (92, from frame 179); logs 51-52 none.
+No `S21DRM: ... refused` line: the kernel dropped 116 user lines in that burst, and the shim writes only its first
+8 refusals. No `pool exhausted` from the kernel. Shim limits: 768 MiB total, GPU VA window 0x30000000-0x70000000
+(1 GiB) with best-fit holes, 1024 slots. **Shim V50**: refusals counted by reason, written with every stats line
+(`S21DRM: V50 refusals: too big, over the total, no VA hole, no slot, kernel, bad handle; now MB, VA pieces`).
