@@ -1,0 +1,82 @@
+S21 Ultra (p3s): GPU buffers refused by the kernel are logged, and the limits follow the 4 GiB the kernel has had since
+kit 42. Log 45 (kit 49, EAGL V47): while the user changed the Lock Screen clock's font and turned Bold Text on, Mesa
+in backboardd got GL_OUT_OF_MEMORY on every call ("glDrawElements: error 0x505") and backboardd crashed (sig 11); a
+refused kSMCreateBO was silent, so which limit was reached is unknown (the "gpucomp bo ... MB" figure was wrong too:
+frees count imports, creates do not, so it wrapped). Now: "bo refused N: too big for one | over the total | no handle
+left; size, MB in BOs and imports (limit), handles used of the most, by <process>" for the first 8 refusals and every
+64th; the summary prints the real total (sm_total) and its limit. SM_MAX_BO 512 -> 1024 handles per client and
+SM_MAX_TOTAL 768 MiB -> 1 GiB (the kernel saw 2 GiB when 768 was chosen); the 2 MiB page-table pool (512 pages,
+"pool exhausted" is logged by 0180) is the next limit.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 79d28f1..cfaf8c0 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -43,9 +43,9 @@ void sweet_mali_set_asflush(int on);
+ void sweet_mali_log_str(const char *s);
+ }
+ 
+-#define SM_MAX_BO        512              /* V21: 256 filled with live BOs and caused CREATE_BO failures */
++#define SM_MAX_BO        1024             /* V21: 512 (256 filled with live BOs); 0196: 1024, the kernel has 4 GiB */
+ #define SM_MAX_BO_BYTES  (15ULL << 20)     /* BOs >= 16 MiB stalled the system (2026-11 notes) */
+-#define SM_MAX_TOTAL     (768ULL << 20)    /* V21: 512 MiB was reached by BOs plus imports; keep page-table headroom */
++#define SM_MAX_TOTAL     (1024ULL << 20)   /* V21: 768 MiB (512 was reached by BOs plus imports); 0196: 1 GiB with 4 GiB of RAM, the 2 MiB page-table pool (~1 GiB of 2 MiB leaves) is the next limit */
+ 
+ enum {
+ 	kSMGetInfo = 0,
+@@ -1158,19 +1158,33 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			break;
+ 		}
+ 		uint64_t size = (args->scalarInput[0] + page_size - 1) & ~((uint64_t)page_size - 1);
+-		if (size == 0 || size > SM_MAX_BO_BYTES || sm_total + size > SM_MAX_TOTAL) {
+-			ret = kIOReturnNoSpace;
+-			break;
+-		}
+-		uint32_t slot = SM_MAX_BO;
++		uint32_t slot = SM_MAX_BO, used = 0;
+ 		for (uint32_t i = 0; i < SM_MAX_BO; i++) {
+ 			if (fBo[i].md == NULL) {
+-				slot = i;
+-				break;
++				if (slot == SM_MAX_BO) {
++					slot = i;
++				}
++			} else {
++				used++;
+ 			}
+ 		}
+-		if (slot == SM_MAX_BO) {
+-			ret = kIOReturnNoResources;
++		if (size == 0 || size > SM_MAX_BO_BYTES || sm_total + size > SM_MAX_TOTAL || slot == SM_MAX_BO) {
++			/*
++			 * 0196 (log 45): a refused create was silent, and Mesa turned it into GL_OUT_OF_MEMORY, after which
++			 * backboardd crashed (editing the Lock Screen's clock font and turning Bold Text on). Which limit:
++			 * the first 8 refusals and every 64th.
++			 */
++			static uint32_t refused;
++			if ((refused++ & 63U) < 8U) {
++				char who[32];
++				proc_selfname(who, sizeof(who));
++				sm_log("bo refused %u: %s; size %llx, %llu MB in BOs and imports (limit %llu), %u of %u handles, by %s",
++				    refused, size == 0 ? "size 0" : size > SM_MAX_BO_BYTES ? "too big for one" :
++				    slot == SM_MAX_BO ? "no handle left" : "over the total", size, sm_total >> 20, SM_MAX_TOTAL >> 20,
++				    used, (uint32_t)SM_MAX_BO, who);
++			}
++			ret = slot == SM_MAX_BO && size != 0 && size <= SM_MAX_BO_BYTES && sm_total + size <= SM_MAX_TOTAL ?
++			    kIOReturnNoResources : kIOReturnNoSpace;
+ 			break;
+ 		}
+ 		IOBufferMemoryDescriptor *md;
+@@ -2000,9 +2014,9 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 				smb_te_cnt_last = tc;
+ 				smb_te_n_last = smb_te_n;
+ 			}
+-			sm_log("gpucomp bo: %llu created (%llu MB), %llu mapped, %llu freed (%llu MB); %llu live, %llu MB; "
+-			    "user lines dropped %llu", sm_bo_created, sm_bo_created_pages >> 8, sm_bo_mapped, sm_bo_freed,
+-			    sm_bo_freed_pages >> 8, sm_bo_created - sm_bo_freed, (sm_bo_created_pages - sm_bo_freed_pages) >> 8,
++			sm_log("gpucomp bo: %llu created (%llu MB), %llu mapped, %llu freed (%llu MB); %llu live, %llu MB in BOs and "
++			    "imports of %llu; user lines dropped %llu", sm_bo_created, sm_bo_created_pages >> 8, sm_bo_mapped,
++			    sm_bo_freed, sm_bo_freed_pages >> 8, sm_bo_created - sm_bo_freed, sm_total >> 20, SM_MAX_TOTAL >> 20,
+ 			    sm_user_dropped);
+ 			sm_log("gpucomp: sm_lock longest hold %llu ms, longest wait %llu ms, long lines dropped %llu",
+ 			    sm_hold_max_ns / 1000000ULL, sm_wait_max_ns / 1000000ULL, sm_long_dropped);
