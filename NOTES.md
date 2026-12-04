@@ -729,3 +729,11 @@ poster, which likely wants Metal). Thermal: clocks held low at 91-92 C twice. Wi
 **0199 + Mesa V49 (log volume)**: wifid's repeated polls are logged every 64th time (kernel 0199); EAGL's frame line
 every 200 frames (was 20) and its summary every 1200 (was 200); the shim's stats every 8192 submits (was 512). Log 50's
 ring held ~80 s; these were most of it.
+
+**0201** (opt-in `sweetfbflip=<phys>`, the kit sets 0xfb400000): a second framebuffer and page flips. The panel copy
+writes the buffer the DPU is not reading and then points IDMA channel 1 (IN_BASE_ADDR_Y8 +0x40, live +0x440) at it with
+a DECON shadow update (global + window 2), instead of masking the TE trigger while writing the buffer being sent. Waits
+up to 20 ms for the DPU to take the last flip before writing; 3 misses in a row: off, back to 0xfa000000. The second
+buffer is primed from the first. First test of GPU/DPU access to low RAM outside S-Boot's buffer: Android's
+/proc/iomem (user, 2026-12-04) has f0010000-ffffffff as System RAM, reserved f2b50000-f314ffff, f4b00000-f4b0ffff,
+feef0000 up; the low bank's System RAM: 80001000-911fffff, 92200000-b89fffff, c1400000-dfffffff, e1300000-efffffff.

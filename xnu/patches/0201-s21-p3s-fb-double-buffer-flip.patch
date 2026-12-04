@@ -1,0 +1,198 @@
+S21 Ultra (p3s): a second framebuffer and page flips (opt-in, boot-arg sweetfbflip=<phys>). Today the panel copy masks
+the DECON's TE trigger, waits for it to go idle (~1 ms on average, up to 6.5 ms, log 50), writes S-Boot's buffer
+(0xfa000000) that the panel is sent from, and unmasks. With sweetfbflip the copy writes the buffer the DPU is not
+reading and then points the DPU's DMA channel at it (IDMA IN_BASE_ADDR_Y8 +0x40, read back live at +0x440, latched at
+the next frame start by DECON SHD_REG_UP_REQ global + window bit): no masking, no tearing. Channel 1 and window 2 are
+what 0195 showed S-Boot using (log 47); boot-args sweetflipch / sweetflipwin. The second buffer starts as a copy of the
+first. Before writing the back buffer the copy waits (up to 20 ms) for the DPU to have taken the last flip; three misses
+in a row and flips stop, the DPU going back to 0xfa000000. Logged: "fb flip: on ...", the priming, the first 4 flips,
+and a line in each gpucomp summary. This is also the first test of the GPU writing and the DPU reading low RAM outside
+S-Boot's buffer (Android's /proc/iomem: f0010000-ffffffff System RAM, reserved feef0000 up; the kit uses 0xfb400000).
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 55c5751..2ffd8ea 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -548,6 +548,121 @@ smb_te_unmask(void)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
++/*
++ * 0201: a second framebuffer and page flips. Boot-arg sweetfbflip=<phys> (0 = off, the default) names a second buffer
++ * the size of S-Boot's (0xfa000000); the panel copy then writes the buffer the DPU is not reading and points the DPU's
++ * DMA channel at it afterwards (IDMA IN_BASE_ADDR_Y8, latched at the next frame start by a DECON shadow update request),
++ * instead of masking the TE trigger and writing the buffer being sent (the wait of 0184, ~1 ms on average and up to
++ * 6.5 ms, under sm_lock). The DPU's DMA channel and window are those 0195 found S-Boot using on this phone (channel 1,
++ * window 2; boot-args sweetflipch, sweetflipwin). The second buffer starts as a copy of the first. If the DPU has not
++ * taken a flip within 20 ms three times in a row, flipping stops and the DPU goes back to the first buffer. This is also
++ * the first test of the DPU and the GPU reading and writing low RAM outside S-Boot's buffer (Android's System RAM there:
++ * f0010000-ffffffff, reserved feef0000 up).
++ */
++#define SMB_VA_FB2      0x58000000ULL
++static int smb_flip = -1;                       /* 1 on, 0 off */
++static uint64_t smb_flip_pa;                    /* the second buffer */
++static volatile uint32_t *smb_idma;             /* the DPU DMA channel's registers */
++static uint32_t smb_flip_win = 2, smb_front;   /* 0: the DPU reads S-Boot's buffer, 1: the second */
++static uint64_t smb_flips, smb_flip_waits, smb_flip_wait_ns, smb_flip_late;
++static uint32_t smb_flip_misses;
++#define SMB_IDMA_BASE      (0x40 / 4)
++#define SMB_IDMA_BASE_LIVE (0x440 / 4)
++
++static bool
++smb_flip_on(void)
++{
++	if (smb_flip < 0) {
++		uint64_t pa = 0;
++		uint32_t ch = 1;
++		smb_flip = 0;
++		PE_parse_boot_argn("sweetfbflip", &pa, sizeof(pa));
++		PE_parse_boot_argn("sweetflipch", &ch, sizeof(ch));
++		PE_parse_boot_argn("sweetflipwin", &smb_flip_win, sizeof(smb_flip_win));
++		if (pa != 0 && (pa & 0xFFFF) == 0 && pa + 0x1400000ULL <= 0x100000000ULL && ch < 8 && smb_flip_win < 16 &&
++		    smb_te_on()) {
++			smb_idma = (volatile uint32_t *)ml_io_map((vm_offset_t)(0x19cb0000ULL + 0x1000ULL * ch), 0x1000);
++			if (smb_idma != NULL) {
++				smb_flip_pa = pa;
++				smb_flip = 1;
++				sm_log("fb flip: on, second buffer %llx, DMA channel %u (base %x, live %x), window %u", pa, ch,
++				    smb_idma[SMB_IDMA_BASE], smb_idma[SMB_IDMA_BASE_LIVE], smb_flip_win);
++			}
++		}
++	}
++	return smb_flip == 1;
++}
++
++/* lock held: the second buffer gets the first's pixels (its borders stay right), through uncached kernel mappings */
++static bool
++smb_flip_prime(uint64_t fbpa, uint64_t fbsize)
++{
++	volatile uint64_t *a = (volatile uint64_t *)ml_io_map((vm_offset_t)fbpa, (vm_size_t)fbsize);
++	volatile uint64_t *b = (volatile uint64_t *)ml_io_map((vm_offset_t)smb_flip_pa, (vm_size_t)fbsize);
++	if (a == NULL || b == NULL) {
++		sm_log("fb flip: cannot map the buffers (%p %p): off", (void *)(uintptr_t)a, (void *)(uintptr_t)b);
++		return false;
++	}
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	for (uint64_t i = 0; i < fbsize / 8; i++) {
++		b[i] = a[i];
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	sm_log("fb flip: second buffer primed from the first, %llu KB in %llu ms; first words %llx %llx", fbsize >> 10,
++	    ns / 1000000ULL, (unsigned long long)b[0], (unsigned long long)b[fbsize / 16]);
++	return true;
++}
++
++/* lock held: wait (up to 20 ms) until the DPU reads the front buffer, so the back one may be written */
++static bool
++smb_flip_settled(uint64_t fbpa)
++{
++	uint32_t want = (uint32_t)(smb_front ? smb_flip_pa : fbpa);
++	if (smb_idma[SMB_IDMA_BASE_LIVE] == want) {
++		return true;
++	}
++	uint64_t t0 = mach_absolute_time(), end = 0, ns = 0;
++	nanoseconds_to_absolutetime(20ULL * 1000000ULL, &end);
++	end += t0;
++	while (smb_idma[SMB_IDMA_BASE_LIVE] != want && mach_absolute_time() < end) {
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	smb_flip_waits++;
++	smb_flip_wait_ns += ns;
++	if (smb_idma[SMB_IDMA_BASE_LIVE] == want) {
++		smb_flip_misses = 0;
++		return true;
++	}
++	smb_flip_late++;
++	if (++smb_flip_misses >= 3) {
++		smb_idma[SMB_IDMA_BASE] = (uint32_t)fbpa;
++		smb_decon[SMB_DECON_SHD_UP_REQ] = smb_decon[SMB_DECON_SHD_UP_REQ] | (1U << 31) | (1U << smb_flip_win);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		smb_flip = 0;
++		smb_front = 0;
++		sm_log("fb flip: the DPU did not take %x in 20 ms three times (live %x, SHD_REG_UP_REQ %x): off, back to %llx",
++		    want, smb_idma[SMB_IDMA_BASE_LIVE], smb_decon[SMB_DECON_SHD_UP_REQ], fbpa);
++	}
++	return false;
++}
++
++/* lock held: show the buffer just written from the next frame on */
++static void
++smb_flip_show(uint64_t fbpa)
++{
++	uint32_t back = smb_front ^ 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	smb_idma[SMB_IDMA_BASE] = (uint32_t)(back ? smb_flip_pa : fbpa);
++	smb_decon[SMB_DECON_SHD_UP_REQ] = smb_decon[SMB_DECON_SHD_UP_REQ] | (1U << 31) | (1U << smb_flip_win);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	smb_front = back;
++	if (++smb_flips <= 4) {
++		sm_log("fb flip %llu: base %x, live %x, SHD_REG_UP_REQ %x", smb_flips, smb_idma[SMB_IDMA_BASE],
++		    smb_idma[SMB_IDMA_BASE_LIVE], smb_decon[SMB_DECON_SHD_UP_REQ]);
++	}
++}
++
+ extern "C" int sweet_mali_coherent(void);   /* 0111: 2 = GPU snoops the CPU caches, no maintenance needed */
+ /* clean+invalidate pages [p0, p1) of a buffer */
+ static void
+@@ -1795,6 +1910,19 @@ smb_init(uint64_t fbpa, uint64_t fbsize)
+ 			return false;
+ 		}
+ 	}
++	/* 0201: the second buffer, if flips are on and it can be primed; otherwise flips stay off */
++	if (smb_flip_on()) {
++		bool mapped = fbsize <= SMB_VA_SRC - SMB_VA_FB2 && smb_flip_prime(fbpa, fbsize);
++		for (uint64_t o = 0; mapped && o < fbsize; o += 4096) {
++			if (sweet_mali_ctx_map(ctx, SMB_VA_FB2 + o, smb_flip_pa + o)) {
++				mapped = false;
++			}
++		}
++		if (!mapped) {
++			smb_flip = 0;
++			sm_log("fb flip: the second buffer could not be set up: off");
++		}
++	}
+ 	uint8_t *d = (uint8_t *)smb_desc->getBytesNoCopy();
+ 	bzero(d, 4096);
+ 	uint32_t *j = (uint32_t *)d;
+@@ -1965,16 +2093,24 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 		uint32_t units = v4 ? w / 4 : w;
+ 		j[26] = (uint32_t)spa; j[27] = (uint32_t)(spa >> 32);
+ 		fau[0] = sva + srcoff;
+-		fau[1] = SMB_VA_FB + dstoff;
++		/* 0201: with flips, the buffer the DPU is not reading (once it has taken the last flip) */
++		bool flip = smb_flip == 1 && smb_flip_settled(fbpa) && smb_flip == 1;
++		fau[1] = (flip && smb_front == 0 ? SMB_VA_FB2 : SMB_VA_FB) + dstoff;
+ 		fau[2] = (uint64_t)srcbpr | ((uint64_t)fbbpr << 32);
+ 		fau[3] = units;
+ 		j[0] = j[1] = j[2] = j[3] = 0;
+ 		j[10] = (units + 63) / 64;
+ 		j[11] = h;
+ 		sm_flush_md(smb_desc, 1);
+-		smb_te_mask();
++		if (!flip) {
++			smb_te_mask();
++		}
+ 		uint32_t r = sweet_mali_submit(smb_ctx, 1, SMB_VA_DESC, 200);
+-		smb_te_unmask();
++		if (!flip) {
++			smb_te_unmask();
++		} else if (r == 0) {
++			smb_flip_show(fbpa);
++		}
+ 		if (r == 0) {
+ 			ret = 0;
+ 			smb_ok++;
+@@ -2034,6 +2170,12 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 			    "imports of %llu; user lines dropped %llu", sm_bo_created, sm_bo_created_pages >> 8, sm_bo_mapped,
+ 			    sm_bo_freed, sm_bo_freed_pages >> 8, sm_bo_created - sm_bo_freed, sm_total >> 20, SM_MAX_TOTAL >> 20,
+ 			    sm_user_dropped);
++			if (smb_flip >= 0 && smb_flip_pa != 0) {
++				sm_log("fb flip: %s, %llu flips, %llu waits for the DPU (avg %llu us), %llu late; front %u, live %x",
++				    smb_flip == 1 ? "on" : "off", smb_flips, smb_flip_waits,
++				    smb_flip_wait_ns / 1000 / (smb_flip_waits ? smb_flip_waits : 1), smb_flip_late, smb_front,
++				    smb_idma != NULL ? smb_idma[SMB_IDMA_BASE_LIVE] : 0);
++			}
+ 			sm_log("gpucomp: sm_lock longest hold %llu ms, longest wait %llu ms, long lines dropped %llu",
+ 			    sm_hold_max_ns / 1000000ULL, sm_wait_max_ns / 1000000ULL, sm_long_dropped);
+ 		}
