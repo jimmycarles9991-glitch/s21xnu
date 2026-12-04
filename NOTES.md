@@ -751,3 +751,12 @@ no GPU copy. That needs the DPU SysMMU (v8, DPUF0 D0/D1 at 0x19d00000/0x19d10000
 DPP1 scaler (0x19cd1000, up 8x / down 4x) for 1125x2436 -> 1440x3118. **0203** dumps the path S-Boot left
 (`sweetdpuprobe=1|2`), read only. Register map: Samsung exynos2100 kernel (FlopKernel-Series/flop_exynos2100_kernel,
 dpu30/cal_2100, GPL; reference only, nothing copied).
+
+**Kit 55 (0203, `sweetdpuprobe=2`)**: panic at ~7 s, `Unhandled implementation specific error` (an SError) from
+`smb_dpu_dump` called by `smb_dpu_probe+0x4b4`, i.e. right after reading SysMMU DPUF0 D0 at 0x19d00000 (symbols from
+the kernel `179f0c01`: `fleh_serror` < `snprintf` < `smb_dpu_dump` < `smb_dpu_probe` < `sweet_mali_blit` <
+`AppleCLCD::present`). Every read before it (DMA 0-7, DPP1, DECON0, windows, WINCON) went through. The non-secure
+SysMMU registers of the DPU cannot be read from the kernel as S-Boot leaves them (gated or TZPC-protected): **never
+`sweetdpuprobe=2`**, and the SysMMU route to zero copy is off unless the secure side is involved. The other route:
+iOS's display surfaces in low RAM outside XNU (Android's System RAM f4b10000-feeeffff, past the flip buffer at
+0xfb400000-0xfc594000), which 0194 could not get from XNU's own allocator. Kit 56: same kernel, `sweetdpuprobe=1`.
