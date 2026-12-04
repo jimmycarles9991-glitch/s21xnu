@@ -737,3 +737,10 @@ up to 20 ms for the DPU to take the last flip before writing; 3 misses in a row:
 buffer is primed from the first. First test of GPU/DPU access to low RAM outside S-Boot's buffer: Android's
 /proc/iomem (user, 2026-12-04) has f0010000-ffffffff as System RAM, reserved f2b50000-f314ffff, f4b00000-f4b0ffff,
 feef0000 up; the low bank's System RAM: 80001000-911fffff, 92200000-b89fffff, c1400000-dfffffff, e1300000-efffffff.
+
+**Kit 53 (0199 + 0201, `sweetfbflip=0xfb400000`)**: panic at ~10 s, before the Lock Screen (photo only, no log):
+`kmem_alloc(…, 18432000, 0x100021) failed with 3 @vm_kern.c:178`. 18432000 = 0x1194000, one 1440x3200 buffer;
+0x100021 = KMA_PERMANENT | KMA_PAGEABLE | KMA_NOFAIL, the io_submap branch of io_map. io_submap is 8 MiB on arm
+(osfmk/arm/io_map.c IO_MAP_SIZE), so ml_io_map can never hold a framebuffer. **0202**: 0201's priming copies through
+1 MiB pieces mapped with ml_io_map_unmappable (kernel_map, KMA_DATA) and unmapped after each piece. Rule: no
+ml_io_map of anything larger than a few pages.
