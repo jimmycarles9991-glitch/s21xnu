@@ -760,3 +760,12 @@ SysMMU registers of the DPU cannot be read from the kernel as S-Boot leaves them
 `sweetdpuprobe=2`**, and the SysMMU route to zero copy is off unless the secure side is involved. The other route:
 iOS's display surfaces in low RAM outside XNU (Android's System RAM f4b10000-feeeffff, past the flip buffer at
 0xfb400000-0xfc594000), which 0194 could not get from XNU's own allocator. Kit 56: same kernel, `sweetdpuprobe=1`.
+
+**Log 53 (kit 56, `sweetdpuprobe=1`)** + photo. 0203 read everything but the SysMMU: DMA1 `0=20000000 8=ff200000`
+(ARGB8888, alpha ff) `10/18=c8005a0` (src/img 1440x3200) `40=fa000000`, stride 0 (= width), the others off
+(`0=40000000`); DPP1 version 6010000, img c8005a0, scaler off (ratio 0x100000 = 1.0, scaled size 0); DECON0
+`20=133 30=3061 200=b1 220=c8005a0 290=c8000f0`; window 2 `func 102`, end c7f059f (1439,3199), WINCON2 `11` (on,
+channel 1); windows 0,1,3-5 off. The photo shows the first open of Settings **sheared**: the app snapshot, ASTC 4x4
+1125 x 2436 (0x93b0, 2747808 bytes = 282 x 609 blocks), drawn about 1 px left per row (a block per row of blocks).
+**EAGL V50**: ASTC 4x4 uploads whose width or height is not a multiple of 4 go to Mesa as the next multiple (same
+bytes); `glastcalign=0` in s21-gl.args turns it off.

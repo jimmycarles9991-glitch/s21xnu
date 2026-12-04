@@ -164,6 +164,7 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 
 struct eagl;
 static int eagl_tracing;                /* this frame's calls are written down (boot-arg gltrace=FIRST-LAST) */
+static int astc_align = 1;             /* V50: ASTC 4x4 sizes rounded up to whole blocks (glastcalign=0: off) */
 static int frame_lines;                 /* boot-arg glframes=1: a line for every frame (see frame_end()) */
 static int latency_lines;               /* boot-arg touch_lat=1: when every frame began and ended (see frame_end()) */
 static uint64_t slow_calls_us;          /* boot-arg glslow=US: a line for every call that takes longer (eagl_leave()) */
@@ -5024,6 +5025,27 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	if (told < 40) {
 		(void)glGetError();             /* so that what is left behind is this call's own */
 	}
+	/*
+	 * V50: an ASTC 4x4 picture whose width is not a multiple of four goes to the GPU as the next
+	 * multiple of four. The bytes are the same (a row of blocks is (width + 3) / 4 blocks either
+	 * way), only the size said changes. Log 53 (2026-12-04, photo): the app snapshot shown the
+	 * first time Settings opens (1125 x 2436, 0x93b0) came out sheared, about one block to the left
+	 * for every row of blocks (as if read with one block too many a row): the driver's
+	 * handling of a partial last block is the suspect. 1128 instead of 1125 squeezes the picture
+	 * by a quarter of a percent across. s21-gl.args glastcalign=0 sends the width as it came.
+	 */
+	if (astc_align && (internal == 0x93b0 || internal == 0x93d0) && data != NULL && width > 0 && height > 0 &&
+	    ((width & 3) != 0 || (height & 3) != 0) &&
+	    (size_t)size == (size_t)((width + 3) / 4) * (size_t)((height + 3) / 4) * 16) {
+		static unsigned aligned;
+
+		if (aligned++ < 8) {
+			say("hakios-gl: V50 ASTC picture %d x %d given to the GPU as %d x %d (whole blocks), texture %u\n",
+			    width, height, (width + 3) & ~3, (height + 3) & ~3, e->bound[e->unit]);
+		}
+		width = (width + 3) & ~3;
+		height = (height + 3) & ~3;
+	}
 	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
 	/*
 	 * A format the driver has not got is refused here, and then the texture stays undefined and
@@ -6114,6 +6136,8 @@ static void __attribute__((constructor)) install(void)
 		census_on = strstr(arguments, "glcensus=1") != NULL;
 		frame_lines = strstr(arguments, "glframes=1") != NULL;
 		swizzle_identity = strstr(arguments, "glswizzle=1") != NULL;
+		astc_align = strstr(arguments, "glastcalign=0") == NULL;
+		say("hakios-gl: V50 ASTC widths rounded up to whole blocks: %d\n", astc_align);
 		glerror_stop_frame = 600;
 		if ((argument = strstr(arguments, "s21glerr=")) != NULL) {
 			glerror_stop_frame = (unsigned)strtoul(argument + 9, NULL, 10);
