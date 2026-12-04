@@ -791,3 +791,14 @@ Log 55 also has one backboardd crash (sig 11, far 0x127244000, a page edge): sym
 < `st_TexSubImage` < `st_TexImage` < `teximage_err` < `_mesa_TexImage2D` < EAGL `+0x116bc`: a glTexImage2D upload ran
 off the end of a mapping, source or destination. Same call as the GL_OUT_OF_MEMORY errors: the V51 lines should say
 which picture.
+
+**Log 56 (kit 56 + GPU v53, shim/EAGL V51)**: found. `S21DRM: V51 CPU map N failed: in several kernel pieces; ...
+size f58000, BO f58000, 2 pieces`, 826 times by the third stats line, and `V50 refusals` all zero. The failing
+glTexImage2D calls are empty RGBA textures 1435 x 2480 and 1156 x 2480 (CoreAnimation's blur/snapshot buffers):
+0xf58000 bytes (15.3 MiB) once Panfrost lays them out, over the kernel's 15 MiB a piece (SM_MAX_BO_BYTES; BOs of
+16 MiB stalled the system in 2026-11), so the shim makes 2 kernel pieces and its CPU map gave up on any BO with more
+than one piece: Mesa got NULL and answered GL_OUT_OF_MEMORY (and log 55's memcpy fault is likely the same upload).
+**Shim V52**: a BO of up to 8 pieces is mapped for the CPU as one run: each piece is mapped with IOConnectMapMemory64,
+then all are put side by side in a fresh range with mach_vm_remap (VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, shared, not
+copied); unmapped as a whole before the pieces are destroyed. `S21DRM: V52 BO ... mapped as one run` (first 4), and
+the count in the stats line.

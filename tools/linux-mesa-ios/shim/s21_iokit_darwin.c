@@ -5,6 +5,7 @@
 #include <string.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 static io_connect_t conn = IO_OBJECT_NULL;
 
@@ -91,6 +92,61 @@ s21_iokit_unmap(uint32_t handle, void *addr)
    kern_return_t kr = IOConnectUnmapMemory64(conn, handle, mach_task_self(),
                                               (mach_vm_address_t)(uintptr_t)addr);
    return kr == KERN_SUCCESS ? 0 : -EIO;
+}
+
+void *
+s21_iokit_map_run(const uint32_t *handles, const uint64_t *sizes, unsigned n, void **pieces)
+{
+   mach_vm_size_t total = 0;
+   for (unsigned i = 0; i < n; i++) {
+      pieces[i] = NULL;
+      total += sizes[i];
+   }
+   for (unsigned i = 0; i < n; i++) {
+      pieces[i] = s21_iokit_map(handles[i], (size_t)sizes[i]);
+      if (pieces[i] == NULL)
+         goto fail;
+   }
+   mach_vm_address_t run = 0;
+   if (mach_vm_allocate(mach_task_self(), &run, total, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+      goto fail;
+   mach_vm_size_t off = 0;
+   for (unsigned i = 0; i < n; i++) {
+      mach_vm_address_t at = run + off;
+      vm_prot_t cur = 0, max = 0;
+      kern_return_t kr = mach_vm_remap(mach_task_self(), &at, sizes[i], 0,
+                                       VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                                       (mach_vm_address_t)(uintptr_t)pieces[i], FALSE, &cur, &max,
+                                       VM_INHERIT_NONE);
+      if (kr != KERN_SUCCESS || at != run + off) {
+         (void)mach_vm_deallocate(mach_task_self(), run, total);
+         goto fail;
+      }
+      off += sizes[i];
+   }
+   return (void *)(uintptr_t)run;
+fail:
+   for (unsigned i = 0; i < n; i++) {
+      if (pieces[i] != NULL)
+         (void)s21_iokit_unmap(handles[i], pieces[i]);
+      pieces[i] = NULL;
+   }
+   return NULL;
+}
+
+void
+s21_iokit_unmap_run(const uint32_t *handles, const uint64_t *sizes, unsigned n, void **pieces, void *run)
+{
+   mach_vm_size_t total = 0;
+   for (unsigned i = 0; i < n; i++)
+      total += sizes[i];
+   if (run != NULL)
+      (void)mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)run, total);
+   for (unsigned i = 0; i < n; i++) {
+      if (pieces[i] != NULL)
+         (void)s21_iokit_unmap(handles[i], pieces[i]);
+      pieces[i] = NULL;
+   }
 }
 
 void

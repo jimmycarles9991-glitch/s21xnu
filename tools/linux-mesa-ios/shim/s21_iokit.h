@@ -44,6 +44,11 @@ int s21_iokit_mixed(uint32_t selector, const uint64_t *scalar_in,
 /* Map a kernel BO (handle = selector-1 index + 1) into this task. */
 void *s21_iokit_map(uint32_t handle, size_t size);
 int s21_iokit_unmap(uint32_t handle, void *addr);
+/* V52: a BO the kernel holds in several pieces (each at most 15 MiB, SM_MAX_BO_BYTES), mapped
+ * for the CPU as one run: each piece is mapped anywhere (pieces[i]), then the pieces are put
+ * side by side in a fresh range with mach_vm_remap. Returns the run, or NULL. */
+void *s21_iokit_map_run(const uint32_t *handles, const uint64_t *sizes, unsigned n, void **pieces);
+void s21_iokit_unmap_run(const uint32_t *handles, const uint64_t *sizes, unsigned n, void **pieces, void *run);
 
 /* Diagnostics: write a line to the kernel log (best effort). */
 void s21_iokit_log(const char *line);
