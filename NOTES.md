@@ -786,3 +786,8 @@ also reports GL_OUT_OF_MEMORY when it cannot map a BO for the CPU; the shim's `s
 a BO in several kernel pieces (more than 15 MiB, `nk > 1`) or when IOConnectMapMemory64 fails. **Shim/EAGL V51**:
 the CPU map failures are counted by reason (stats line `V51 CPU maps failed`) with the first 8 written, and EAGL
 writes the size, level and formats of a glTexImage2D that got an error.
+Log 55 also has one backboardd crash (sig 11, far 0x127244000, a page edge): symbolized with libgallium `ee914f40`
+(the same bytes since run 46897465950): `util_copy_rect+0x18c` (memcpy) < `util_copy_box` < `u_default_texture_subdata`
+< `st_TexSubImage` < `st_TexImage` < `teximage_err` < `_mesa_TexImage2D` < EAGL `+0x116bc`: a glTexImage2D upload ran
+off the end of a mapping, source or destination. Same call as the GL_OUT_OF_MEMORY errors: the V51 lines should say
+which picture.
