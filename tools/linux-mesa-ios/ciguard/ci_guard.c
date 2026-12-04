@@ -23,7 +23,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef S21CI_HOST
 #include <IOKit/IOKitLib.h>
+#endif
 
 #define S21_LOG 5               /* SweetMali's log selector (shim/s21_iokit.h) */
 
@@ -35,13 +37,15 @@ say(const char *format, ...)
 {
 	char line[150];
 	va_list ap;
-	io_service_t svc;
-	io_connect_t conn = IO_OBJECT_NULL;
 
 	va_start(ap, format);
 	vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
 	fprintf(stderr, "%s\n", line);
+#ifndef S21CI_HOST              /* the host test (build-ios-mesa.sh) links no IOKit, so nothing else is loaded with it */
+	io_service_t svc;
+	io_connect_t conn = IO_OBJECT_NULL;
+
 	svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("SweetMali"));
 	if (svc == IO_OBJECT_NULL) {
 		return;
@@ -51,6 +55,7 @@ say(const char *format, ...)
 		IOServiceClose(conn);
 	}
 	IOObjectRelease(svc);
+#endif
 }
 
 /* +[CIContext internalGLContextWithOptions:] from now on */

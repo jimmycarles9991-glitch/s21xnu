@@ -230,7 +230,7 @@ codesign -f -s - "$OUT_DIR/libs21eagl.dylib"
 CIG="$HERE/ciguard"
 CIG_HOST="$WORK_DIR/ciguard-host"
 mkdir -p "$CIG_HOST"
-xcrun -sdk macosx clang -O2 -Wall -Werror -dynamiclib "$CIG/ci_guard.c" -framework IOKit -lobjc \
+xcrun -sdk macosx clang -O2 -Wall -Werror -dynamiclib -DS21CI_HOST "$CIG/ci_guard.c" -lobjc \
    -o "$CIG_HOST/libs21ci.dylib"
 xcrun -sdk macosx clang -O2 -Wall -Werror -dynamiclib "$CIG/fake_ci.m" -lobjc -o "$CIG_HOST/libfakeci.dylib"
 xcrun -sdk macosx clang -O2 -Wall -Werror "$CIG/host_test.c" -lobjc -o "$CIG_HOST/host_test"
