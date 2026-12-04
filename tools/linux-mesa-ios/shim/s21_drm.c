@@ -268,7 +268,8 @@ stats_note(uint32_t kind, int e, uint32_t n, const uint64_t *out,
          *first = true;
       }
    }
-   if (!C.verbose && C.stats.submits >= 512 && C.stats.submits % 512 == 0)
+   /* V49: every 8192 submits (was 512: two lines about every 2 s, log 50) */
+   if (!C.verbose && C.stats.submits >= 512 && C.stats.submits % 8192 == 0)
       heartbeat = true;
    pthread_mutex_unlock(&C.lock);
    return heartbeat;

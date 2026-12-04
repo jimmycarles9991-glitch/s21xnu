@@ -725,3 +725,7 @@ No `S21DRM: ... refused` line in the visible log, but the kernel dropped 3659 us
 Still crashing: PosterBoard (3x, `insert nil object`, once in `-[PBFHomeScreenPreviewViewBuilder buildView]`, once in
 `PBFPosterExtensionReloadDescriptorsOperation`) and AegirPoster (25x, `insertObject:atIndex: nil`; the Earth/astronomy
 poster, which likely wants Metal). Thermal: clocks held low at 91-92 C twice. Wi-Fi: W5 PASS, scans now hear networks.
+
+**0199 + Mesa V49 (log volume)**: wifid's repeated polls are logged every 64th time (kernel 0199); EAGL's frame line
+every 200 frames (was 20) and its summary every 1200 (was 200); the shim's stats every 8192 submits (was 512). Log 50's
+ring held ~80 s; these were most of it.
