@@ -226,7 +226,7 @@ codesign -f -s - "$OUT_DIR/libs21eagl.dylib"
 
 # libs21ci (kernel 0197 inserts it into apps and app extensions): CoreImage's OpenGL ES fallback answers nil
 # instead of calling glDisable through a zeroed table (logs 45 and 47, SpringBoard at pc 0 with Bold Text on).
-# The same source is first built and tried on this Mac against a stand-in CIContext, in both load orders.
+# The same source is first built and tried on this Mac against a stand-in CIContext.
 CIG="$HERE/ciguard"
 CIG_HOST="$WORK_DIR/ciguard-host"
 mkdir -p "$CIG_HOST"
@@ -234,8 +234,7 @@ xcrun -sdk macosx clang -O2 -Wall -Werror -dynamiclib -DS21CI_HOST "$CIG/ci_guar
    -o "$CIG_HOST/libs21ci.dylib"
 xcrun -sdk macosx clang -O2 -Wall -Werror -dynamiclib "$CIG/fake_ci.m" -lobjc -o "$CIG_HOST/libfakeci.dylib"
 xcrun -sdk macosx clang -O2 -Wall -Werror "$CIG/host_test.c" -lobjc -o "$CIG_HOST/host_test"
-"$CIG_HOST/host_test" early "$CIG_HOST/libs21ci.dylib" "$CIG_HOST/libfakeci.dylib"
-"$CIG_HOST/host_test" late "$CIG_HOST/libs21ci.dylib" "$CIG_HOST/libfakeci.dylib"
+"$CIG_HOST/host_test" "$CIG_HOST/libs21ci.dylib" "$CIG_HOST/libfakeci.dylib"
 xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
    -O2 -Wall -Werror -dynamiclib "$CIG/ci_guard.c" -install_name /usr/bin/libs21ci.dylib \
    -framework IOKit -lobjc -Wl,-undefined,error -o "$OUT_DIR/libs21ci.dylib"

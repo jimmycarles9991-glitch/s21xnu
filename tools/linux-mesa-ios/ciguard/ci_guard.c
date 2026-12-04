@@ -12,11 +12,12 @@
  * shared cache). Nothing is copied from it: here it is an Objective-C method swap inside each app.
  *
  * The kernel (patch 0197) adds DYLD_INSERT_LIBRARIES=/usr/bin/libs21ci.dylib to apps and app extensions, never to
- * backboardd. Lines go to the kernel log through the GPU driver's log call ("user: S21CI: ..."); a sandboxed app that
+ * backboardd. They all link UIKit, so CoreImage is loaded and its classes known to objc before this constructor runs.
+ * A CoreImage dlopen()ed later is not covered: dyld's add-image callbacks come before objc knows the new classes (CI run
+ * 47251223005, host_test's later-load order), and objc's own load-image callbacks hold the lock method_setImplementation()
+ * takes. Lines go to the kernel log through the GPU driver's log call ("user: S21CI: ..."); a sandboxed app that
  * may not open it just stays quiet.
  */
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -94,24 +95,8 @@ swap(const char *when)
 	}
 }
 
-/*
- * CoreImage loaded after start (dlopen). dyld tells objc about new images before these callbacks, so the class is
- * known here (the host test's "late" order checks it). Not objc_addLoadImageFunc(): objc calls those with its
- * runtime lock held, and objc_getClass() takes it again.
- */
-static void
-image_added(const struct mach_header *mh, intptr_t slide)
-{
-	(void)mh;
-	(void)slide;
-	swap("loaded later");
-}
-
 static void __attribute__((constructor))
 install(void)
 {
 	swap("at start");
-	if (atomic_load(&swapped) == 0) {
-		_dyld_register_func_for_add_image(image_added);
-	}
 }
