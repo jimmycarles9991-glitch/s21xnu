@@ -6,10 +6,12 @@ frees count imports, creates do not, so it wrapped). Now: "bo refused N: too big
 left; size, MB in BOs and imports (limit), handles used of the most, by <process>" for the first 8 refusals and every
 64th; the summary prints the real total (sm_total) and its limit. SM_MAX_BO 512 -> 1024 handles per client and
 SM_MAX_TOTAL 768 MiB -> 1 GiB (the kernel saw 2 GiB when 768 was chosen); the 2 MiB page-table pool (512 pages,
-"pool exhausted" is logged by 0180) is the next limit.
+"pool exhausted" is logged by 0180) is the next limit. The handle table (24 bytes a handle) leaves the user client
+object: 1024 inline made it 24 KiB, past the 16 KiB static_assert of OSDefineMetaClassAndStructors (CI run
+47244193372); it is IONewZero()d in initWithTask and IODelete()d in free().
 
 diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
-index 79d28f1..cfaf8c0 100644
+index 79d28f1..55c5751 100644
 --- a/iokit/Kernel/arm/SweetMali.cpp
 +++ b/iokit/Kernel/arm/SweetMali.cpp
 @@ -43,9 +43,9 @@ void sweet_mali_set_asflush(int on);
@@ -24,7 +26,49 @@ index 79d28f1..cfaf8c0 100644
  
  enum {
  	kSMGetInfo = 0,
-@@ -1158,19 +1158,33 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+@@ -876,12 +876,13 @@ class SweetMaliUserClient : public IOUserClient {
+ 	task_t fTask;
+ 	int    fCtx;
+ 	int    fFence;      /* sm_fence slot of fTask, -1 = none yet */
+-	SMBo   fBo[SM_MAX_BO];
++	SMBo  *fBo;         /* SM_MAX_BO entries; 0196: allocated apart, 1024 inline passed the 16 KiB a user client may take */
+ 
+ 	void   freeBo(uint32_t i);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
+ 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+ 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
+ 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+@@ -900,10 +901,25 @@ SweetMaliUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 ty
+ 	fTask = owningTask;
+ 	fCtx = -1;
+ 	fFence = -1;
+-	bzero(fBo, sizeof(fBo));
++	fBo = IONewZero(SMBo, SM_MAX_BO);
++	if (fBo == NULL) {
++		sm_log("user client: no memory for %u buffer handles", (uint32_t)SM_MAX_BO);
++		return false;
++	}
++	bzero(fBo, sizeof(SMBo) * SM_MAX_BO);
+ 	return true;
+ }
+ 
++void
++SweetMaliUserClient::free(void)
++{
++	if (fBo != NULL) {
++		IODelete(fBo, SMBo, SM_MAX_BO);
++		fBo = NULL;
++	}
++	IOUserClient::free();
++}
++
+ /* lock held */
+ void
+ SweetMaliUserClient::freeBo(uint32_t i)
+@@ -1158,19 +1174,33 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
  			break;
  		}
  		uint64_t size = (args->scalarInput[0] + page_size - 1) & ~((uint64_t)page_size - 1);
@@ -67,7 +111,7 @@ index 79d28f1..cfaf8c0 100644
  			break;
  		}
  		IOBufferMemoryDescriptor *md;
-@@ -2000,9 +2014,9 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+@@ -2000,9 +2030,9 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
  				smb_te_cnt_last = tc;
  				smb_te_n_last = smb_te_n;
  			}
