@@ -1328,3 +1328,17 @@ grep -n '0x505\|0x506\|glReadPixels' LOG
 - Wrapper now defaults to `sweetfb_hz=60` (edit in place: header note, `EXTRA` gets `sweetfb_hz=60`, new echo line; SHA-256 `846dd295133fdb809ba872911e8d9402658e0e229adc1c41558c4280908097a1`, `bash -n` PASS, all 15 kernel gate greps still match). `S21_EXTRA='sweetfb_hz=30'` restores the old default because it is appended last.
 - Not yet done: a controlled 30 vs 60 A/B (same app, same scroll) to quantify the fps lift independent of activity; `S21_EXTRA='sweetfb_hz=60 sweetfb_surf=1 sweetfb_gate2=1'` to see whether gating on the layer's own surface tickets cuts the remaining replaced swaps; then p3s `0184` TE gating if panel copy is still the cap.
 - No tracker update; no further device action without user approval.
+
+### p3s fork patches applied to CI buildtree XNU source (2026-12-04, source only)
+
+- Applied p3s `rguisantos/s21xnu` patches directly to the XNU source in CI buildtree `/home/tom/.cache/s21xnu-ci-46299578462/buildtree/xnu/` (not committed to repo patches/):
+  - `0171` (commit 4a643d4): new `osfmk/kern/sweet_threadwatch.c` + `osfmk/conf/files` entry + call from `bsd/dev/sweet_s21keys_start()`; boot-arg `sweettw` (default "wifid"), snapshots thread waits at 45/100/180/260 s uptime, reads only, `sweettw=0` off.
+  - `0181` (commit fc2e245): `iokit/Kernel/arm/SweetMali.cpp` — BO-create/import VM wiring done before `sm_lock`; `sm_vm_unlocked` (default 1), `sweetmalilock` boot-arg, `sm_hold_note()` for holds >100 ms (max 32 lines).
+  - `0183` (commit dab644e): `bsd/dev/sweet_mali.c` — `table_empty(table_pa, from)` starts scan after the entry just cleared and wraps; ~200 ms `destroy held sm_lock` on full-screen BO free eliminated.
+  - `0184` (commit 416e1db): `iokit/Kernel/arm/SweetMali.cpp` — replaces `0181`'s `sm_hold_note` with `sm_hold_note`+`sm_wait_note` (no 32-line cap, budgeted 8 lines/10 s, max tracked for gpucomp summary); `sweette=1` TE-gated panel copy via `smb_te_mask()`/`smb_te_unmask()` on DECON `TRIG_CON`/`GLOBAL_CON`/`SHD_REG_UP_REQ` (boot-arg `sweetdecon=` base, default `0x19f00000`).
+- Fixed build errors in the same buildtree:
+  - `osfmk/kern/kcdata.h`: added `#include <stddef.h>` (NULL was undeclared; used at lines 1359, 1610, 1617).
+  - `osfmk/kern/kalloc.h`: added `#define __builtin_xnu_type_summary(type) 0` and `#define __builtin_xnu_type_signature(type) ""` defaults for non-Apple clang.
+- vsnprintf linkage mismatch (stub `string.h` `extern "C"` vs `bsd/libkern/libkern.h`) and `mach/clock.h` include path (only in EXPORT_HDRS, not source tree) are build-system/environment issues, not source changes; the normal XNU build handles EXPORT_HDRS ordering.
+- Not yet ported/committed to repo `xnu/patches/`: none of these four patches are in `xnu/patches/` yet. The existing `0111-s21-mali-core.sh`/`0112-s21-mali-iokit.sh` patch scripts already cover `0181`/`0183` generation; `0171`/`0184` need corresponding scripts if the user wants them committed.
+- No XNU CI, kernel artifact, image build, swap, sniffer, kexec, boot or tracker update has been done for these changes. They were applied to the downloaded CI buildtree only as source verification; real Apple-clang/XNU compile proof still needs CI.
