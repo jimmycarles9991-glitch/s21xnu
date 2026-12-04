@@ -779,3 +779,10 @@ No `S21DRM: ... refused` line: the kernel dropped 116 user lines in that burst, 
 8 refusals. No `pool exhausted` from the kernel. Shim limits: 768 MiB total, GPU VA window 0x30000000-0x70000000
 (1 GiB) with best-fit holes, 1024 slots. **Shim V50**: refusals counted by reason, written with every stats line
 (`S21DRM: V50 refusals: too big, over the total, no VA hole, no slot, kernel, bad handle; now MB, VA pieces`).
+
+**Log 55 (kit 56 + GPU v52)**: GL_OUT_OF_MEMORY again (58 glTexImage2D/draw 0x505, 84 0x506, from frame 307) while
+`S21DRM: V50 refusals` stays all zero (355-576 MB of 768, 399-559 VA pieces): the shim never refused a BO. Mesa
+also reports GL_OUT_OF_MEMORY when it cannot map a BO for the CPU; the shim's `s21_drm_bo_map` fails silently for
+a BO in several kernel pieces (more than 15 MiB, `nk > 1`) or when IOConnectMapMemory64 fails. **Shim/EAGL V51**:
+the CPU map failures are counted by reason (stats line `V51 CPU maps failed`) with the first 8 written, and EAGL
+writes the size, level and formats of a glTexImage2D that got an error.

@@ -312,6 +312,7 @@ avg_u64(uint64_t sum, uint64_t n)
  * lines reached the log: the kernel had dropped 116 user lines in the same burst. The counts
  * say which limit it was even when every line about it was lost.
  */
+static unsigned map_fail_n[4], map_fail_count;   /* V51: no BO, several pieces, too big, kernel map */
 static unsigned refusal_n[6];   /* too big, over the total, no VA hole, no slot, kernel no, bad handle */
 
 static unsigned
@@ -344,6 +345,10 @@ log_stats(const struct s21_drm_stats *s)
             "bad handle %u; now %llu MB of %llu, %u VA pieces",
             refusal_n[0], refusal_n[1], refusal_n[2], refusal_n[3], refusal_n[4], refusal_n[5],
             (unsigned long long)(C.total >> 20), (unsigned long long)(S21_TOTAL_MAX >> 20), C.nva);
+   s21_iokit_log(line);
+   snprintf(line, sizeof(line),
+            "S21DRM: V51 CPU maps failed: no BO %u, several pieces %u, bigger than the BO %u, kernel %u",
+            map_fail_n[0], map_fail_n[1], map_fail_n[2], map_fail_n[3]);
    s21_iokit_log(line);
    if (s->timing_n == 0)
       return;
@@ -1582,6 +1587,21 @@ s21_drm_bo_map(int fd, size_t size, int prot, int flags, uint64_t offset)
       }
       if (b->cpu != 0)
          ret = (void *)(uintptr_t)b->cpu;
+   }
+   if (ret == MAP_FAILED) {
+      /* V51: Mesa turns a failed CPU map into GL_OUT_OF_MEMORY (log 55: 58 of them, while the
+       * V50 refusal counts stayed at zero). Say which way it failed. */
+      const char *why = b == NULL ? "no such BO" : b->nk != 1 ? "in several kernel pieces" :
+                        size > b->size ? "bigger than the BO" : "the kernel would not map it";
+      unsigned k = b == NULL ? 0 : b->nk != 1 ? 1 : size > b->size ? 2 : 3;
+      map_fail_n[k]++;
+      if (++map_fail_count <= 8 || map_fail_count % 64 == 0) {
+         char line[200];
+         snprintf(line, sizeof(line), "S21DRM: V51 CPU map %u failed: %s; handle %u, size %llx, BO %llx, %u pieces",
+                  map_fail_count, why, handle, (unsigned long long)size,
+                  (unsigned long long)(b ? b->size : 0), b ? b->nk : 0);
+         s21_iokit_log(line);
+      }
    }
    pthread_mutex_unlock(&C.lock);
    return ret;

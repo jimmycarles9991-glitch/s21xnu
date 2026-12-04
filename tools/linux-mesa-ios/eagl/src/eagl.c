@@ -164,6 +164,7 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 
 struct eagl;
 static int eagl_tracing;                /* this frame's calls are written down (boot-arg gltrace=FIRST-LAST) */
+static int last_teximage[7];             /* V51: the last glTexImage2D's size, level, formats, pixels */
 static int astc_align = 1;             /* V50: ASTC 4x4 sizes rounded up to whole blocks (glastcalign=0: off) */
 static int frame_lines;                 /* boot-arg glframes=1: a line for every frame (see frame_end()) */
 static int latency_lines;               /* boot-arg touch_lat=1: when every frame began and ended (see frame_end()) */
@@ -547,6 +548,12 @@ eagl_leave(struct eagl *e, unsigned offset)
 			e->errors++;
 			say("hakios-gl: %s: error %#x (frame %u, function %u last given numbers, program %d)\n", eagl_slot_name(offset),
 			    error, e->frames + 1, last_function, program);
+			if (offset == 0x970) {
+				/* V51: which picture (logs 53-55: GL_OUT_OF_MEMORY with no shim refusal) */
+				say("hakios-gl: V51 that glTexImage2D was %d x %d, level %d, internal %#x, format %#x, type %#x, %s\n",
+				    last_teximage[0], last_teximage[1], last_teximage[2], last_teximage[3], last_teximage[4],
+				    last_teximage[5], last_teximage[6] ? "with pixels" : "empty");
+			}
 		}
 	}
 	if (slow_calls_us != 0) {
@@ -4871,6 +4878,9 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 		group_forget(e, e->bound[e->unit]);
 	}
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
+	last_teximage[0] = width; last_teximage[1] = height; last_teximage[2] = level;
+	last_teximage[3] = (int)internal_format((GLenum)internal, format); last_teximage[4] = (int)format;
+	last_teximage[5] = (int)type; last_teximage[6] = pixels != NULL;
 	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
 	if (began != 0 && now_us() - began >= slow_calls_us) {
 		/* (with glslow=US: which pictures take long to hand over) */
