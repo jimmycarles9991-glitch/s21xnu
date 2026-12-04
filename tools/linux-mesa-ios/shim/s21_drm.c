@@ -37,12 +37,16 @@
 #include "drm-uapi/panfrost_drm.h"
 
 #define S21_CHUNK_MAX   (15ULL << 20)    /* SM_MAX_BO_BYTES in 0112 */
-#define S21_TOTAL_MAX   (768ULL << 20)   /* SM_MAX_TOTAL in 0112 (V21: was 512 MiB) */
+#define S21_TOTAL_MAX   (768ULL << 20)   /* SM_MAX_TOTAL in 0112 (V21: was 512 MiB); the kernel allows 1 GiB since 0196,
+                                          * but the 2 MiB page-table pool holds about 1 GiB of 4 KiB pages in all */
 #define S21_XNU_PAGE    (16ULL << 10)    /* XNU page_size used by kSMCreateBO in 0112 */
 #define S21_VA_BASE     0x30000000ULL
 #define S21_VA_LIMIT    0x70000000ULL
 #define S21_MAX_CHUNKS  128
-#define S21_MAX_BO      512              /* V21: match the kernel's larger fBo table */
+#define S21_MAX_BO      1024             /* V48: the kernel's table since 0196 (log 49: backboardd at 512 live slots
+                                          * with imports; a refused BO left Mesa's upload buffer NULL and
+                                          * st_update_array memcpy'd into it: sig 11, far 0) */
+#define S21_MAX_RANGES  256              /* the kernel's flush-range cap (was S21_MAX_BO / 2 when that was 512) */
 #define S21_PRIME_BASE  0x50000000        /* synthetic dma-buf fds; never passed to dup()/close() */
 #define S21_SMALL_PAGES 16                /* kernel always flushes BOs this small */
 #define S21_RANGE_SMALL 1U                /* kSMSubmitRange: also flush BOs <= 16 pages */
@@ -102,7 +106,7 @@ struct s21_pending_submit {
    uint32_t ctx;
    uint64_t jc;
    unsigned nva;                          /* unique large BO VAs; the tail repeats them for write-after */
-   uint64_t va[2 * (S21_MAX_BO / 2)];
+   uint64_t va[2 * (S21_MAX_RANGES)];
 };
 
 struct va_seg {
@@ -370,6 +374,27 @@ va_init_locked(void)
    return 0;
 }
 
+/* V48: a refused BO or import was silent here (log 49: Mesa's upload buffer came back NULL and backboardd died
+ * in st_update_array). The first 8 refusals and every 64th are logged with the limit that refused them. Called
+ * with C.lock held. */
+static void
+refused_locked(const char *what, const char *why, uint64_t size)
+{
+   static unsigned count;
+   char line[160];
+   unsigned used = 0;
+
+   if (++count > 8 && count % 64 != 0)
+      return;
+   for (uint32_t i = 0; i < S21_MAX_BO; i++)
+      used += C.bo[i].used ? 1 : 0;
+   snprintf(line, sizeof(line),
+            "S21DRM: %s refused %u: %s; size %llx, %llu MB of %llu, %u of %u slots, %u VA pieces",
+            what, count, why, (unsigned long long)size, (unsigned long long)(C.total >> 20),
+            (unsigned long long)(S21_TOTAL_MAX >> 20), used, (unsigned)S21_MAX_BO, C.nva);
+   s21_iokit_log(line);
+}
+
 static int
 va_alloc_locked(uint64_t size, uint64_t *out)
 {
@@ -531,7 +556,7 @@ static int
 send_pair_submit(const struct s21_pending_submit *p, uint64_t frag_jc,
                  unsigned nread, const uint64_t *list, bool *transport_failed)
 {
-    uint64_t range[2 * (S21_MAX_BO / 2)];
+    uint64_t range[2 * (S21_MAX_RANGES)];
     unsigned nr = 0;
     uint64_t in[5] = { p->slot, p->jc, 5000, S21_RANGE_SMALL, frag_jc };
     uint64_t out[6] = { 0 };
@@ -548,7 +573,7 @@ send_pair_submit(const struct s21_pending_submit *p, uint64_t frag_jc,
              seen |= range[2 * k] == va[i];
           if (seen)
              continue;
-          if (nr == S21_MAX_BO / 2) {
+          if (nr == S21_MAX_RANGES) {
              pthread_mutex_lock(&C.lock);
              C.stats.errors++;
              pthread_mutex_unlock(&C.lock);
@@ -1027,7 +1052,7 @@ prepare_submit(const struct drm_panfrost_submit *s, uint32_t *slot,
       } else {
          C.stats.hot_skipped++;
       }
-      if (b->size <= S21_SMALL_PAGES * 4096 || *nread == S21_MAX_BO / 2)
+      if (b->size <= S21_SMALL_PAGES * 4096 || *nread == S21_MAX_RANGES)
          continue;
       bool seen = false;
       for (unsigned k = 0; k < *nread; k++)
@@ -1087,7 +1112,7 @@ defer_submit(const struct drm_panfrost_submit *s, uint32_t slot,
 static int
 panfrost_submit_ioctl(struct drm_panfrost_submit *s)
 {
-   uint64_t list[2 * (S21_MAX_BO / 2)];
+   uint64_t list[2 * (S21_MAX_RANGES)];
    unsigned nread = 0;
    uint32_t slot = 1;
    int e = prepare_submit(s, &slot, list, &nread);
@@ -1183,19 +1208,25 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
       if (e)
          return e;
       uint32_t nk = (uint32_t)((size + S21_CHUNK_MAX - 1) / S21_CHUNK_MAX);
-      if (nk > S21_MAX_CHUNKS)
+      if (nk > S21_MAX_CHUNKS) {
+         pthread_mutex_lock(&C.lock);
+         refused_locked("create", "too big", size);
+         pthread_mutex_unlock(&C.lock);
          return -ENOMEM;
+      }
 
       pthread_mutex_lock(&C.lock);
       /* V21: C.total is shared by all backboardd GL threads. Reading it
        * before taking the lock made concurrent creates reject valid BOs. */
       if (C.total > S21_TOTAL_MAX || size > S21_TOTAL_MAX - C.total) {
+         refused_locked("create", "over the total", size);
          pthread_mutex_unlock(&C.lock);
          return -ENOMEM;
       }
       uint64_t va;
       e = va_alloc_locked(size, &va);
       if (e) {
+         refused_locked("create", "no GPU VA hole", size);
          pthread_mutex_unlock(&C.lock);
          return e;
       }
@@ -1207,6 +1238,7 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
          }
       }
       if (slot == S21_MAX_BO) {
+         refused_locked("create", "no slot left", size);
          va_free_locked(va, size);
          pthread_mutex_unlock(&C.lock);
          return -ENOMEM;
@@ -1226,6 +1258,7 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
          uint32_t n = 2;
          e = s21_iokit_scalar(S21_CREATE_BO, in, 1, out, &n);
          if (e || out[0] == 0 || n < 1) {
+            refused_locked("create", "the kernel said no", size);
             for (uint32_t j = 0; j < i; j++) {
                uint64_t d[1] = { b->k[j] }, o[1] = { 0 };
                uint32_t dn = 1;
@@ -1564,12 +1597,14 @@ s21_drm_import_user(uint64_t uva, uint64_t len, uint32_t *handle, uint64_t *gpu_
    /* V21: imports consume the same global kernel budget as CREATE_BO. The
     * old shim counted only created BOs, so backboardd could overcommit. */
    if (C.total > S21_TOTAL_MAX || len > S21_TOTAL_MAX - C.total) {
+      refused_locked("import", "over the total", len);
       pthread_mutex_unlock(&C.lock);
       return -ENOMEM;
    }
    uint64_t va;
    int e = va_alloc_locked(len, &va);
    if (e) {
+      refused_locked("import", "no GPU VA hole", len);
       pthread_mutex_unlock(&C.lock);
       return e;
    }
@@ -1577,6 +1612,7 @@ s21_drm_import_user(uint64_t uva, uint64_t len, uint32_t *handle, uint64_t *gpu_
    uint32_t n = 1;
    e = s21_iokit_scalar(S21_IMPORT_USER, in, 3, out, &n);
    if (e || n < 1 || out[0] == 0 || out[0] > S21_MAX_BO) {
+      refused_locked("import", e ? "the kernel said no" : "bad kernel handle", len);
       va_free_locked(va, len);
       pthread_mutex_unlock(&C.lock);
       return e ? e : -EIO;
@@ -1589,6 +1625,7 @@ s21_drm_import_user(uint64_t uva, uint64_t len, uint32_t *handle, uint64_t *gpu_
       }
    }
    if (slot == UINT32_MAX) {
+      refused_locked("import", "no slot left", len);
       uint64_t d[1] = { out[0] }, o[1] = { 0 };
       uint32_t dn = 1;
       (void)s21_iokit_scalar(S21_DESTROY_BO, d, 1, o, &dn);
