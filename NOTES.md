@@ -744,3 +744,10 @@ feef0000 up; the low bank's System RAM: 80001000-911fffff, 92200000-b89fffff, c1
 (osfmk/arm/io_map.c IO_MAP_SIZE), so ml_io_map can never hold a framebuffer. **0202**: 0201's priming copies through
 1 MiB pieces mapped with ml_io_map_unmappable (kernel_map, KMA_DATA) and unmapped after each piece. Rule: no
 ml_io_map of anything larger than a few pages.
+
+**Logs 51/52 (kit 54)**: 0201+0202 page flips work: `fb flip: second buffer primed ... 599 ms`, 4500 flips, 0 late,
+the DPU alternating 0xfa000000/0xfb400000. Next: the DPU reads iOS's layer (686 runs of high RAM at 0x9b6c10000) with
+no GPU copy. That needs the DPU SysMMU (v8, DPUF0 D0/D1 at 0x19d00000/0x19d10000) or contiguous low RAM, and the
+DPP1 scaler (0x19cd1000, up 8x / down 4x) for 1125x2436 -> 1440x3118. **0203** dumps the path S-Boot left
+(`sweetdpuprobe=1|2`), read only. Register map: Samsung exynos2100 kernel (FlopKernel-Series/flop_exynos2100_kernel,
+dpu30/cal_2100, GPL; reference only, nothing copied).

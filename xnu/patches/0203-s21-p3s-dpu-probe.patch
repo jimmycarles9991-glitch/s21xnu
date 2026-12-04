@@ -1,0 +1,127 @@
+S21 Ultra (p3s): a read-only dump of the display path S-Boot left running (boot-arg sweetdpuprobe=1; =2 also reads
+the DPU SysMMUs), before the DPU is made to read iOS's layer itself. Log 51/52: page flips work (4500 flips, 0 late),
+but the GPU still copies the 1125x2436 layer into the 1440x3200 panel buffer every frame (~3.8 ms a job); iOS's layer
+is 686 pieces of high RAM (0x9b6c10000), which the DPU's DMA cannot read without its SysMMU (32-bit, physically
+contiguous otherwise). Dumped once at the first present: DMA channels 0-7 (enable/irq/ctrl; channel 1 in full,
+with the live shadow copies at +0x400), DPP 1 (version, sizes, scaler size/ratios), DECON0 (global/trigger, data
+path, blender background, out fifo, shadows at +0x800), windows 0-5 (func, start/end, colormap) and WINCON, and with
+=2 SysMMU DPUF0 D0/D1 (ctrl/cfg/status/flpt/version and VM0), each logged before it is read. Offsets: Samsung's
+exynos2100 DPU driver (dpu30/cal_2100) and DT, read as a reference. Every block is mapped one 16 KiB page at a time
+with ml_io_map_unmappable and unmapped after (0202's lesson: io_submap is 8 MiB). Nothing is written.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 5979965..2478339 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -596,14 +596,101 @@ smb_flip_on(void)
+ 	return smb_flip == 1;
+ }
+ 
++/*
++ * 0203: read-only dump of how S-Boot left the display path (boot-arg sweetdpuprobe=1, =2 adds the DPU SysMMUs), the
++ * map for the next step: the DPU reading iOS's layer itself (no GPU copy) and its scaler filling the panel. Offsets
++ * from Samsung's exynos2100 DPU driver (dpu30/cal_2100 regs-dpp.h, regs-decon.h) and the DT (DECON0 0x19f00000,
++ * windows 0x19f10000, WINCON 0x19f30000, DMA channel n 0x19cb0000 + 0x1000 n, DPP n 0x19cd0000 + 0x1000 n,
++ * SysMMU DPUF0 D0/D1 0x19d00000/0x19d10000, v8). Each block is mapped one page at a time and unmapped after.
++ */
++static int smb_probe = -1;
++#define SMB_PG 0x4000ULL        /* the kernel's page (16 KiB); mappings start on one so that ml_io_unmap frees them */
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++
++static void
++smb_dpu_dump(const char *name, uint64_t pa, const uint16_t *off, unsigned n)
++{
++	uint64_t pa0 = pa & ~(SMB_PG - 1);
++	vm_offset_t va = ml_io_map_unmappable((vm_offset_t)pa0, SMB_PG, VM_WIMG_IO);
++	if (va == 0) {
++		sm_log("dpu %s: cannot map %llx", name, pa);
++		return;
++	}
++	volatile uint32_t *r = (volatile uint32_t *)(va + (pa - pa0));
++	for (unsigned i = 0; i < n; i += 8) {
++		char line[150];
++		int l = snprintf(line, sizeof(line), "dpu %s:", name);
++		for (unsigned k = i; k < n && k < i + 8 && l > 0 && l < (int)sizeof(line); k++) {
++			l += snprintf(line + l, sizeof(line) - l, " %x=%x", off[k], r[off[k] / 4]);
++		}
++		sm_log("%s", line);
++	}
++	ml_io_unmap(va, SMB_PG);
++}
++
++static void
++smb_dpu_probe(void)
++{
++	if (smb_probe >= 0) {
++		return;
++	}
++	smb_probe = 0;
++	PE_parse_boot_argn("sweetdpuprobe", &smb_probe, sizeof(smb_probe));
++	if (smb_probe <= 0) {
++		return;
++	}
++	/* DPU DMA channel: enable, irq, in_ctrl 0/1, src size/offset, img size, base Y8, stride, then the live copies */
++	static const uint16_t dma[] = { 0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x40, 0x50, 0x110,
++		0x400, 0x408, 0x410, 0x414, 0x418, 0x440, 0x450, 0x740 };
++	/* DPP: version, op status, io_con, img size, csc, sub_con, scaled size, h/v ratio, y h/v position */
++	static const uint16_t dpp[] = { 0x0, 0x18, 0x1c, 0x30, 0x38, 0x3c, 0x40, 0x60, 0x200, 0x204, 0x208, 0x570, 0x574,
++		0x580 };
++	/* DECON0: version, frame count, global/trig con, opmode, data path, blender bg size and color, out fifo size */
++	static const uint16_t decon[] = { 0x0, 0x4, 0x20, 0x30, 0x40, 0x200, 0x220, 0x224, 0x228, 0x250, 0x280, 0x290,
++		0x820, 0x830, 0xa00, 0xa20, 0xa90 };
++	/* window n: func con 0/1, start, end, colormap */
++	static const uint16_t win[] = { 0x4, 0x8, 0xc, 0x10, 0x14, 0x18 };
++	static const uint16_t wincon[] = { 0x0 };
++	static const uint16_t glb[] = { 0xf00, 0xf0c, 0xf14 };
++	char name[16];
++	sm_log("dpu probe %d: S-Boot's display path, read only", smb_probe);
++	smb_dpu_dump("dma glb", 0x19cb0000ULL, glb, sizeof(glb) / 2);
++	for (unsigned ch = 0; ch < 8; ch++) {
++		snprintf(name, sizeof(name), "dma%u", ch);
++		smb_dpu_dump(name, 0x19cb0000ULL + 0x1000ULL * ch, dma, ch == 1 ? sizeof(dma) / 2 : 3);
++	}
++	snprintf(name, sizeof(name), "dpp1");
++	smb_dpu_dump(name, 0x19cd1000ULL, dpp, sizeof(dpp) / 2);
++	smb_dpu_dump("decon0", 0x19f00000ULL, decon, sizeof(decon) / 2);
++	for (unsigned w = 0; w < 6; w++) {
++		snprintf(name, sizeof(name), "win%u", w);
++		smb_dpu_dump(name, 0x19f10000ULL + 0x1000ULL * w, win, sizeof(win) / 2);
++		snprintf(name, sizeof(name), "wincon%u", w);
++		smb_dpu_dump(name, 0x19f30000ULL + 0x1000ULL * w, wincon, 1);
++	}
++	if (smb_probe >= 2) {
++		/* v8: ctrl, cfg, status, flpt base, version; the VM0 copies at 0x8000 */
++		static const uint16_t mmu[] = { 0x0, 0x4, 0x8, 0xc, 0x34 };
++		static const uint16_t mmuvm[] = { 0x0, 0x4, 0x8, 0xc };
++		for (unsigned m = 0; m < 2; m++) {
++			uint64_t base = 0x19d00000ULL + 0x10000ULL * m;
++			sm_log("dpu sysmmu d%u: reading %llx (a hang here: the SysMMU clock was off)", m, base);
++			snprintf(name, sizeof(name), "mmu d%u", m);
++			smb_dpu_dump(name, base, mmu, sizeof(mmu) / 2);
++			snprintf(name, sizeof(name), "mmu d%u vm", m);
++			smb_dpu_dump(name, base + 0x8000ULL, mmuvm, sizeof(mmuvm) / 2);
++		}
++	}
++	sm_log("dpu probe: done");
++}
++
+ /*
+  * lock held: the second buffer gets the first's pixels (its borders stay right), through uncached kernel mappings.
+  * 0202: 1 MiB at a time, in kernel_map, unmapped after each piece. ml_io_map goes to io_submap, only 8 MiB on arm, and
+  * cannot be undone: the two 18 MB maps of 0201 panicked the kit 53 boot in kmem_alloc (NOFAIL, KERN_NO_SPACE).
+  */
+ #define SMB_PRIME_PIECE (1ULL << 20)
+-extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+-extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+ 
+ static bool
+ smb_flip_prime(uint64_t fbpa, uint64_t fbsize)
+@@ -1944,6 +2031,7 @@ smb_init(uint64_t fbpa, uint64_t fbsize)
+ 		}
+ 	}
+ 	/* 0201: the second buffer, if flips are on and it can be primed; otherwise flips stay off */
++	smb_dpu_probe();
+ 	if (smb_flip_on()) {
+ 		bool mapped = fbsize <= SMB_VA_SRC - SMB_VA_FB2 && smb_flip_prime(fbpa, fbsize);
+ 		for (uint64_t o = 0; mapped && o < fbsize; o += 4096) {
