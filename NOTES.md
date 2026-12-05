@@ -817,3 +817,9 @@ ratios 0x204/0x208 = src<<20/dst, positions 0x570-0x57c, filters 0x2a0/0x210 + 0
 0xc/0x10). Own Catmull-Rom filters. Switched with the first flip in the new layout; S-Boot's values back if the flips
 stop. 0205: touch mapped back to the letterbox SweetHID expects (`sweet_dpu_scaled`), split out so a context
 mismatch cannot keep 0204 out. Untested on the phone.
+
+**0208 (2026-12-05): brightness.** AppleARMBacklight (backlight-control, IODisplayParameters) + setProperties on
+AppleCLCD (IOMFBBrightnessLevel) and on the backlight (brightness, brightness-nits), after Jesvi-iOS's
+MiniIOMobileFramebuffer.cpp (APSL, user's consent). `sweetbl=1`: DSIM0 (0x19ec0000) FIFO writes 9F A5 A5, F0 5A 5A,
+51 DBV(2), F7 0F, F0 A5 A5, 9F 5A 5A (s6e3had unbound3 = p3). Slider 0..65536 -> 2 + 498 s^2 nits; 500 nits = DBV
+0x3FF. `bl:` lines log every key iOS sets (first 24) and each level sent. Untested.
