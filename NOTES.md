@@ -829,3 +829,26 @@ failed, DBV 0x8..0x34c; the user: "o controle de luz funcionou perfeitamente".
 middle and (3200 - N) / 2 black above and below; e.g. 3160: 20 rows each, 1.3 % stretch. Log 61 (kit 58, =2):
 `dpu scale: on ... -> 1440x3200 at y 0`, DPP cfg errors 0, 2100 flips, 0 late, TE 60.3 Hz. The user asked for
 "a little black above and below".
+
+**Metal, partial (2026-12-05, night; branch `claude/p3s-metal`; nothing on the phone yet).** Jesvi-iOS's
+Metal path (MIT, commit 1b184e5; user's consent "vai dar pra aproveitar bastante o repositório dele"):
+- `tools/linux-mesa-ios/air/`: their AIR frontend (Metal bitcode -> NIR) and `air_metal.c` (libredwoodair,
+  the `rwa_*` contract in `air_metal.h`), ported to Mesa 26.2.4: `s21_air_compat.h` (stage enum, own stage
+  names, `fp_math_ctrl`/`nir_fp_exact` for `exact`), and in `air_metal.c` under `S21_AIR`: compute caps from
+  `screen->compute_caps`, `nir_options[]`, own refcounted `pipe_surface` per texture level (no
+  `create_surface`), surfaces by value in `pipe_framebuffer_state`, `clear` masks, no softpipe, no redwood
+  BO-cache counters; `rwa_texture_from_surface` looks the IOSurface up, wraps it with `s21_drm_import_user`
+  and hands Panfrost a synthetic dma-buf (as EAGL). Built by `build-ios-mesa.sh` with `S21_AIR=1`
+  (mesa-ios.yml input `air=1`), never fatal, diagnostics in the log.
+- `metal/redwood/`: their RedwoodMetal driver (bundle). S21: `m2m.h` logs via `s21_iokit_log`
+  ("user: metal: ..."), surfaces described with the IOSurface API (no RedwoodGPU/kRedwoodSurface here),
+  libredwoodair from /usr/bin.
+- `metal/s21metalon.c`: per-process plugin names by dyld interposing (their metalon used Substrate).
+- 0210: `sweetmetal=2` (IOAcceleratorES without plugin names), `s21metal=1` (Gradient/Photos/Emoji poster
+  extensions get libs21ci + libs21metalon), drop packs may hold one `/usr/bin/<Name>.bundle/<file>` level.
+- CI: mesa-ios 47494647268 (air=1): libredwoodair `31c7a01c`, libs21metalon `19129abb`,
+  RedwoodMetal.bundle/RedwoodMetal `a9178f5d`, Info.plist `96f6896e`; xnu 47493760599 (0209+0210)
+  kernel `504963a8`, 25 skipped. S21-baremetal `gpu_drop_write.py --metal PASTA` pins those four.
+- Next: boot with `sweetmetal=2 s21metal=1` and the `--metal` pack; look for "S21METAL-kernel:" and
+  "user: metal:" lines (device open, pipelines). Unknowns: whether Metal accepts the accelerator port
+  (Jesvi's -initWithAcceleratorPort: ignores it), and the IOSurface import of CAMetalLayer drawables.
