@@ -82,6 +82,18 @@ def build(seed=None, qemu=False, highmem=False):
         # (page tables, job, output). Pass it to the kernel as boot-arg gpu_scratch=<phys>.
         mem_size -= 0x200000
         print(f'gpu_scratch=0x{phys_base + mem_size:x}', file=sys.stderr)
+    carve_mib = 0
+    for a in sys.argv:
+        if a.startswith('--linux-carveout-mib='):
+            carve_mib = int(a.split('=', 1)[1])
+    if highmem and carve_mib:
+        # linux-handoff (testing-linux-handoff branch): DRAM below gpu_scratch
+        # reserved for the parked-core Linux payload + park stub + mailbox.
+        # Excluded from XNU dram-size; pass as boot-args linux_carveout=<phys> and
+        # linux_carveout_size=<bytes>. Default 0 keeps the stock boot untouched.
+        mem_size -= carve_mib << 20
+        print(f'linux_carveout=0x{phys_base + mem_size:x}', file=sys.stderr)
+        print(f'linux_carveout_size=0x{carve_mib << 20:x}', file=sys.stderr)
     # Carve the panic log off the top so the kernel never allocates over it.
     panic_base = phys_base + mem_size - PANIC_LOG_SIZE
     mem_size -= PANIC_LOG_SIZE
