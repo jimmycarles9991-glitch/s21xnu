@@ -3,7 +3,11 @@
 # S21: boot-arg-gated tolerance for fully-zeroed (free) HFS+ B-tree nodes on sweet.
 # s21hfsfree=1 treats an all-zero node as a valid empty node instead of
 # returning fsBTInvalidHeaderErr/EIO from the BigToHost swap path.  Partial
-# corruption is still checked normally.
+# corruption is still checked normally.  The same gate also turns the
+# HostToBig (UNswap) writeback validation panics (kind/height/record count/
+# record offsets) into fsBTInvalidHeaderErr + mark-inconsistent: a node with
+# a garbage descriptor (e.g. kind 116 seen in cloudd/Calendar writeback) fails
+# that one write instead of panicking the kernel, and nothing is written.
 set -e
 
 python3 - <<'PY'
@@ -138,6 +142,21 @@ new = (
     "         */\n"
 )
 es = literal_once(es, old, new)
+
+es = literal_once(es, '\t\tif (srcDesc->kind < kBTLeafNode || srcDesc->kind > kBTMapNode) {\n\t\t\tpanic("hfs_UNswap_BTNode: invalid node kind (%d)\\n", srcDesc->kind);\n\t\t\terror = fsBTInvalidHeaderErr;\n\t\t\tgoto fail;\n\t\t}\n',
+                '\t\tif (srcDesc->kind < kBTLeafNode || srcDesc->kind > kBTMapNode) {\n\t\t\tif (sweet_hfs_free_node_enabled()) {\n\t\t\t\tif (sweet_hfs_free_node_note())\n\t\t\t\t\tprintf("S21: hfs_UNswap_BTNode: invalid node kind (%d) node=%lld fileID=%u; failing writeback\\n",\n\t\t\t\t\t       srcDesc->kind, src->blockNum, VTOC(vp)->c_fileid);\n\t\t\t\tif (sweet_hfs_mark_note())\n\t\t\t\t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n\t\t\t\terror = fsBTInvalidHeaderErr;\n\t\t\t\tgoto fail;\n\t\t\t}\n\t\t\tpanic("hfs_UNswap_BTNode: invalid node kind (%d)\\n", srcDesc->kind);\n\t\t\terror = fsBTInvalidHeaderErr;\n\t\t\tgoto fail;\n\t\t}\n')
+
+es = literal_once(es, '\t\tif (srcDesc->height > kMaxTreeDepth) {\n\t\t\tpanic("hfs_UNswap_BTNode: invalid node height (%d)\\n", srcDesc->height);\n\t\t\terror = fsBTInvalidHeaderErr;\n\t\t\tgoto fail;\n\t\t}\n',
+                '\t\tif (srcDesc->height > kMaxTreeDepth) {\n\t\t\tif (sweet_hfs_free_node_enabled()) {\n\t\t\t\tif (sweet_hfs_free_node_note())\n\t\t\t\t\tprintf("S21: hfs_UNswap_BTNode: invalid node height (%d) node=%lld fileID=%u; failing writeback\\n",\n\t\t\t\t\t       srcDesc->height, src->blockNum, VTOC(vp)->c_fileid);\n\t\t\t\tif (sweet_hfs_mark_note())\n\t\t\t\t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n\t\t\t\terror = fsBTInvalidHeaderErr;\n\t\t\t\tgoto fail;\n\t\t\t}\n\t\t\tpanic("hfs_UNswap_BTNode: invalid node height (%d)\\n", srcDesc->height);\n\t\t\terror = fsBTInvalidHeaderErr;\n\t\t\tgoto fail;\n\t\t}\n')
+
+es = literal_once(es, '            panic("hfs_UNswap_BTNode: invalid record count (0x%04X)\\n", srcDesc->numRecords);\n            error = fsBTInvalidHeaderErr;\n            goto fail;\n',
+                '            if (sweet_hfs_free_node_enabled()) {\n            \tif (sweet_hfs_free_node_note())\n            \t\tprintf("S21: hfs_UNswap_BTNode: invalid record count (0x%04X) node=%lld fileID=%u; failing writeback\\n",\n            \t\t       srcDesc->numRecords, src->blockNum, VTOC(vp)->c_fileid);\n            \tif (sweet_hfs_mark_note())\n            \t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n            \terror = fsBTInvalidHeaderErr;\n            \tgoto fail;\n            }\n            panic("hfs_UNswap_BTNode: invalid record count (0x%04X)\\n", srcDesc->numRecords);\n            error = fsBTInvalidHeaderErr;\n            goto fail;\n')
+
+es = literal_once(es, '            \tpanic("hfs_UNswap_BTNode: offset #%d invalid (0x%04X) (blockSize 0x%x numRecords %d)\\n",\n\t\t\t\t\t  i, srcOffs[i], src->blockSize, srcDesc->numRecords);\n            \terror = fsBTInvalidHeaderErr;\n            \tgoto fail;\n',
+                '            \tif (sweet_hfs_free_node_enabled()) {\n            \t\tif (sweet_hfs_free_node_note())\n            \t\t\tprintf("S21: hfs_UNswap_BTNode: offset #%d invalid (0x%04X) (blockSize 0x%x numRecords %d) node=%lld fileID=%u; failing writeback\\n",\n            \t\t\t       i, srcOffs[i], src->blockSize, srcDesc->numRecords, src->blockNum, VTOC(vp)->c_fileid);\n            \t\tif (sweet_hfs_mark_note())\n            \t\t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n            \t\terror = fsBTInvalidHeaderErr;\n            \t\tgoto fail;\n            \t}\n            \tpanic("hfs_UNswap_BTNode: offset #%d invalid (0x%04X) (blockSize 0x%x numRecords %d)\\n",\n\t\t\t\t\t  i, srcOffs[i], src->blockSize, srcDesc->numRecords);\n            \terror = fsBTInvalidHeaderErr;\n            \tgoto fail;\n')
+
+es = literal_once(es, '            \tpanic("hfs_UNswap_BTNode: offsets %d and %d out of order (0x%04X, 0x%04X)\\n",\n            \t    i+1, i, srcOffs[i+1], srcOffs[i]);\n            \terror = fsBTInvalidHeaderErr;\n            \tgoto fail;\n',
+                '            \tif (sweet_hfs_free_node_enabled()) {\n            \t\tif (sweet_hfs_free_node_note())\n            \t\t\tprintf("S21: hfs_UNswap_BTNode: offsets %d and %d out of order (0x%04X, 0x%04X) node=%lld fileID=%u; failing writeback\\n",\n            \t\t\t       i+1, i, srcOffs[i+1], srcOffs[i], src->blockNum, VTOC(vp)->c_fileid);\n            \t\tif (sweet_hfs_mark_note())\n            \t\t\thfs_mark_inconsistent(VTOVCB(vp), HFS_INCONSISTENCY_DETECTED);\n            \t\terror = fsBTInvalidHeaderErr;\n            \t\tgoto fail;\n            \t}\n            \tpanic("hfs_UNswap_BTNode: offsets %d and %d out of order (0x%04X, 0x%04X)\\n",\n            \t    i+1, i, srcOffs[i+1], srcOffs[i]);\n            \terror = fsBTInvalidHeaderErr;\n            \tgoto fail;\n')
 
 vs = vfsops.read_text()
 vs = literal_once(
