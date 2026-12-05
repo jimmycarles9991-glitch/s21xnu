@@ -1921,6 +1921,87 @@ rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *sh
    return texture_of_shape(device, shape, NULL, why, why_size);
 }
 
+
+#ifdef S21_AIR
+/*
+ * S21_AIR: an IOSurface ID becomes a GPU buffer here, not in the kernel. The surface is looked
+ * up in this process, its pages are wrapped by libs21drm (s21_drm_import_user, the call EAGL
+ * makes for CoreAnimation's surfaces in backboardd) and the buffer is handed to Panfrost as a
+ * synthetic dma-buf, which is what WINSYS_HANDLE_TYPE_FD carries. The surface is kept
+ * retained while its ID is among the last S21_SURF_KEEP imported, so its pages stay mapped
+ * while a texture may still be drawn into it.
+ */
+#include <dlfcn.h>
+#include "util/simple_mtx.h"
+#include "s21_drm.h"
+#define S21_SURF_KEEP 32
+static struct { int id; void *ref; } s21_kept[S21_SURF_KEEP];
+static unsigned s21_kept_next;
+
+static int
+s21_surface_prime_fd(int id, char *why, size_t why_size)
+{
+   static void *(*lookup)(uint32_t);
+   static void *(*base)(void *);
+   static size_t (*alloc)(void *);
+   static void (*release)(const void *);
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+
+   if (!lookup) {
+      *(void **)&lookup = dlsym(RTLD_DEFAULT, "IOSurfaceLookup");
+      *(void **)&base = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+      *(void **)&alloc = dlsym(RTLD_DEFAULT, "IOSurfaceGetAllocSize");
+      *(void **)&release = dlsym(RTLD_DEFAULT, "CFRelease");
+   }
+   if (!lookup || !base || !alloc || !release) {
+      say(why, why_size, "this process has no IOSurface functions, so surface %d cannot be imported", id);
+      return -1;
+   }
+   void *ref = lookup((uint32_t)id);
+   if (!ref) {
+      say(why, why_size, "no IOSurface of ID %d in this process", id);
+      return -1;
+   }
+   uintptr_t b = (uintptr_t)base(ref);
+   size_t size = alloc(ref);
+   uint32_t handle = 0;
+   uint64_t gpu_va = 0;
+   int prime = -1;
+
+   if (b == 0 || size == 0 || (b & 0x3fff) != 0) {
+      say(why, why_size, "IOSurface %d has no page-aligned memory here (base %#lx, %zu bytes)", id,
+          (unsigned long)b, size);
+      release(ref);
+      return -1;
+   }
+   size = (size + 0x3fff) & ~(size_t)0x3fff;
+   if (s21_drm_import_user((uint64_t)b, size, &handle, &gpu_va) != 0) {
+      say(why, why_size, "libs21drm would not wrap IOSurface %d (%zu bytes) as a GPU buffer", id, size);
+      release(ref);
+      return -1;
+   }
+   if (drmPrimeHandleToFD(S21_DRM_FD, handle, 0, &prime) != 0) {
+      drmCloseBufferHandle(S21_DRM_FD, handle);
+      say(why, why_size, "no dma-buf for IOSurface %d's GPU buffer", id);
+      release(ref);
+      return -1;
+   }
+   simple_mtx_lock(&lock);
+   unsigned slot = S21_SURF_KEEP;
+   for (unsigned i = 0; i < S21_SURF_KEEP; i++)
+      if (s21_kept[i].ref && s21_kept[i].id == id)
+         slot = i;
+   if (slot == S21_SURF_KEEP)
+      slot = s21_kept_next++ % S21_SURF_KEEP;
+   if (s21_kept[slot].ref)
+      release(s21_kept[slot].ref);
+   s21_kept[slot].id = id;
+   s21_kept[slot].ref = ref;        /* the lookup's own reference, kept */
+   simple_mtx_unlock(&lock);
+   return prime;
+}
+#endif
+
 struct rwa_texture *
 rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_shape *shape,
                          int surface_id, unsigned offset, unsigned row_bytes, char *why,
@@ -1939,6 +2020,11 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
                          "the kernel to look up", surface_id);
       return NULL;
    }
+#ifdef S21_AIR
+   surface_id = s21_surface_prime_fd(surface_id, why, why_size);
+   if (surface_id < 0)
+      return NULL;
+#endif
    const struct rwa_surface_import import = {
       .id = surface_id, .offset = offset, .row_bytes = row_bytes };
 
@@ -1956,6 +2042,11 @@ rwa_texture_from_surface_planes(struct rwa_device *device, const struct rwa_text
       say(why, why_size, "IOSurface %d is not a surface", surface_id);
       return NULL;
    }
+#ifdef S21_AIR
+   surface_id = s21_surface_prime_fd(surface_id, why, why_size);
+   if (surface_id < 0)
+      return NULL;
+#endif
    const struct rwa_surface_import import = {
       .id = surface_id, .offset = offset, .row_bytes = row_bytes,
       .chroma_offset = chroma_offset, .chroma_row_bytes = chroma_row_bytes };

@@ -150,6 +150,77 @@ rwd_gpu_close(io_connect_t connection)
  * 0 when there is no GPU service, which is a kernel booted without gpu=1 and the ordinary
  * case rather than a fault; the sentence is printed once, by whoever asked first.
  */
+#ifdef S21
+/*
+ * S21: no RedwoodGPU and no kRedwoodSurface on this kernel. A surface is described from the
+ * IOSurface itself (looked up by its ID in this process), and libredwoodair imports its memory
+ * through libs21drm (s21_drm_import_user, as EAGL does in backboardd). The connection is only
+ * a token that says "describing works here".
+ */
+static io_connect_t
+rwd_shared_connection(void)
+{
+	return 1;
+}
+
+static int
+rwd_surface_call(io_connect_t connection, struct rwd_surface *surface, const char *what,
+		 char *why, size_t why_size)
+{
+	static void *(*lookup)(uint32_t);
+	static size_t (*w)(void *), (*h)(void *), (*row)(void *), (*alloc)(void *), (*planes)(void *);
+	static size_t (*rowp)(void *, size_t);
+	static uint32_t (*fmt)(void *);
+	static void *(*base)(void *), *(*basep)(void *, size_t);
+	static void (*release)(const void *);
+
+	(void)connection;
+	if (surface->handle != RWD_DESCRIBE) {
+		rwd_say(why, why_size, "this port only describes surfaces (asked to %s one)", what);
+		return -1;
+	}
+	if (lookup == NULL) {
+		*(void **)&lookup = dlsym(RTLD_DEFAULT, "IOSurfaceLookup");
+		*(void **)&w = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+		*(void **)&h = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+		*(void **)&row = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+		*(void **)&alloc = dlsym(RTLD_DEFAULT, "IOSurfaceGetAllocSize");
+		*(void **)&planes = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+		*(void **)&rowp = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+		*(void **)&fmt = dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
+		*(void **)&base = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+		*(void **)&basep = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+		*(void **)&release = dlsym(RTLD_DEFAULT, "CFRelease");
+	}
+	if (lookup == NULL || w == NULL || h == NULL || row == NULL || alloc == NULL || planes == NULL ||
+	    rowp == NULL || fmt == NULL || base == NULL || basep == NULL || release == NULL) {
+		rwd_say(why, why_size, "this process has no IOSurface functions to describe surface %u with",
+		    surface->surface);
+		return -1;
+	}
+	void *ref = lookup(surface->surface);
+	if (ref == NULL) {
+		rwd_say(why, why_size, "no surface of ID %u in this process (never made shareable, or released)",
+		    surface->surface);
+		return -1;
+	}
+	uintptr_t b = (uintptr_t)base(ref);
+	surface->size = alloc(ref);
+	surface->offset = 0;
+	surface->rowBytes = (uint32_t)row(ref);
+	surface->width = (uint32_t)w(ref);
+	surface->height = (uint32_t)h(ref);
+	surface->pixelFormat = fmt(ref);
+	surface->planes = (uint32_t)planes(ref);
+	for (size_t p = 0; p < 2 && p < surface->planes; p++) {
+		uintptr_t bp = (uintptr_t)basep(ref, p);
+		surface->planeOffset[p] = bp >= b ? (uint32_t)(bp - b) : 0;
+		surface->planeRowBytes[p] = (uint32_t)rowp(ref, p);
+	}
+	release(ref);
+	return 0;
+}
+#else
 static io_connect_t
 rwd_shared_connection(void)
 {
@@ -216,6 +287,8 @@ rwd_surface_call(io_connect_t connection, struct rwd_surface *surface, const cha
 	*surface = reply;
 	return 0;
 }
+
+#endif /* S21 */
 
 int
 rwd_surface_describe(io_connect_t connection, uint32_t surfaceID, struct rwd_surface *surface,

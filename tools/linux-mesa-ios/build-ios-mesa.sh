@@ -306,7 +306,7 @@ if [[ "${S21_AIR:-0}" == 1 ]]; then
    ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RWM_INC/IOKit"
    mkdir -p "$OUT_DIR/RedwoodMetal.bundle"
    set +e
-   xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" -O1 -fno-objc-arc \
+   xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" -O1 -fno-objc-arc -DS21 \
       -I"$RWM" -I"$RWM_INC" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc \
       -Wl,-undefined,dynamic_lookup \
       -o "$OUT_DIR/RedwoodMetal.bundle/RedwoodMetal" "$RWM/redwoodmetal.m" "$RWM/redwooddrawable.m" \
