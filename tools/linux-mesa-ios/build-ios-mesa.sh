@@ -276,7 +276,10 @@ if [[ "${S21_AIR:-0}" == 1 ]]; then
    grep -n -B2 -A12 "^pipe_surface_reference\|pipe_surface_reference(" "$MESA/src/gallium/auxiliary/util/u_inlines.h" | head -30 || true
    grep -n -A4 "^driParseConfigFiles\|driParseConfigFiles(" "$MESA/src/util/xmlconfig.h" | head -12 || true
    grep -n -A16 "^struct pipe_framebuffer_state" "$MESA/src/gallium/include/pipe/p_state.h" || true
-   grep -n -A14 "^struct pipe_surface$" "$MESA/src/gallium/include/pipe/p_state.h" || true
+   grep -n -A24 "^struct pipe_surface$" "$MESA/src/gallium/include/pipe/p_state.h" || true
+   grep -n -B2 -A10 "(\*clear)(" "$MESA/src/gallium/include/pipe/p_context.h" || true
+   grep -n -B2 -A14 "driConfigFileParseParams" "$MESA/src/util/xmlconfig.h" | head -40 || true
+   grep -rn "driParseConfigFiles(" "$MESA/src/gallium" | head -5 || true
    echo "::endgroup::"
    set +e
    ninja -C "$BUILD" -k 0 src/gallium/drivers/panfrost/libredwoodair.dylib > "$WORK_DIR/air-ninja.log" 2>&1

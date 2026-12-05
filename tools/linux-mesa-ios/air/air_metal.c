@@ -61,6 +61,50 @@
 #include "util/xmlconfig.h"
 #include <xf86drm.h>
 #endif
+
+#ifdef S21_AIR
+/*
+ * S21_AIR: Gallium in Mesa 26 has no pipe_context::create_surface; a surface is a value in
+ * pipe_framebuffer_state, and the drivers key their batches by its contents. This library
+ * still keeps one per texture/level/slice (struct rwa_texture), so it makes them itself:
+ * a reference on the resource and the level and slice, freed with the texture.
+ */
+#include "util/u_inlines.h"
+#define S21_TAKE_OWNERSHIP
+#define S21_FB_SURF(p) (*(p))
+static struct pipe_surface *
+s21_create_surface(struct pipe_resource *res, enum pipe_format format, unsigned level, unsigned layer)
+{
+   struct pipe_surface *s = calloc(1, sizeof(*s));
+   if (!s)
+      return NULL;
+   pipe_reference_init(&s->reference, 1);
+   s->format = format;
+   s->level = level;
+   s->first_layer = layer;
+   s->last_layer = layer;
+   pipe_resource_reference(&s->texture, res);
+   return s;
+}
+static void
+s21_surf_release(struct pipe_surface **p)
+{
+   if (*p) {
+      pipe_resource_reference(&(*p)->texture, NULL);
+      free(*p);
+      *p = NULL;
+   }
+}
+#define S21_CREATE_SURFACE(pipe, res, fmt, level, layer) ((void)(pipe), s21_create_surface((res), (fmt), (level), (layer)))
+#define S21_SURF_RELEASE(p) s21_surf_release(p)
+#else
+#define S21_TAKE_OWNERSHIP false,
+#define S21_FB_SURF(p) (p)
+#define S21_CREATE_SURFACE(pipe, res, fmt, lvl, lyr) \
+   (pipe)->create_surface((pipe), (res), &(struct pipe_surface){ .format = (fmt), .u.tex.level = (lvl), \
+                          .u.tex.first_layer = (lyr), .u.tex.last_layer = (lyr) })
+#define S21_SURF_RELEASE(p) pipe_surface_reference((p), NULL)
+#endif
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/u_atomic.h"
@@ -416,13 +460,13 @@ say(char *why, size_t why_size, const char *fmt, ...)
  * returns the width, and some of these caps are a vector of three (the maximum block
  * size), so a one-word buffer would be written past by a cap nobody here asks for yet.
  */
-static bool
 #ifdef S21_AIR
 enum s21_compute_cap { S21_CAP_MAX_THREADS_PER_BLOCK, S21_CAP_SUBGROUP_SIZES };
 #define pipe_compute_cap s21_compute_cap
 #define PIPE_COMPUTE_CAP_MAX_THREADS_PER_BLOCK S21_CAP_MAX_THREADS_PER_BLOCK
 #define PIPE_COMPUTE_CAP_SUBGROUP_SIZES S21_CAP_SUBGROUP_SIZES
 #endif
+static bool
 compute_cap(struct pipe_screen *screen, enum pipe_compute_cap cap, uint64_t *out)
 {
 #ifdef S21_AIR
@@ -551,7 +595,7 @@ widen_16bit_varyings(nir_shader *nir)
                nir_def *narrow = base == GLSL_TYPE_FLOAT ? nir_f2f16(&b, &intr->def)
                                : base == GLSL_TYPE_INT   ? nir_i2i16(&b, &intr->def)
                                                          : nir_u2u16(&b, &intr->def);
-               nir_def_rewrite_uses_after(&intr->def, narrow, S21_DEF_INSTR(narrow));
+               nir_def_rewrite_uses_after(&intr->def, narrow);   /* S21_AIR: Mesa 26, after the new def */
             }
          }
       }
@@ -729,7 +773,11 @@ rwa_device_open(char *why, size_t why_size)
 
       if (!options_parsed) {
          driParseOptionInfo(&info, panfrost_options, ARRAY_SIZE(panfrost_options));
+         #ifdef S21_AIR
+         driParseConfigFiles(&cache, &info, &(driConfigFileParseParams){ 0 });   /* S21_AIR: Mesa 26 */
+#else
          driParseConfigFiles(&cache, &info, 0, "panfrost", NULL, NULL, NULL, 0, NULL, 0);
+#endif
          config.options = &cache;
          config.options_info = &info;
          options_parsed = true;
@@ -2134,9 +2182,9 @@ rwa_texture_destroy(struct rwa_texture *texture)
     */
    if (texture->view)
       texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
-   pipe_surface_reference(&texture->surface, NULL);   /* (a pending batch holds its own) */
+   S21_SURF_RELEASE(&texture->surface);   /* (a pending batch holds its own) */
    for (unsigned i = 0; i < texture->others; i++)
-      pipe_surface_reference(&texture->other[i].surface, NULL);
+      S21_SURF_RELEASE(&texture->other[i].surface);
    if (!texture->is_view && texture->res && texture->res->next &&
        util_format_get_num_planes(texture->res->format) == 2) {
       struct pipe_resource *uv = texture->res->next;
@@ -4485,7 +4533,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                cb.user_buffer = *p;
                cb.buffer_offset = 0;
                cb.buffer_size = (unsigned)can_read;
-               pipe->set_constant_buffer(pipe, stage, r->index, false, &cb);
+               pipe->set_constant_buffer(pipe, stage, r->index, S21_TAKE_OWNERSHIP &cb);
                break;
             }
          }
@@ -4522,7 +4570,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             p_atomic_inc(&rwa_ubo_copied);
             p_atomic_add(&rwa_ubo_copied_bytes, (uint64_t)want);
          }
-         pipe->set_constant_buffer(pipe, stage, r->index, false, &cb);
+         pipe->set_constant_buffer(pipe, stage, r->index, S21_TAKE_OWNERSHIP &cb);
          break;
       }
 
@@ -4705,12 +4753,12 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          .user_buffer = device->null_query_word[stage],
          .buffer_size = sizeof(device->null_query_word[stage]),
       };
-      pipe->set_constant_buffer(pipe, stage, info->null_query_ubo - 1, false, &word);
+      pipe->set_constant_buffer(pipe, stage, info->null_query_ubo - 1, S21_TAKE_OWNERSHIP &word);
    }
    if (num_ssbo)
       pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
    if (num_views)
-      pipe->set_sampler_views(pipe, stage, 0, num_views, 0, false, views);
+      pipe->set_sampler_views(pipe, stage, 0, num_views, 0, S21_TAKE_OWNERSHIP views);
    if (num_images)
       pipe->set_shader_images(pipe, stage, 0, num_images, 0, images);
    if (num_samplers)
@@ -4735,7 +4783,7 @@ unbind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 {
    struct pipe_context *pipe = device->pipe;
    if (bound->num_views)
-      pipe->set_sampler_views(pipe, stage, 0, 0, bound->num_views, false, NULL);
+      pipe->set_sampler_views(pipe, stage, 0, 0, bound->num_views, S21_TAKE_OWNERSHIP NULL);
    if (bound->num_images)
       /* as `count` and not as trailing slots: Panfrost's unbind with NULL views clears
        * its image mask only over `count`, so trailing slots kept their bits with no
@@ -6405,23 +6453,20 @@ texture_surface(struct rwa_device *device, struct rwa_texture *t, unsigned level
    layer += t->base_layer;
    if (level == 0 && layer == 0) {
       if (!t->surface)
-         t->surface = device->pipe->create_surface(device->pipe, t->res,
-            &(struct pipe_surface){ .format = t->format });
+         t->surface = S21_CREATE_SURFACE(device->pipe, t->res, t->format, 0, 0);
       return t->surface;
    }
    for (unsigned i = 0; i < t->others; i++) {
       if (t->other[i].level == level && t->other[i].layer == layer)
          return t->other[i].surface;
    }
-   struct pipe_surface *s = device->pipe->create_surface(device->pipe, t->res,
-      &(struct pipe_surface){ .format = t->format, .u.tex.level = level,
-                              .u.tex.first_layer = layer, .u.tex.last_layer = layer });
+   struct pipe_surface *s = S21_CREATE_SURFACE(device->pipe, t->res, t->format, level, layer);
    if (s) {
       /* eight kept per texture; past that the oldest is let go (a pending batch holds its own
        * reference), which costs only Panfrost's batching by pointer for that one */
       unsigned slot = t->others < ARRAY_SIZE(t->other) ? t->others++ : t->next_other++ % ARRAY_SIZE(t->other);
 
-      pipe_surface_reference(&t->other[slot].surface, NULL);
+      S21_SURF_RELEASE(&t->other[slot].surface);
       t->other[slot].level = level;
       t->other[slot].layer = layer;
       t->other[slot].surface = s;
@@ -8190,7 +8235,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
              rwa_device_name(device), i);
          return -1;
       }
-      fb.cbufs[i] = surf[i];
+      fb.cbufs[i] = S21_FB_SURF(surf[i]);
    }
    if (draw->depth) {
       zsurf = texture_surface(device, draw->depth, draw->depth_level, draw->depth_layer);
@@ -8199,7 +8244,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
              rwa_device_name(device));
          return -1;
       }
-      fb.zsbuf = zsurf;
+      fb.zsbuf = S21_FB_SURF(zsurf);
    }
    pipe->set_framebuffer_state(pipe, &fb);
 
@@ -8470,12 +8515,13 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
       if (!attachment_level(draw->color[i], DRAW_LEVEL(draw, i), DRAW_LAYER(draw, i), (int)i, &tw, &th,
                             why, why_size))
          return -1;
-      fb.cbufs[i] = texture_surface(device, draw->color[i], DRAW_LEVEL(draw, i), DRAW_LAYER(draw, i));
-      if (!fb.cbufs[i]) {
+      struct pipe_surface *s21_cs = texture_surface(device, draw->color[i], DRAW_LEVEL(draw, i), DRAW_LAYER(draw, i));
+      if (!s21_cs) {
          say(why, why_size, "%s would not make a render surface of colour attachment %u",
              rwa_device_name(device), i);
          return -1;
       }
+      fb.cbufs[i] = S21_FB_SURF(s21_cs);
       w = w ? MIN2(w, tw) : tw;       /* the smallest attachment, as for a draw */
       h = h ? MIN2(h, th) : th;
       samples = MAX2(draw->color[i]->res->nr_samples, 1);
@@ -8485,12 +8531,13 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
 
       if (!attachment_level(draw->depth, draw->depth_level, draw->depth_layer, -1, &tw, &th, why, why_size))
          return -1;
-      fb.zsbuf = texture_surface(device, draw->depth, draw->depth_level, draw->depth_layer);
-      if (!fb.zsbuf) {
+      struct pipe_surface *s21_zs = texture_surface(device, draw->depth, draw->depth_level, draw->depth_layer);
+      if (!s21_zs) {
          say(why, why_size, "%s would not make a render surface of the depth attachment",
              rwa_device_name(device));
          return -1;
       }
+      fb.zsbuf = S21_FB_SURF(s21_zs);
       if (!w) {
          w = tw;
          h = th;
