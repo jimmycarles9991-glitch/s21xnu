@@ -930,7 +930,7 @@ rwa_ubo_stats(uint64_t out[3])
 int
 rwa_gpu_cache_stats(uint64_t out[6])
 {
-#ifdef GALLIUM_PANFROST
+#if defined(GALLIUM_PANFROST) && !defined(S21_AIR)   /* S21_AIR: our Panfrost has no redwood BO cache counters */
    const struct redwood_bo_cache_stats s = redwood_bo_cache_stats;   /* (a racy copy: counters for a record) */
 
    out[0] = s.hits;

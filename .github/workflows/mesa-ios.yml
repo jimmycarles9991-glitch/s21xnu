@@ -52,7 +52,7 @@ jobs:
             file "$f"
           done
           file ./*.dylib s21-gpu-test | grep -v "Mach-O 64-bit .* arm64" && { echo "::error::not all arm64 Mach-O"; exit 1; } || true
-          shasum -a 256 * | tee SHA256SUMS
+          find . -type f ! -name SHA256SUMS | sed "s|^./||" | sort | xargs shasum -a 256 | tee SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:

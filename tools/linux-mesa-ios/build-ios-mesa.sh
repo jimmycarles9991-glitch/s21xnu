@@ -298,6 +298,34 @@ if [[ "${S21_AIR:-0}" == 1 ]]; then
       codesign -f -s - "$OUT_DIR/libredwoodair.dylib"
       nm -gU "$OUT_DIR/libredwoodair.dylib" | grep -c " _rwa_" | sed 's/^/libredwoodair rwa_* functions: /'
    fi
+   # RedwoodMetal.bundle: Jesvi-iOS's Metal driver (metal/redwood, MIT), which hands Metal's
+   # shaders to libredwoodair. The iOS SDK has no IOKit headers: the macOS SDK's, for the types.
+   RWM="$ROOT/metal/redwood"
+   RWM_INC="$WORK_DIR/rwm-inc"
+   mkdir -p "$RWM_INC"
+   ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RWM_INC/IOKit"
+   mkdir -p "$OUT_DIR/RedwoodMetal.bundle"
+   set +e
+   xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" -O1 -fno-objc-arc \
+      -I"$RWM" -I"$RWM_INC" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc \
+      -Wl,-undefined,dynamic_lookup \
+      -o "$OUT_DIR/RedwoodMetal.bundle/RedwoodMetal" "$RWM/redwoodmetal.m" "$RWM/redwooddrawable.m" \
+      > "$WORK_DIR/rwm.log" 2>&1
+   rwm_rc=$?
+   set -e
+   echo "::group::RedwoodMetal.bundle: clang exit $rwm_rc"
+   grep -E "error:|warning: .*undeclared|fatal" "$WORK_DIR/rwm.log" | head -120 || true
+   grep -c "error:" "$WORK_DIR/rwm.log" | sed 's/^/RedwoodMetal errors: /' || true
+   if [[ $rwm_rc == 0 ]]; then
+      cp "$RWM/Info.plist" "$OUT_DIR/RedwoodMetal.bundle/Info.plist"
+      codesign -f -s - "$OUT_DIR/RedwoodMetal.bundle/RedwoodMetal"
+      echo "dynamic lookups left for load time:"
+      nm -u "$OUT_DIR/RedwoodMetal.bundle/RedwoodMetal" | grep -E "OBJC_CLASS|OBJC_METACLASS|_rw|_s21" | head -40 || true
+   else
+      rm -rf "$OUT_DIR/RedwoodMetal.bundle"
+   fi
+   echo "::endgroup::"
+   cp "$WORK_DIR/rwm.log" "$OUT_DIR/rwm.log.txt"
 fi
 
 echo "iOS Mesa artifacts in $OUT_DIR:"
