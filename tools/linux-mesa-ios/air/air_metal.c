@@ -72,6 +72,8 @@
 #include "util/u_inlines.h"
 #define S21_TAKE_OWNERSHIP
 #define S21_FB_SURF(p) (*(p))
+/* clear() takes the colour channels and stencil bits to clear: all of them, as before */
+#define S21_CLEAR_MASKS 0xffffffffu, 0xff,
 static struct pipe_surface *
 s21_create_surface(struct pipe_resource *res, enum pipe_format format, unsigned level, unsigned layer)
 {
@@ -100,6 +102,7 @@ s21_surf_release(struct pipe_surface **p)
 #else
 #define S21_TAKE_OWNERSHIP false,
 #define S21_FB_SURF(p) (p)
+#define S21_CLEAR_MASKS
 #define S21_CREATE_SURFACE(pipe, res, fmt, lvl, lyr) \
    (pipe)->create_surface((pipe), (res), &(struct pipe_surface){ .format = (fmt), .u.tex.level = (lvl), \
                           .u.tex.first_layer = (lyr), .u.tex.last_layer = (lyr) })
@@ -6441,7 +6444,7 @@ clear_each_attachment(struct pipe_context *pipe, const struct rwa_draw *draw)
          continue;
       for (unsigned c = 0; c < 4; c++)
          clear.f[c] = draw->clear_colors[4 * i + c];
-      pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, NULL, &clear, 0.0, 0);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, S21_CLEAR_MASKS NULL, &clear, 0.0, 0);
    }
 }
 
@@ -8414,7 +8417,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
           format_has_stencil(draw->depth->res->format))
          mask |= PIPE_CLEAR_STENCIL;
       if (mask)
-         pipe->clear(pipe, mask, NULL, &clear,
+         pipe->clear(pipe, mask, S21_CLEAR_MASKS NULL, &clear,
                      draw->clear_depth ? (double)*draw->clear_depth : 0.0,
                      draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
       clear_each_attachment(pipe, draw);
@@ -8567,7 +8570,7 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
    if (draw->clear_stencil && draw->depth && format_has_stencil(draw->depth->res->format))
       mask |= PIPE_CLEAR_STENCIL;
    if (mask)
-      pipe->clear(pipe, mask, NULL, &clear,
+      pipe->clear(pipe, mask, S21_CLEAR_MASKS NULL, &clear,
                   draw->clear_depth ? (double)*draw->clear_depth : 0.0,
                   draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
    clear_each_attachment(pipe, draw);
