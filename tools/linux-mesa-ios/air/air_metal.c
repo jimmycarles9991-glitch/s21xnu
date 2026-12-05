@@ -42,7 +42,9 @@
 #include "pipe/p_state.h"
 #include "util/blend.h"
 #include "target-helpers/inline_sw_helper.h"
+#ifndef S21_AIR
 #include "null/null_sw_winsys.h"
+#endif
 #if defined(GALLIUM_FREEDRENO) || defined(GALLIUM_PANFROST)
 #ifdef GALLIUM_FREEDRENO
 #include "freedreno/drm/freedreno_drm_public.h"
@@ -733,8 +735,10 @@ rwa_device_open(char *why, size_t why_size)
    }
 #endif
 
+#ifndef S21_AIR
    if (!device->screen)
       device->screen = sw_screen_create(null_sw_create());
+#endif
    if (!device->screen) {
       say(why, why_size, "no Gallium screen could be created at all");
       goto fail;

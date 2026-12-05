@@ -264,6 +264,12 @@ xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
 codesign -f -s - "$OUT_DIR/s21-gpu-test"
 
 if [[ "${S21_AIR:-0}" == 1 ]]; then
+   echo "::group::S21_AIR: what this Mesa calls things (for the port of the frontend)"
+   grep -n "exact\|fp_math\|fp_fast" "$MESA/src/compiler/nir/nir_builder.h" | head -20 || true
+   grep -n "fp_math_ctrl\|nir_fp_" "$MESA/src/compiler/nir/nir.h" | head -20 || true
+   grep -n "stage_name\|_mesa_shader_stage_to\|mesa_shader_stage_name" "$MESA/src/compiler/shader_enums.h" | head || true
+   ls "$MESA/src/gallium/winsys/sw" || true
+   echo "::endgroup::"
    set +e
    ninja -C "$BUILD" -k 0 src/gallium/drivers/panfrost/libredwoodair.dylib > "$WORK_DIR/air-ninja.log" 2>&1
    air_rc=$?

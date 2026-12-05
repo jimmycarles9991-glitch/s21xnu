@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "compiler/shader_enums.h"
+#include "s21_air_compat.h"   /* S21_AIR: Mesa 26.2 */
 
 #ifdef __cplusplus
 extern "C" {
