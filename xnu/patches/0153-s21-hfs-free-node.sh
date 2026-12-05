@@ -5,9 +5,12 @@
 # returning fsBTInvalidHeaderErr/EIO from the BigToHost swap path.  Partial
 # corruption is still checked normally.  The same gate also turns the
 # HostToBig (UNswap) writeback validation panics (kind/height/record count/
-# record offsets) into fsBTInvalidHeaderErr + mark-inconsistent: a node with
-# a garbage descriptor (e.g. kind 116 seen in cloudd/Calendar writeback) fails
-# that one write instead of panicking the kernel, and nothing is written.
+# record offsets) into fsBTInvalidHeaderErr + mark-inconsistent, and the
+# matching panic in btree_swap_node (hfs_btreeio.c) into log+mark+skip: a
+# node with a garbage descriptor (e.g. kind 116 seen in cloudd/Calendar
+# writeback) fails that one write instead of panicking the kernel.  The
+# journal still writes the buffer in that last case; the volume is marked
+# inconsistent so fsck repairs it on next mount.
 set -e
 
 python3 - <<'PY'
@@ -169,8 +172,13 @@ vs = literal_once(
     "/* prints S21OPT once when s21hfsfree=1 */\n",
 )
 
+btreeio = Path("bsd/sweet_hfs/core/hfs_btreeio.c")
+bi = btreeio.read_text()
+bi = literal_once(bi, '    retval = hfs_swap_BTNode (&block, vp, kSwapBTNodeHostToBig, true);\n    if (retval)\n    \tpanic("hfs: btree_swap_node: about to write corrupt node!\\n");\n', '    retval = hfs_swap_BTNode (&block, vp, kSwapBTNodeHostToBig, true);\n    if (retval) {\n    \t/* S21: with s21hfsfree=1 a node UNswap rejected above (garbage kind/links) must not panic\n    \t * here either: log, mark the volume inconsistent (fsck repairs on next mount) and skip\n    \t * the panic. The journal still writes the buffer; the volume is already flagged. */\n    \tif (sweet_hfs_free_node_enabled()) {\n    \t\tif (sweet_hfs_free_node_note())\n    \t\t\tprintf("S21: hfs: btree_swap_node: corrupt node writeback skipped (err %d) block=%lld; volume marked inconsistent\\n",\n    \t\t\t       retval, (long long)block.blockNum);\n    \t\thfs_mark_inconsistent(VTOHFS(vp), HFS_INCONSISTENCY_DETECTED);\n    \t\treturn;\n    \t}\n    \tpanic("hfs: btree_swap_node: about to write corrupt node!\\n");\n    }\n')
+
 header.write_text(hs)
 endian.write_text(es)
 vfsops.write_text(vs)
+btreeio.write_text(bi)
 print("s21-hfs-free-node: applied")
 PY
