@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..1713e0b
 --- /dev/null
 +++ b/bsd/dev/s21_eagl.c
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,139 @@
 +/*
 + * S21 EAGL injection for the render server.
 + *
@@ -30,6 +30,15 @@ index 0000000..1713e0b
 + * boot-arg s21eagl=0 disables injection (default 1).  The dylib path is
 + * checked with vnode_lookup() so kernels booted with older images simply
 + * carry on without a shim.
++ *
++ * 0197 (from p3s): apps and app extensions (a path with ".app/" or ".appex/") get
++ * /usr/bin/libs21ci.dylib instead.  iOS 16's CoreImage, with no Metal
++ * device, falls back to OpenGL ES; outside backboardd there is none, and
++ * CI::GLContext::init() calls glDisable through a zeroed table (p3s logs 45
++ * and 47: SpringBoard at pc 0, lr CoreImage+0x19c58c, from CoreUI's styled
++ * images once Bold Text was on; SpringBoard then died at every start).
++ * libs21ci makes +[CIContext internalGLContextWithOptions:] answer nil.
++ * boot-arg s21ci=0 leaves it out (default 1).
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
@@ -46,11 +55,53 @@ index 0000000..1713e0b
 +#define S21EAGL_SHIM           "/usr/bin/libs21eagl.dylib"
 +#define S21EAGL_MAX_LAUNCHES   2
 +#define S21EAGL_AMFI_FLAGS     0x7bull
++#define S21CI_SHIM             "/usr/bin/libs21ci.dylib"
++#define S21CI_SAID             12      /* injections named in the log; the rest are only counted */
++
++extern void sweet_mali_log_str(const char *s);
 +
 +static int s21eagl_mode = -1;
 +static int s21eagl_launches;
 +static int s21eagl_pid = -1;
 +
++static int s21ci_mode = -1;
++static int s21ci_have;          /* 1 once the dylib was found: it is never taken away during a boot */
++static unsigned s21ci_count;
++
++/* 0197: an app or app extension gets libs21ci (CoreImage's GL fallback answers nil). */
++static int
++s21_ci_env(const char *path, int pid, const char **extra)
++{
++	char b[160];
++	const char *name;
++
++	if (s21ci_mode < 0) {
++		s21ci_mode = 1;
++		PE_parse_boot_argn("s21ci", &s21ci_mode, sizeof(s21ci_mode));
++	}
++	if (s21ci_mode == 0 ||
++	    (strnstr(path, ".app/", MAXPATHLEN) == NULL && strnstr(path, ".appex/", MAXPATHLEN) == NULL)) {
++		return 0;
++	}
++	if (!s21ci_have) {
++		vnode_t vp = NULLVP;
++		if (vnode_lookup(S21CI_SHIM, 0, &vp, vfs_context_kernel()) != 0) {
++			return 0;
++		}
++		vnode_put(vp);
++		s21ci_have = 1;
++	}
++	extra[0] = "DYLD_INSERT_LIBRARIES=" S21CI_SHIM;
++	if (++s21ci_count <= S21CI_SAID) {
++		name = strrchr(path, '/');
++		snprintf(b, sizeof(b), "S21CI-kernel: %s (pid %d) gets %s (%u)", name ? name + 1 : path, pid,
++		    S21CI_SHIM, s21ci_count);
++		printf("%s\n", b);
++		sweet_mali_log_str(b);
++	}
++	return 1;
++}
+++
 +/*
 + * The existing global AMFI stand-in already answers 0x7b to every dyld
 + * policy call.  This query exists only to mark the injected process in the
@@ -72,8 +123,13 @@ index 0000000..1713e0b
 +		s21eagl_mode = 1;
 +		PE_parse_boot_argn("s21eagl", &s21eagl_mode, sizeof(s21eagl_mode));
 +	}
-+	if (s21eagl_mode == 0 || path == NULL ||
-+	    strcmp(path, S21EAGL_TARGET) != 0 || max < 1) {
++	if (path == NULL || max < 1) {
++		return 0;
++	}
++	if (strcmp(path, S21EAGL_TARGET) != 0) {
++		return s21_ci_env(path, pid, extra);
++	}
++	if (s21eagl_mode == 0) {
 +		return 0;
 +	}
 +
