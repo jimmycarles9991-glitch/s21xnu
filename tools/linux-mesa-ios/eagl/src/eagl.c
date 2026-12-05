@@ -76,6 +76,7 @@
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -4850,6 +4851,110 @@ my_glGetIntegerv(void *context, GLenum name, GLint *values)
 	EAGL_LEAVE(e, 0x348);
 }
 
+/*
+ * V53: how many rows of a client picture can be read without leaving its memory. Logs 55 and 57
+ * (2026-12-04): backboardd died in glTexImage2D -> st_TexImage -> u_default_texture_subdata ->
+ * util_copy_box -> util_copy_rect (memcpy), far at a page edge (0x127244000, 0x119b70000): the
+ * copy ran off the end of a mapping. Big uploads (256 KiB or more) are checked against the
+ * process's own memory map; when the picture is shorter than its size says, only the rows that
+ * are there go to the GPU and the line says so.
+ */
+static unsigned
+pixel_bytes(GLenum format, GLenum type)
+{
+	unsigned c = 0, b = 0;
+
+	switch (type) {
+	case 0x8033: case 0x8034: case 0x8363:          /* packed 16-bit pixels */
+		return 2;
+	case 0x8368: case 0x8c3b: case 0x8c3e:          /* packed 32-bit pixels */
+		return 4;
+	case 0x1401: case 0x1400: b = 1; break;         /* (unsigned) byte */
+	case 0x1403: case 0x1402: case 0x140b: case 0x8d61: b = 2; break;
+	case 0x1405: case 0x1404: case 0x1406: b = 4; break;
+	default: return 0;
+	}
+	switch (format) {
+	case 0x1908: case 0x80e1: c = 4; break;         /* RGBA, BGRA */
+	case 0x1907: c = 3; break;
+	case 0x8227: case 0x190a: c = 2; break;         /* RG, luminance-alpha */
+	case 0x1903: case 0x1906: case 0x1909: c = 1; break;
+	default: return 0;
+	}
+	return c * b;
+}
+
+static uint64_t
+mapped_from(const void *p, uint64_t want)
+{
+	vm_address_t at = (vm_address_t)(uintptr_t)p, end = at;
+	uint64_t have = 0;
+
+	for (int i = 0; i < 16 && have < want; i++) {
+		vm_address_t addr = end;
+		vm_size_t size = 0;
+		vm_region_basic_info_data_64_t info;
+		mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t object = MACH_PORT_NULL;
+
+		if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count,
+		    &object) != KERN_SUCCESS || addr > end || !(info.protection & VM_PROT_READ)) {
+			break;
+		}
+		end = addr + size;
+		have = end - at;
+	}
+	return have;
+}
+
+static GLsizei
+rows_there(const char *what, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels)
+{
+	static unsigned big, short_ones;
+	GLint pbo = 0, row_length = 0, align = 4, skip_rows = 0, skip_pixels = 0;
+	unsigned bpp = pixel_bytes(format, type);
+
+	if (pixels == NULL || width <= 0 || height <= 0 || bpp == 0 ||
+	    (uint64_t)width * (uint64_t)height * bpp < (256u << 10)) {
+		return height;
+	}
+	glGetIntegerv(0x88ef, &pbo);                    /* GL_PIXEL_UNPACK_BUFFER_BINDING: then pixels is an offset */
+	if (pbo != 0) {
+		return height;
+	}
+	glGetIntegerv(0x0cf2, &row_length);             /* GL_UNPACK_ROW_LENGTH */
+	glGetIntegerv(0x0cf5, &align);                  /* GL_UNPACK_ALIGNMENT */
+	glGetIntegerv(0x0cf3, &skip_rows);
+	glGetIntegerv(0x0cf4, &skip_pixels);
+	uint64_t row = (uint64_t)(row_length > 0 ? row_length : width) * bpp;
+	if (align > 1) {
+		row = (row + (uint64_t)align - 1) / (uint64_t)align * (uint64_t)align;
+	}
+	uint64_t start = (uint64_t)skip_rows * row + (uint64_t)skip_pixels * bpp;
+	uint64_t need = start + (uint64_t)(height - 1) * row + (uint64_t)width * bpp;
+	uint64_t have = mapped_from(pixels, need);
+	if (big++ < 12) {
+		say("hakios-gl: V53 %s %d x %d, format %#x type %#x, row %llu bytes (row length %d, align %d, skip %d/%d), "
+		    "needs %llu, %llu readable\n", what, width, height, format, type, (unsigned long long)row, row_length, align,
+		    skip_rows, skip_pixels, (unsigned long long)need, (unsigned long long)(have < need ? have : need));
+	}
+	if (have >= need) {
+		return height;
+	}
+	GLsizei rows = 0;
+	if (have >= start + (uint64_t)width * bpp) {
+		rows = (GLsizei)((have - start - (uint64_t)width * bpp) / row + 1);
+	}
+	if (rows > height) {
+		rows = height;
+	}
+	if (short_ones++ < 24) {
+		say("hakios-gl: V53 SHORT %s %d x %d from %p: needs %llu bytes, only %llu readable; %d rows go to the GPU\n", what,
+		    width, height, pixels, (unsigned long long)need, (unsigned long long)have, rows);
+	}
+	return rows;
+}
+
 static void
 my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsizei width, GLsizei height, GLint border,
     GLenum format, GLenum type, const void *pixels)
@@ -4881,7 +4986,17 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 	last_teximage[0] = width; last_teximage[1] = height; last_teximage[2] = level;
 	last_teximage[3] = (int)internal_format((GLenum)internal, format); last_teximage[4] = (int)format;
 	last_teximage[5] = (int)type; last_teximage[6] = pixels != NULL;
-	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
+	GLsizei rows = rows_there("glTexImage2D", width, height, format, type, pixels);
+	if (rows == height) {
+		glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type,
+		    pixels);
+	} else {
+		glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type,
+		    NULL);
+		if (rows > 0) {
+			glTexSubImage2D(target, level, 0, 0, width, rows, format, type, pixels);
+		}
+	}
 	if (began != 0 && now_us() - began >= slow_calls_us) {
 		/* (with glslow=US: which pictures take long to hand over) */
 		say("tl: slow-tex %dx%d level %d format %#x type %#x%s %llu at %llu\n", width, height, level, format, type,
@@ -4910,7 +5025,10 @@ my_glTexSubImage2D(void *context, GLenum target, GLint level, GLint x, GLint y, 
 		group_read(e, e->bound[e->unit]);
 		group_forget(e, e->bound[e->unit]);
 	}
-	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);
+	GLsizei rows = rows_there("glTexSubImage2D", width, height, format, type, pixels);
+	if (rows > 0) {
+		glTexSubImage2D(target, level, x, y, width, rows, format, type, pixels);
+	}
 	EAGL_LEAVE(e, 0x9a0);
 }
 

@@ -802,3 +802,10 @@ than one piece: Mesa got NULL and answered GL_OUT_OF_MEMORY (and log 55's memcpy
 then all are put side by side in a fresh range with mach_vm_remap (VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, shared, not
 copied); unmapped as a whole before the pieces are destroyed. `S21DRM: V52 BO ... mapped as one run` (first 4), and
 the count in the stats line.
+
+**Log 57 (kit 56 + GPU v54, shim V52)**: GL_OUT_OF_MEMORY gone (0 errors 0x505/0x506; `V51 CPU maps failed` all
+zero; `V52 runs` 2 -> 19; 400-520 MB of 768). Left: one backboardd crash with the same stack as log 55
+(`util_copy_rect` memcpy < ... < `_mesa_TexImage2D` < EAGL, far 0x119b70000, a page edge), so it was never about the
+multi-piece maps. **EAGL V53**: big uploads (256 KiB or more, no unpack buffer) are checked against the process's
+memory map (vm_region_64) with the unpack row length/alignment/skips; when the picture is shorter than its size
+says, only the rows that are there go to the GPU (`V53 SHORT ...`), and the first 12 big uploads are written.
