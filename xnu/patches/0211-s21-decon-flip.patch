@@ -1,0 +1,83 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bb19a88..f26bb8a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -824,6 +824,78 @@ AppleCLCD::present(const uint8_t *rec)
+ 			sweet_mali_log_str(line);
+ 		}
+ 	}
++	/* 0211: DECON direct scanout (sweetdeconflip=1): when the one full-screen
++	 * BGRA layer is a single physical run, point DPP ch1 shadow base at it and
++	 * let the next TE flip it in (SHD_REG_UP_REQ_GLOBAL), skipping the GPU copy
++	 * into the boot framebuffer. Any mismatch falls through to the copy path. */
++	{
++		static int flip_on = -1;
++
++		if (flip_on < 0) {
++			int v = 0;
++
++			PE_parse_boot_argn("sweetdeconflip", &v, sizeof(v));
++			flip_on = v;
++		}
++		if (flip_on && mask == 1U) {
++			uint32_t fid = get32(rec, 0x54);
++			SweetSurface *fs = fid != 0 ? sweet_surface_copy(fid) : NULL;
++
++			if (fs != NULL && fs != fSurface && fs->pixelFormat == 0x42475241U &&
++			    fs->width == fWidth && fs->height == fHeight && fs->bytesPerRow == fRowBytes &&
++			    fs->memory != NULL) {
++				static volatile uint32_t *decon, *rdma;
++				uint64_t span = (uint64_t)fs->bytesPerRow * fs->height;
++				addr64_t pa = 0, prev_end = 0;
++				uint64_t at = 0;
++				unsigned runs = 0;
++
++				if (decon == NULL) {
++					decon = (volatile uint32_t *)ml_io_map(0x19f00000, 0x1000);
++					rdma = (volatile uint32_t *)ml_io_map(0x19cb0000, 0x9000);
++					if (decon == NULL || rdma == NULL)
++						flip_on = 0;
++				}
++				while (flip_on && at < span) {
++					IOByteCount len = 0;
++					addr64_t pg = fs->memory->getPhysicalSegment(fs->offset + at, &len,
++					    kIOMemoryMapperNone);
++
++					if (pg == 0 || len == 0 || (runs > 0 && pg != prev_end)) {
++						runs = 99;
++						break;
++					}
++					if (runs == 0)
++						pa = pg;
++					prev_end = pg + len;
++					runs++;
++					at += len;
++				}
++				if (flip_on && runs == 1 && pa != 0 && pa + span <= 0x100000000ULL) {
++					volatile uint32_t *ra = rdma + 0x400 + 0x100;
++
++					ra[16] = (uint32_t)pa;
++					ra[2] = (ra[2] & ~(0x3fU << 8)) | (3U << 8);
++					__asm__ volatile ("dsb sy" ::: "memory");
++					decon[0x50 / 4] |= (1U << 31);
++					{
++						static uint32_t flips;
++
++						if (++flips <= 8) {
++							char line[160];
++
++							snprintf(line, sizeof(line), "S21: decon flip surface %u pa %llx %ux%u", fid,
++							    (unsigned long long)pa, fs->width, fs->height);
++							sweet_mali_log_str(line);
++						}
++					}
++					OSSafeReleaseNULL(fs);
++					return;
++				}
++			}
++			OSSafeReleaseNULL(fs);
++		}
++	}
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
