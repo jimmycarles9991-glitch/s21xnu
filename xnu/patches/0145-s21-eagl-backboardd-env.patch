@@ -101,7 +101,7 @@ index 0000000..1713e0b
 +	}
 +	return 1;
 +}
-++
++
 +/*
 + * The existing global AMFI stand-in already answers 0x7b to every dyld
 + * policy call.  This query exists only to mark the injected process in the

@@ -13,12 +13,12 @@
   *
   * boot-arg s21eagl=0 disables injection (default 1).  The dylib path is
   * checked with vnode_lookup() so kernels booted with older images simply
-@@ -26,7 +26,7 @@
- 
+@@ -35,7 +35,7 @@
+
  #define S21EAGL_TARGET         "/usr/libexec/backboardd"
  #define S21EAGL_SHIM           "/usr/bin/libs21eagl.dylib"
 -#define S21EAGL_MAX_LAUNCHES   2
 +#define S21EAGL_MAX_LAUNCHES   4
  #define S21EAGL_AMFI_FLAGS     0x7bull
- 
- static int s21eagl_mode = -1;
+ #define S21CI_SHIM             "/usr/bin/libs21ci.dylib"
+ #define S21CI_SAID             12      /* injections named in the log; the rest are only counted */

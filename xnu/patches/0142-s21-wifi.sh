@@ -640,6 +640,18 @@ fw_read(const char *path, const char *name, uint64_t *size)
 	return data;
 }
 
+/* forward declarations: fw_embedded() and the embedded arrays are defined below (the arrays are
+ * generated from the blob files further down this heredoc) */
+unsigned char fw_bcm4375_sta_bin[];
+unsigned char fw_bcm4375_clm_blob[];
+unsigned char fw_bcm4375_nvram_txt[];
+unsigned char fw_bcm4375_b1_hcd[];
+unsigned int fw_bcm4375_sta_bin_len;
+unsigned int fw_bcm4375_clm_blob_len;
+unsigned int fw_bcm4375_nvram_txt_len;
+unsigned int fw_bcm4375_b1_hcd_len;
+static const uint8_t *fw_embedded(const char *name, uint64_t *size);
+
 static const uint8_t *
 fw_file(const char *name, uint64_t *size)
 {
