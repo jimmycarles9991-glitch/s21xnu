@@ -280,6 +280,8 @@ static unsigned glerror_stop_frame = 600; /* s21glerr=N: stop per-call glGetErro
 static unsigned group_covered, group_laid, group_flattened;    /* (glframes=1) this frame's */
 
 /* A texture that stands for an IOSurface. */
+#define GLYPH_SIZE 90
+
 struct image {
 	GLuint texture;
 	IOSurfaceRef surface;
@@ -301,6 +303,8 @@ struct image {
 	GLsizei stored_width, stored_height;
 	uint32_t plane, seed;
 	GLsizei width, height;
+	bool glyph_upload;
+	unsigned glyph_source[4], glyph_upload_alpha;
 };
 
 struct eagl {
@@ -1152,8 +1156,24 @@ icon_probe_display(struct eagl *e, GLenum type, const void *indices, GLint first
 
 /* Fill a texture, which is bound, from its IOSurface, unless it is the surface. */
 static void
+glyph_source_channels(const uint8_t *base, size_t row, unsigned counts[4])
+{
+	memset(counts, 0, 4 * sizeof(*counts));
+	for (unsigned y = 0; y < GLYPH_SIZE; y++) {
+		const uint8_t *pixel = base + y * row;
+
+		for (unsigned x = 0; x < GLYPH_SIZE; x++, pixel += 4) {
+			for (unsigned channel = 0; channel < 4; channel++) {
+				counts[channel] += pixel[channel] != 0;
+			}
+		}
+	}
+}
+
+static void
 surface_to_texture(struct eagl *e, struct image *image)
 {
+	image->glyph_upload = false;
 	if (image->deep) {              /* (Galaxy S7 port) */
 		uint8_t *pixels = malloc((size_t)image->width * (size_t)image->height * 4);
 
@@ -1215,6 +1235,13 @@ surface_to_texture(struct eagl *e, struct image *image)
 		return;
 	}
 	base = planar ? IOSurfaceGetBaseAddressOfPlane(surface, image->plane) : IOSurfaceGetBaseAddress(surface);
+	bool trace_upload = trace_area && !image->target && !planar && base != NULL &&
+	    image->width == GLYPH_SIZE && image->height == GLYPH_SIZE && row >= GLYPH_SIZE * 4 &&
+	    IOSurfaceGetPixelFormat(surface) == 0 && pixel == 4 && image->type == GL_UNSIGNED_BYTE &&
+	    (image->format == GL_RGBA || image->format == GL_BGRA);
+	if (trace_upload) {
+		glyph_source_channels(base, row, image->glyph_source);
+	}
 	if (probe_now && pixel > 0) {
 		const uint8_t *at = base + row * (size_t)(image->height / 2) + (size_t)(image->width / 2) * pixel;
 
@@ -1251,6 +1278,13 @@ surface_to_texture(struct eagl *e, struct image *image)
 			}
 		}
 		base = flipped;
+	}
+	if (trace_upload) {
+		unsigned counts[4];
+
+		glyph_source_channels(base, row, counts);
+		image->glyph_upload_alpha = counts[3];
+		image->glyph_upload = true;
 	}
 	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
 	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
@@ -2569,23 +2603,31 @@ static __thread struct {
 	GLint framebuffer;
 	GLuint texture;
 	unsigned samples;
+	int texture_alpha;
 	bool pending;
 	uint8_t before[TRACE_AREA_LIMIT * TRACE_AREA_LIMIT * 4];
 } glyph_trace;
 
 static bool
-glyph_trace_read(const GLint box[4], uint8_t *pixels)
+glyph_trace_pack_ready(void)
 {
-	GLint pack = 0, row_length = 0, skip_rows = 0, skip_pixels = 0, buffer = 0;
-	GLint draw = 0, read = 0;
+	GLint row_length = 0, skip_rows = 0, skip_pixels = 0, buffer = 0;
 
 	glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &buffer);
 	glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
 	glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
 	glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
+	return !buffer && !row_length && !skip_rows && !skip_pixels;
+}
+
+static bool
+glyph_trace_read(const GLint box[4], uint8_t *pixels)
+{
+	GLint pack = 0, draw = 0, read = 0;
+
 	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
 	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
-	if (buffer || row_length || skip_rows || skip_pixels || draw != read || draw != glyph_trace.framebuffer) {
+	if (draw != read || draw != glyph_trace.framebuffer || !glyph_trace_pack_ready()) {
 		return false;
 	}
 	glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
@@ -2593,6 +2635,43 @@ glyph_trace_read(const GLint box[4], uint8_t *pixels)
 	glReadPixels(box[0], box[1], box[2], box[3], GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 	glPixelStorei(GL_PACK_ALIGNMENT, pack);
 	return glGetError() == 0;
+}
+
+/* Inspect the level-zero storage without changing the draw framebuffer or
+ * texture sampling state. A negative count marks an unavailable readback. */
+static int
+glyph_trace_texture_alpha(GLuint texture)
+{
+	uint8_t rgba[GLYPH_SIZE * GLYPH_SIZE * 4];
+	GLint read = 0, pack = 0;
+	GLuint probe = 0;
+	int alpha = -1;
+
+	if (!glyph_trace_pack_ready()) {
+		return -1;
+	}
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGenFramebuffers(1, &probe);
+	if (probe == 0) {
+		return -1;
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, probe);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+	if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+		glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+		glPixelStorei(GL_PACK_ALIGNMENT, 1);
+		glReadPixels(0, 0, GLYPH_SIZE, GLYPH_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+		glPixelStorei(GL_PACK_ALIGNMENT, pack);
+		if (glGetError() == 0) {
+			alpha = 0;
+			for (size_t i = 3; i < sizeof(rgba); i += 4) {
+				alpha += rgba[i] != 0;
+			}
+		}
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glDeleteFramebuffers(1, &probe);
+	return alpha;
 }
 
 static void
@@ -2637,7 +2716,9 @@ glyph_trace_begin(struct eagl *e, const float low[2], const float high[2])
 	glyph_trace.texture = e->bound[0];
 	glyph_trace.samples++;
 	glyph_trace.pending = glyph_trace_read(glyph_trace.box, glyph_trace.before);
-	if (!glyph_trace.pending) {
+	if (glyph_trace.pending) {
+		glyph_trace.texture_alpha = glyph_trace_texture_alpha(glyph_trace.texture);
+	} else {
 		say("gl-at: glyph f%u d%u: before read unavailable\n", e->frames + 1, e->draws);
 	}
 }
@@ -2647,6 +2728,7 @@ glyph_trace_end(struct eagl *e)
 {
 	uint8_t after[TRACE_AREA_LIMIT * TRACE_AREA_LIMIT * 4];
 	unsigned changed = 0, white = 0, total;
+	char upload[64] = "";
 
 	if (!glyph_trace.pending) {
 		return;
@@ -2664,9 +2746,16 @@ glyph_trace_end(struct eagl *e)
 		white += dst[0] >= 235 && dst[1] >= 235 && dst[2] >= 235 &&
 		    (src[0] < 235 || src[1] < 235 || src[2] < 235);
 	}
-	say("gl-at: glyph f%u d%u fb%u tex%u: %dx%d at %d,%d; changed %u/%u, became white %u\n",
+	const struct image *image = image_of(e, glyph_trace.texture);
+	if (image != NULL && image->glyph_upload) {
+		const unsigned *src = image->glyph_source;
+
+		snprintf(upload, sizeof(upload), " src=%u/%u/%u/%u upA=%u",
+		    src[0], src[1], src[2], src[3], image->glyph_upload_alpha);
+	}
+	say("gl-at: glyph f%u d%u fb%u tex%u: %dx%d at %d,%d; changed %u/%u, white %u texA=%d%s\n",
 	    e->frames + 1, e->draws, e->framebuffer, glyph_trace.texture, glyph_trace.box[2], glyph_trace.box[3],
-	    glyph_trace.box[0], glyph_trace.box[1], changed, total, white);
+	    glyph_trace.box[0], glyph_trace.box[1], changed, total, white, glyph_trace.texture_alpha, upload);
 }
 
 /* gltrace_place: a line about a draw, if any of its first corners is inside the rectangle (or the rectangle inside them). */
@@ -2746,7 +2835,7 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
 		glActiveTexture(GL_TEXTURE0 + e->unit);
-		if (width == 90 && height == 90) {
+		if (width == GLYPH_SIZE && height == GLYPH_SIZE) {
 			glyph_trace_begin(e, low, high);
 		}
 		return;

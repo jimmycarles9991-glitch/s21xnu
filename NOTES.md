@@ -862,3 +862,17 @@ RGBA pixels and pixels newly near white, and keeps at most 48 samples per thread
 instead of treating them as zero change. The 90 x 90 filter and 96 x 96 readback limit keep this diagnostic
 specific to small glyphs. Host GL stubs covered a white arc off-center, zero changes, incompatible pack
 buffer, readback error and an oversized region. The iOS binary build and a new phone log are pending.
+
+**Call glyph opacity probe (2026-12-05).** The device's area probe reported zero changed pixels and
+zero newly white pixels across ten selected draws in alternating framebuffers. The 90 x 90 format-0
+surface went through the BGRA heuristic, but the log did not prove which channels contain the glyph.
+Extend the same opt-in trace to count nonzero bytes in each original channel (`src`), nonzero alpha
+in the prepared upload (`upA`), and nonzero level-zero texture alpha at draw time (`texA`). The
+texture read uses a temporary read-only framebuffer binding, restores the read binding and pack
+alignment, is bounded to 90 x 90 and shares the existing sample cap; -1 marks unavailable texture
+readback. Source counts are emitted for nonplanar four-byte format-0 copy uploads when available.
+Texture storage alpha is measured before sampling and does not include shader/channel swizzles.
+No channel interpretation or rendering behavior was deliberately changed. Host stubs passed
+source channel counts with row padding, zero and positive texture alpha, framebuffer restoration,
+white glyph, zero delta, incompatible pack buffer, readback error and oversized region.
+An actual phone log is needed to identify the fault.
