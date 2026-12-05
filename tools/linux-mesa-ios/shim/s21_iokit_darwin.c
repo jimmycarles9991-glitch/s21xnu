@@ -93,6 +93,61 @@ s21_iokit_unmap(uint32_t handle, void *addr)
    return kr == KERN_SUCCESS ? 0 : -EIO;
 }
 
+void *
+s21_iokit_map_run(const uint32_t *handles, const uint64_t *sizes, unsigned n, void **pieces)
+{
+   vm_size_t total = 0;
+   for (unsigned i = 0; i < n; i++) {
+      pieces[i] = NULL;
+      total += sizes[i];
+   }
+   for (unsigned i = 0; i < n; i++) {
+      pieces[i] = s21_iokit_map(handles[i], (size_t)sizes[i]);
+      if (pieces[i] == NULL)
+         goto fail;
+   }
+   vm_address_t run = 0;
+   if (vm_allocate(mach_task_self(), &run, total, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+      goto fail;
+   vm_size_t off = 0;
+   for (unsigned i = 0; i < n; i++) {
+      vm_address_t at = run + off;
+      vm_prot_t cur = 0, max = 0;
+      kern_return_t kr = vm_remap(mach_task_self(), &at, (vm_size_t)sizes[i], 0,
+                                       VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                                       (vm_address_t)(uintptr_t)pieces[i], FALSE, &cur, &max,
+                                       VM_INHERIT_NONE);
+      if (kr != KERN_SUCCESS || at != run + off) {
+         (void)vm_deallocate(mach_task_self(), run, total);
+         goto fail;
+      }
+      off += sizes[i];
+   }
+   return (void *)(uintptr_t)run;
+fail:
+   for (unsigned i = 0; i < n; i++) {
+      if (pieces[i] != NULL)
+         (void)s21_iokit_unmap(handles[i], pieces[i]);
+      pieces[i] = NULL;
+   }
+   return NULL;
+}
+
+void
+s21_iokit_unmap_run(const uint32_t *handles, const uint64_t *sizes, unsigned n, void **pieces, void *run)
+{
+   vm_size_t total = 0;
+   for (unsigned i = 0; i < n; i++)
+      total += sizes[i];
+   if (run != NULL)
+      (void)vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)run, total);
+   for (unsigned i = 0; i < n; i++) {
+      if (pieces[i] != NULL)
+         (void)s21_iokit_unmap(handles[i], pieces[i]);
+      pieces[i] = NULL;
+   }
+}
+
 void
 s21_iokit_log(const char *line)
 {

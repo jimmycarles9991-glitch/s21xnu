@@ -76,6 +76,7 @@
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -164,6 +165,8 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 
 struct eagl;
 static int eagl_tracing;                /* this frame's calls are written down (boot-arg gltrace=FIRST-LAST) */
+static int last_teximage[7];             /* V51: the last glTexImage2D's size, level, formats, pixels */
+static int astc_align = 1;             /* V50: ASTC 4x4 sizes rounded up to whole blocks (glastcalign=0: off) */
 static int frame_lines;                 /* boot-arg glframes=1: a line for every frame (see frame_end()) */
 static int latency_lines;               /* boot-arg touch_lat=1: when every frame began and ended (see frame_end()) */
 static uint64_t slow_calls_us;          /* boot-arg glslow=US: a line for every call that takes longer (eagl_leave()) */
@@ -546,6 +549,12 @@ eagl_leave(struct eagl *e, unsigned offset)
 			e->errors++;
 			say("hakios-gl: %s: error %#x (frame %u, function %u last given numbers, program %d)\n", eagl_slot_name(offset),
 			    error, e->frames + 1, last_function, program);
+			if (offset == 0x970) {
+				/* V51: which picture (logs 53-55: GL_OUT_OF_MEMORY with no shim refusal) */
+				say("hakios-gl: V51 that glTexImage2D was %d x %d, level %d, internal %#x, format %#x, type %#x, %s\n",
+				    last_teximage[0], last_teximage[1], last_teximage[2], last_teximage[3], last_teximage[4],
+				    last_teximage[5], last_teximage[6] ? "with pixels" : "empty");
+			}
 		}
 	}
 	if (slow_calls_us != 0) {
@@ -2069,14 +2078,16 @@ frame_end(struct eagl *e, bool finished)
 	if (e->triangles > e->most_triangles) {
 		e->most_triangles = e->triangles;
 	}
-	if (e->frames <= 40 || e->frames % 20 == 0) {
+	/* V49: every 200th after the first 40 (was every 20th: log 50, a fifth of the ring) */
+	if (e->frames <= 40 || e->frames % 200 == 0) {
 		say("hakios-gl: frame %u: %u GL calls, %u draws, %u triangles, %u clears; %u textures refilled from IOSurfaces "
 		    "(%llu KB); %u picture%s copied out, %u drawn in place; %llu us (%llu handing on, %llu waiting, %llu copying "
 		    "out), %llu before it for the IOSurfaces\n", e->frames, e->calls, e->draws, e->triangles, e->clears, e->uploads,
 		    e->upload_bytes >> 10, copied, copied == 1 ? "" : "s", in_place, after - e->began, e->flushing, waited - before,
 		    after - waited, e->attaching);
 	}
-	if (e->frames == 30 || e->frames % 200 == 0) {
+	/* V49: the summary (14 lines) every 1200 frames (was 200) */
+	if (e->frames == 30 || e->frames % 1200 == 0) {
 		summary(e);
 	}
 	census_report();
@@ -4840,6 +4851,110 @@ my_glGetIntegerv(void *context, GLenum name, GLint *values)
 	EAGL_LEAVE(e, 0x348);
 }
 
+/*
+ * V53: how many rows of a client picture can be read without leaving its memory. Logs 55 and 57
+ * (2026-12-04): backboardd died in glTexImage2D -> st_TexImage -> u_default_texture_subdata ->
+ * util_copy_box -> util_copy_rect (memcpy), far at a page edge (0x127244000, 0x119b70000): the
+ * copy ran off the end of a mapping. Big uploads (256 KiB or more) are checked against the
+ * process's own memory map; when the picture is shorter than its size says, only the rows that
+ * are there go to the GPU and the line says so.
+ */
+static unsigned
+pixel_bytes(GLenum format, GLenum type)
+{
+	unsigned c = 0, b = 0;
+
+	switch (type) {
+	case 0x8033: case 0x8034: case 0x8363:          /* packed 16-bit pixels */
+		return 2;
+	case 0x8368: case 0x8c3b: case 0x8c3e:          /* packed 32-bit pixels */
+		return 4;
+	case 0x1401: case 0x1400: b = 1; break;         /* (unsigned) byte */
+	case 0x1403: case 0x1402: case 0x140b: case 0x8d61: b = 2; break;
+	case 0x1405: case 0x1404: case 0x1406: b = 4; break;
+	default: return 0;
+	}
+	switch (format) {
+	case 0x1908: case 0x80e1: c = 4; break;         /* RGBA, BGRA */
+	case 0x1907: c = 3; break;
+	case 0x8227: case 0x190a: c = 2; break;         /* RG, luminance-alpha */
+	case 0x1903: case 0x1906: case 0x1909: c = 1; break;
+	default: return 0;
+	}
+	return c * b;
+}
+
+static uint64_t
+mapped_from(const void *p, uint64_t want)
+{
+	vm_address_t at = (vm_address_t)(uintptr_t)p, end = at;
+	uint64_t have = 0;
+
+	for (int i = 0; i < 16 && have < want; i++) {
+		vm_address_t addr = end;
+		vm_size_t size = 0;
+		vm_region_basic_info_data_64_t info;
+		mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t object = MACH_PORT_NULL;
+
+		if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count,
+		    &object) != KERN_SUCCESS || addr > end || !(info.protection & VM_PROT_READ)) {
+			break;
+		}
+		end = addr + size;
+		have = end - at;
+	}
+	return have;
+}
+
+static GLsizei
+rows_there(const char *what, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels)
+{
+	static unsigned big, short_ones;
+	GLint pbo = 0, row_length = 0, align = 4, skip_rows = 0, skip_pixels = 0;
+	unsigned bpp = pixel_bytes(format, type);
+
+	if (pixels == NULL || width <= 0 || height <= 0 || bpp == 0 ||
+	    (uint64_t)width * (uint64_t)height * bpp < (256u << 10)) {
+		return height;
+	}
+	glGetIntegerv(0x88ef, &pbo);                    /* GL_PIXEL_UNPACK_BUFFER_BINDING: then pixels is an offset */
+	if (pbo != 0) {
+		return height;
+	}
+	glGetIntegerv(0x0cf2, &row_length);             /* GL_UNPACK_ROW_LENGTH */
+	glGetIntegerv(0x0cf5, &align);                  /* GL_UNPACK_ALIGNMENT */
+	glGetIntegerv(0x0cf3, &skip_rows);
+	glGetIntegerv(0x0cf4, &skip_pixels);
+	uint64_t row = (uint64_t)(row_length > 0 ? row_length : width) * bpp;
+	if (align > 1) {
+		row = (row + (uint64_t)align - 1) / (uint64_t)align * (uint64_t)align;
+	}
+	uint64_t start = (uint64_t)skip_rows * row + (uint64_t)skip_pixels * bpp;
+	uint64_t need = start + (uint64_t)(height - 1) * row + (uint64_t)width * bpp;
+	uint64_t have = mapped_from(pixels, need);
+	if (big++ < 12) {
+		say("hakios-gl: V53 %s %d x %d, format %#x type %#x, row %llu bytes (row length %d, align %d, skip %d/%d), "
+		    "needs %llu, %llu readable\n", what, width, height, format, type, (unsigned long long)row, row_length, align,
+		    skip_rows, skip_pixels, (unsigned long long)need, (unsigned long long)(have < need ? have : need));
+	}
+	if (have >= need) {
+		return height;
+	}
+	GLsizei rows = 0;
+	if (have >= start + (uint64_t)width * bpp) {
+		rows = (GLsizei)((have - start - (uint64_t)width * bpp) / row + 1);
+	}
+	if (rows > height) {
+		rows = height;
+	}
+	if (short_ones++ < 24) {
+		say("hakios-gl: V53 SHORT %s %d x %d from %p: needs %llu bytes, only %llu readable; %d rows go to the GPU\n", what,
+		    width, height, pixels, (unsigned long long)need, (unsigned long long)have, rows);
+	}
+	return rows;
+}
+
 static void
 my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsizei width, GLsizei height, GLint border,
     GLenum format, GLenum type, const void *pixels)
@@ -4868,7 +4983,20 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 		group_forget(e, e->bound[e->unit]);
 	}
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
-	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
+	last_teximage[0] = width; last_teximage[1] = height; last_teximage[2] = level;
+	last_teximage[3] = (int)internal_format((GLenum)internal, format); last_teximage[4] = (int)format;
+	last_teximage[5] = (int)type; last_teximage[6] = pixels != NULL;
+	GLsizei rows = rows_there("glTexImage2D", width, height, format, type, pixels);
+	if (rows == height) {
+		glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type,
+		    pixels);
+	} else {
+		glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type,
+		    NULL);
+		if (rows > 0) {
+			glTexSubImage2D(target, level, 0, 0, width, rows, format, type, pixels);
+		}
+	}
 	if (began != 0 && now_us() - began >= slow_calls_us) {
 		/* (with glslow=US: which pictures take long to hand over) */
 		say("tl: slow-tex %dx%d level %d format %#x type %#x%s %llu at %llu\n", width, height, level, format, type,
@@ -4897,7 +5025,10 @@ my_glTexSubImage2D(void *context, GLenum target, GLint level, GLint x, GLint y, 
 		group_read(e, e->bound[e->unit]);
 		group_forget(e, e->bound[e->unit]);
 	}
-	glTexSubImage2D(target, level, x, y, width, height, format, type, pixels);
+	GLsizei rows = rows_there("glTexSubImage2D", width, height, format, type, pixels);
+	if (rows > 0) {
+		glTexSubImage2D(target, level, x, y, width, rows, format, type, pixels);
+	}
 	EAGL_LEAVE(e, 0x9a0);
 }
 
@@ -5021,6 +5152,27 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	}
 	if (told < 40) {
 		(void)glGetError();             /* so that what is left behind is this call's own */
+	}
+	/*
+	 * V50: an ASTC 4x4 picture whose width is not a multiple of four goes to the GPU as the next
+	 * multiple of four. The bytes are the same (a row of blocks is (width + 3) / 4 blocks either
+	 * way), only the size said changes. Log 53 (2026-12-04, photo): the app snapshot shown the
+	 * first time Settings opens (1125 x 2436, 0x93b0) came out sheared, about one block to the left
+	 * for every row of blocks (as if read with one block too many a row): the driver's
+	 * handling of a partial last block is the suspect. 1128 instead of 1125 squeezes the picture
+	 * by a quarter of a percent across. s21-gl.args glastcalign=0 sends the width as it came.
+	 */
+	if (astc_align && (internal == 0x93b0 || internal == 0x93d0) && data != NULL && width > 0 && height > 0 &&
+	    ((width & 3) != 0 || (height & 3) != 0) &&
+	    (size_t)size == (size_t)((width + 3) / 4) * (size_t)((height + 3) / 4) * 16) {
+		static unsigned aligned;
+
+		if (aligned++ < 8) {
+			say("hakios-gl: V50 ASTC picture %d x %d given to the GPU as %d x %d (whole blocks), texture %u\n",
+			    width, height, (width + 3) & ~3, (height + 3) & ~3, e->bound[e->unit]);
+		}
+		width = (width + 3) & ~3;
+		height = (height + 3) & ~3;
 	}
 	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
 	/*
@@ -6112,6 +6264,8 @@ static void __attribute__((constructor)) install(void)
 		census_on = strstr(arguments, "glcensus=1") != NULL;
 		frame_lines = strstr(arguments, "glframes=1") != NULL;
 		swizzle_identity = strstr(arguments, "glswizzle=1") != NULL;
+		astc_align = strstr(arguments, "glastcalign=0") == NULL;
+		say("hakios-gl: V50 ASTC widths rounded up to whole blocks: %d\n", astc_align);
 		glerror_stop_frame = 600;
 		if ((argument = strstr(arguments, "s21glerr=")) != NULL) {
 			glerror_stop_frame = (unsigned)strtoul(argument + 9, NULL, 10);

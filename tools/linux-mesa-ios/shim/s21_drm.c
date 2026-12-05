@@ -72,11 +72,14 @@
 #define P_TEX2          0xbfe1ff9fULL
 #define P_TEX3          0x000010c6ULL
 
+#define S21_RUN_MAX     8                /* V52: BOs of up to 8 kernel pieces (120 MiB) can be CPU-mapped */
+
 struct s21_bo {
    bool used;
    uint32_t k[S21_MAX_CHUNKS];
    uint32_t nk;
    uint64_t va, size, cpu;
+   void *pc[S21_RUN_MAX];        /* V52: each piece's own CPU mapping when cpu is a stitched run */
    bool heap;
    uint64_t seq;
 };
@@ -268,7 +271,8 @@ stats_note(uint32_t kind, int e, uint32_t n, const uint64_t *out,
          *first = true;
       }
    }
-   if (!C.verbose && C.stats.submits >= 512 && C.stats.submits % 512 == 0)
+   /* V49: every 8192 submits (was 512: two lines about every 2 s, log 50) */
+   if (!C.verbose && C.stats.submits >= 512 && C.stats.submits % 8192 == 0)
       heartbeat = true;
    pthread_mutex_unlock(&C.lock);
    return heartbeat;
@@ -304,6 +308,27 @@ avg_u64(uint64_t sum, uint64_t n)
    return n != 0 ? sum / n : 0;
 }
 
+/*
+ * V50: refusals counted by reason and written with every stats line. Logs 53 and 54
+ * (2026-12-04): backboardd's GL calls failed with GL_OUT_OF_MEMORY (glTexImage2D and draws,
+ * 141 errors in log 54) at 330-520 MB of BOs, and none of the shim's first eight refusal
+ * lines reached the log: the kernel had dropped 116 user lines in the same burst. The counts
+ * say which limit it was even when every line about it was lost.
+ */
+static unsigned map_fail_n[4], map_fail_count, map_run_count;   /* V51: no BO, several pieces, too big, kernel map */
+static unsigned refusal_n[6];   /* too big, over the total, no VA hole, no slot, kernel no, bad handle */
+
+static unsigned
+refusal_kind(const char *why)
+{
+   static const char *const kinds[6] = { "too big", "over the total", "no GPU VA hole",
+                                         "no slot left", "the kernel said no", "bad kernel handle" };
+   for (unsigned i = 0; i < 6; i++)
+      if (strcmp(why, kinds[i]) == 0)
+         return i;
+   return 5;
+}
+
 static void
 log_stats(const struct s21_drm_stats *s)
 {
@@ -317,6 +342,16 @@ log_stats(const struct s21_drm_stats *s)
             (unsigned long long)s->drains, (unsigned long long)s->deferred,
             (unsigned long long)s->errors,
             (unsigned long long)s->hot_skipped);
+   s21_iokit_log(line);
+   snprintf(line, sizeof(line),
+            "S21DRM: V50 refusals: too big %u, over the total %u, no VA hole %u, no slot %u, kernel %u, "
+            "bad handle %u; now %llu MB of %llu, %u VA pieces",
+            refusal_n[0], refusal_n[1], refusal_n[2], refusal_n[3], refusal_n[4], refusal_n[5],
+            (unsigned long long)(C.total >> 20), (unsigned long long)(S21_TOTAL_MAX >> 20), C.nva);
+   s21_iokit_log(line);
+   snprintf(line, sizeof(line),
+            "S21DRM: V51 CPU maps failed: no BO %u, several pieces %u, bigger than the BO %u, kernel %u; V52 runs %u",
+            map_fail_n[0], map_fail_n[1], map_fail_n[2], map_fail_n[3], map_run_count);
    s21_iokit_log(line);
    if (s->timing_n == 0)
       return;
@@ -384,6 +419,7 @@ refused_locked(const char *what, const char *why, uint64_t size)
    char line[160];
    unsigned used = 0;
 
+   refusal_n[refusal_kind(why)]++;
    if (++count > 8 && count % 64 != 0)
       return;
    for (uint32_t i = 0; i < S21_MAX_BO; i++)
@@ -464,6 +500,35 @@ bo_find_locked(uint32_t handle)
    return &C.bo[handle - 1];
 }
 
+/* V52: the sizes of a BO's kernel pieces, as bo create made them */
+static void
+bo_piece_sizes(const struct s21_bo *b, uint64_t *sizes)
+{
+   for (uint32_t i = 0; i < b->nk && i < S21_RUN_MAX; i++) {
+      uint64_t left = b->size - (uint64_t)i * S21_CHUNK_MAX;
+      sizes[i] = left > S21_CHUNK_MAX ? S21_CHUNK_MAX : left;
+   }
+}
+
+/* V52: drop a BO's CPU mapping, one run or several pieces */
+static int
+bo_cpu_unmap_locked(struct s21_bo *b)
+{
+   int ret = 0;
+   if (b->cpu == 0)
+      return 0;
+   if (b->nk > 1) {
+      uint64_t sizes[S21_RUN_MAX];
+      bo_piece_sizes(b, sizes);
+      s21_iokit_unmap_run(b->k, sizes, b->nk, b->pc, (void *)(uintptr_t)b->cpu);
+   } else {
+      ret = s21_iokit_unmap(b->k[0], (void *)(uintptr_t)b->cpu) == 0 ? 0 : -EIO;
+   }
+   if (ret == 0)
+      b->cpu = 0;
+   return ret;
+}
+
 static void
 bo_destroy_locked(uint32_t handle)
 {
@@ -478,6 +543,8 @@ bo_destroy_locked(uint32_t handle)
                b->nk, b->heap, b->nk ? b->k[0] : 0);
       s21_iokit_log(line);
    }
+   if (b->nk > 1)
+      (void)bo_cpu_unmap_locked(b);   /* V52: a stitched run goes before its pieces do */
    for (uint32_t i = 0; i < b->nk; i++) {
       uint64_t in[1] = { b->k[i] }, out[1] = { 0 };
       uint32_t n = 1;
@@ -1554,6 +1621,40 @@ s21_drm_bo_map(int fd, size_t size, int prot, int flags, uint64_t offset)
       }
       if (b->cpu != 0)
          ret = (void *)(uintptr_t)b->cpu;
+   } else if (b && b->nk > 1 && b->nk <= S21_RUN_MAX && size <= b->size && !b->heap) {
+      /* V52 (log 56: 826 failed maps, every one a 0xf58000 BO in 2 pieces, a 1435 x 2480 or
+       * 1156 x 2480 RGBA texture): the pieces side by side in one CPU range */
+      if (b->cpu == 0) {
+         uint64_t sizes[S21_RUN_MAX];
+         bo_piece_sizes(b, sizes);
+         void *run = s21_iokit_map_run(b->k, sizes, b->nk, b->pc);
+         if (run != NULL) {
+            b->cpu = (uint64_t)(uintptr_t)run;
+            if (++map_run_count <= 4) {
+               char line[160];
+               snprintf(line, sizeof(line), "S21DRM: V52 BO %u of %llx bytes in %u pieces mapped as one run",
+                        handle, (unsigned long long)b->size, b->nk);
+               s21_iokit_log(line);
+            }
+         }
+      }
+      if (b->cpu != 0)
+         ret = (void *)(uintptr_t)b->cpu;
+   }
+   if (ret == MAP_FAILED) {
+      /* V51: Mesa turns a failed CPU map into GL_OUT_OF_MEMORY (log 55: 58 of them, while the
+       * V50 refusal counts stayed at zero). Say which way it failed. */
+      const char *why = b == NULL ? "no such BO" : b->nk != 1 ? "in several kernel pieces" :
+                        size > b->size ? "bigger than the BO" : "the kernel would not map it";
+      unsigned k = b == NULL ? 0 : b->nk != 1 ? 1 : size > b->size ? 2 : 3;
+      map_fail_n[k]++;
+      if (++map_fail_count <= 8 || map_fail_count % 64 == 0) {
+         char line[200];
+         snprintf(line, sizeof(line), "S21DRM: V51 CPU map %u failed: %s; handle %u, size %llx, BO %llx, %u pieces",
+                  map_fail_count, why, handle, (unsigned long long)size,
+                  (unsigned long long)(b ? b->size : 0), b ? b->nk : 0);
+         s21_iokit_log(line);
+      }
    }
    pthread_mutex_unlock(&C.lock);
    return ret;
@@ -1570,9 +1671,7 @@ s21_drm_bo_unmap(void *addr, size_t size)
    for (uint32_t i = 0; i < S21_MAX_BO; i++) {
       struct s21_bo *b = &C.bo[i];
       if (b->used && b->cpu == (uint64_t)(uintptr_t)addr) {
-         ret = s21_iokit_unmap(b->k[0], addr) == 0 ? 0 : -EIO;
-         if (ret == 0)
-            b->cpu = 0;
+         ret = bo_cpu_unmap_locked(b);
          break;
       }
    }

@@ -266,6 +266,26 @@ s21_iokit_unmap(uint32_t handle, void *addr)
    return 0;
 }
 
+void *
+s21_iokit_map_run(const uint32_t *handles, const uint64_t *sizes, unsigned n, void **pieces)
+{
+   (void)handles;
+   (void)sizes;
+   for (unsigned i = 0; i < n; i++)
+      pieces[i] = NULL;
+   return NULL;   /* the host model has no task to remap in */
+}
+
+void
+s21_iokit_unmap_run(const uint32_t *handles, const uint64_t *sizes, unsigned n, void **pieces, void *run)
+{
+   (void)handles;
+   (void)sizes;
+   (void)n;
+   (void)pieces;
+   (void)run;
+}
+
 void
 s21_iokit_log(const char *line)
 {
