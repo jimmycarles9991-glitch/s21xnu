@@ -1,0 +1,64 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -120,6 +120,26 @@
+ 	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
+ 	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+ 		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
+ 	}
++	/* 0212 linux-handoff: park logical CPU 3 (last A55; logical 0-3 are A55s,
++	 * patch 0138) for a sidecar Linux kernel when linuxpark=1 and a carveout
++	 * phys came from mkadt --linux-carveout-mib. Stock boots never enter. */
++	uint32_t lh_park_logical = 0xffffffffu;
++	uint64_t lh_carve = 0;
++	{
++		int lh_on = 0;
++
++		PE_parse_boot_argn("linuxpark", &lh_on, sizeof(lh_on));
++		PE_parse_boot_argn("linux_carveout", &lh_carve, sizeof(lh_carve));
++		if (lh_on && lh_carve != 0 && topology->num_cpus > 4) {
++			lh_park_logical = 3;
++			IOLog("SWEET CPU: linuxpark: parking cpu=%u mpidr=0x%x carveout=0x%llx\n",
++			    lh_park_logical, topology->cpus[lh_park_logical].phys_id, lh_carve);
++		}
++	}
+ 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
++		if (i == lh_park_logical) {
++			IOLog("SWEET CPU: cpu=%u left offline for linux-handoff\n", i);
++			continue;
++		}
+ 		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
+@@ -141,4 +161,33 @@
+ 		IOLog("SWEET CPU: cpu=%u mpidr=0x%x came alive; SGI1 OK\n",
+ 		    i, topology->cpus[i].phys_id);
+ 	}
++	/* 0212: CPU_ON the parked core into the carveout park stub. Entry must be
++	 * <4 GB on this ATF and context must be 0 (patch 0108), so reuse its lowmem
++	 * trampoline pattern; the stub self-locates the mailbox at +0x10000 and
++	 * publishes LH_MAGIC. Failure only logs: the 7-core boot continues. */
++	if (lh_park_logical != 0xffffffffu) {
++		volatile uint32_t *mb = (volatile uint32_t *)ml_io_map(
++		    (vm_offset_t)(lh_carve + 0x10000), 0x1000);
++		volatile uint32_t *t = (volatile uint32_t *)ml_io_map(
++		    (vm_offset_t)0x80300000ULL, 0x4000);
++		uint64_t stub_pa = lh_carve; /* LH_STUB_OFFSET */
++		int32_t lh_rc = -1;
++
++		if (mb != NULL) {
++			for (unsigned int w = 0; w < 0x400; w++)
++				mb[w] = 0;
++			__builtin_arm_dsb(DSB_SY);
++		}
++		if (t != NULL) {
++			t[0] = 0x58000050; /* ldr x16, #8 */
++			t[1] = 0xd61f0200; /* br x16 */
++			t[2] = (uint32_t)(stub_pa & 0xffffffffULL);
++			t[3] = (uint32_t)(stub_pa >> 32);
++			__builtin_arm_dsb(DSB_SY);
++			lh_rc = sweet_psci_cpu_on(topology->cpus[lh_park_logical].phys_id,
++			    (uint64_t)0x80300000ULL, 0);
++		}
++		IOLog("SWEET CPU: linuxpark: CPU_ON mpidr=0x%x stub=0x%llx rc=%d\n",
++		    topology->cpus[lh_park_logical].phys_id, stub_pa, lh_rc);
++	}
+ 	/* Publish exactly once, after every selected CPU has completed initCPU(). */

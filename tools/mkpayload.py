@@ -171,7 +171,8 @@ def brcmf_nvram(raw):
 
 
 def build(kernel_path, adt_path, cmdline, ramdisk_path=None, wifi_fw_path=None,
-          wifi_nvram_path=None, wifi_clm_path=None):
+          wifi_nvram_path=None, wifi_clm_path=None, park_stub_path=None,
+          linux_image_path=None, linux_dtb_path=None, carveout_phys=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -221,6 +222,36 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, wifi_fw_path=None,
         if len(cmdline.encode()) >= BOOT_LINE_LENGTH:
             raise ValueError('Wi-Fi payload boot arguments exceed the 607-byte command-line limit')
 
+    lh = None
+    if park_stub_path:
+        # linux-handoff (testing-linux-handoff branch): park stub at the carveout
+        # base, Linux Image at +0x200000, DTB right after it (page-aligned).
+        # Segment VAs are chosen so va-virt_base+PHYS_BASE lands exactly on the
+        # carveout phys addresses; the XNU shim loader copies by that formula.
+        if carveout_phys is None:
+            raise ValueError('--park-stub needs --carveout-phys (from mkadt --linux-carveout-mib)')
+        items = [('stub', park_stub_path, carveout_phys, None)]
+        if linux_image_path:
+            items.append(('image', linux_image_path, carveout_phys + 0x200000, None))
+        if linux_dtb_path:
+            if not linux_image_path:
+                raise ValueError('--linux-dtb needs --linux-image (DTB follows the Image)')
+            img_len = len(open(linux_image_path, 'rb').read())
+            dtb_pa = carveout_phys + 0x200000 + ((img_len + PAGE - 1) & ~(PAGE - 1))
+            items.append(('dtb', linux_dtb_path, dtb_pa, None))
+        lh = {}
+        for name, path, pa, _ in items:
+            data = open(path, 'rb').read()
+            size = (len(data) + PAGE - 1) & ~(PAGE - 1)
+            va = virt_base + (pa - PHYS_BASE)
+            pieces.append((va, size, data))
+            lh[name] = (pa, len(data))
+        if linux_image_path:
+            extra = f' linux_entry=0x{carveout_phys + 0x200000:x}'
+            if linux_dtb_path:
+                extra += f' linux_dtb=0x{lh["dtb"][0]:x}'
+            cmdline = (cmdline + extra).strip()
+
     hdr_size = SEG_TABLE + 32 * len(pieces)
     out = bytearray(hdr_size)
     seg_table = []
@@ -244,7 +275,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, wifi_fw_path=None,
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
-                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, wifi=wifi, size=len(out),
+                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, wifi=wifi,
+                linux_handoff=lh, size=len(out),
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -257,9 +289,14 @@ if __name__ == '__main__':
     ap.add_argument('--wifi-firmware', help='BCM4375 bcmdhd_sta.bin_b1')
     ap.add_argument('--wifi-nvram', help='BCM4375 nvram.txt_1rh_es43_b1 or nvram.txt_CS01_semco_b1')
     ap.add_argument('--wifi-clm', help='BCM4375 bcmdhd_clm.blob')
+    ap.add_argument('--park-stub', help='linux-handoff park stub binary (at carveout base)')
+    ap.add_argument('--linux-image', help='linux-handoff payload arm64 Image (at carveout+0x200000)')
+    ap.add_argument('--linux-dtb', help='linux-handoff payload DTB (after the Image)')
+    ap.add_argument('--carveout-phys', type=lambda x: int(x, 0), help='linux-handoff carveout phys (mkadt --linux-carveout-mib)')
     a = ap.parse_args()
     blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk,
-                       a.wifi_firmware, a.wifi_nvram, a.wifi_clm)
+                       a.wifi_firmware, a.wifi_nvram, a.wifi_clm,
+                       a.park_stub, a.linux_image, a.linux_dtb, a.carveout_phys)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
@@ -269,3 +306,6 @@ if __name__ == '__main__':
     if info['wifi']:
         for name, (pa, size) in info['wifi'].items():
             print(f'  wifi_{name}: pa={pa:#x} size={size:#x}')
+    if info.get('linux_handoff'):
+        for name, (pa, size) in info['linux_handoff'].items():
+            print(f'  lh_{name}: pa={pa:#x} size={size:#x}')

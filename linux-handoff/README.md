@@ -33,11 +33,14 @@ pixels in shared surfaces, never scan out.
 
 ## Phases
 
-1. **Parked core heartbeats (this branch).** XNU hunk (draft below) CPU_ONs
-   the topmost A55 (MPIDR-leaf order from `ml_get_topology_info`) into
-   `park_stub.S` with context = mailbox phys. Success criterion: heartbeat
-   counter in the mailbox advances while XNU boots with 7 cores, indefinitely.
-   No Linux yet — proves PSCI-into-carveout + memory exclusion is safe.
+1. **Parked core heartbeats (this branch).** XNU patch 0212 CPU_ONs logical
+   CPU 3 (last A55) into `park_stub.S` via the 0108 lowmem trampoline
+   (carveout phys is >4 GB; entries that worked were <4 GB). PSCI context
+   MUST be 0 on this ATF (0108), so the stub self-locates the mailbox
+   PC-relative at +0x10000 and publishes `LH_MAGIC`. Success criterion:
+   magic + heartbeat counter advance in the mailbox while XNU boots with
+   7 cores, indefinitely. No Linux yet — proves PSCI-into-carveout +
+   memory exclusion is safe.
 2. **Tiny Linux boots on the parked core.** Stripped kernel from
    `/home/tom/s21` (`payload.config` fragment here): 1 CPU, memory = carveout
    only, PCIe host + brcmfmac, mini initramfs. DTB trimmed to that CPU + the
@@ -57,19 +60,16 @@ pixels in shared surfaces, never scan out.
 
 ## XNU-side hunk (phase 1, to write as patch 0212 on this branch)
 
-In `SweetCPU::startAll` (patch 0065 lineage): if boot-arg `linuxpark=1` and
-`linux_carveout=` present, skip the highest A55 in `startAll`'s CPU_ON loop
-(`cpus=7` already excludes it from IOCPU registration — verify the topology
-count vs `cpus=` clamp interplay in 0078) and instead:
-
-```cpp
-sweet_psci_cpu_on(parked_mpidr, carveout_phys + LH_STUB_OFFSET,
-                  carveout_phys + LH_MAILBOX_OFF);
-```
-
-then soft-reset the mailbox magic, and log heartbeat progression from the
-existing periodic stats tick. Guard: only when `cpus=` < topology count, so
-stock boots cannot regress.
+Implemented as `xnu/patches/0212-s21-linux-handoff-park.patch`: in
+`SweetCPU::startAll` (0065 lineage — note the loop currently starts *every*
+topology CPU; the `cpus=` boot-arg is parsed/logged but not applied), if
+boot-args `linuxpark=1` and `linux_carveout=<phys>` are present: skip
+`processor_start` for logical CPU 3 (last A55; logical 0-3 are A55s per
+0138), zero the 4 KiB mailbox page, write the 0108 trampoline at
+0x80300000 pointing at `carveout+LH_STUB_OFFSET`, and
+`sweet_psci_cpu_on(phys_id[3], trampoline_pa, 0)`. Any failure logs and
+boots on 7 cores — parking must never panic the boot. Stock boots (no
+`linuxpark`) are byte-identical in behaviour.
 
 ## Risks / open questions
 
