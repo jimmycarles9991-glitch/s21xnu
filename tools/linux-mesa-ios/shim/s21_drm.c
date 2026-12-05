@@ -85,10 +85,30 @@ struct s21_bo {
    uint64_t seq;
 };
 
-struct s21_sync {
-   bool used, signaled;
+/* Syncobj state is heap-shared: TRANSFER aliases the same state instead of
+ * copying it, matching real DRM object semantics (ExportSyncFile/FDToHandle
+ * give another reference to the same object). Mesa's fence_create snapshots
+ * ctx->syncobj via TRANSFER; with a copy, a fence created while a submit on
+ * another thread is still in flight never observes that submit's signal and
+ * its wait polls forever - the frozen-UI wedge after minutes of framing. */
+struct s21_sync_state {
+   bool signaled;
    uint64_t point;
+   unsigned refs;
 };
+
+struct s21_sync {
+   bool used;
+   struct s21_sync_state *st;
+};
+
+static void
+sync_release_locked(struct s21_sync *slot)
+{
+   if (slot->st != NULL && --slot->st->refs == 0)
+      free(slot->st);
+   memset(slot, 0, sizeof(*slot));
+}
 
 /* V30: the V29 log path issued one IOKit call for every hot DRM line. The
  * observed boot had 96,104 per-BO lines alone, so logging is now opt-in and
@@ -568,10 +588,11 @@ bo_destroy_locked(uint32_t handle)
 static void
 sync_signal_locked(uint32_t handle)
 {
-   if (handle == 0 || handle > S21_MAX_BO || !C.sync[handle - 1].used)
+   if (handle == 0 || handle > S21_MAX_BO || !C.sync[handle - 1].used ||
+       C.sync[handle - 1].st == NULL)
       return;
-   C.sync[handle - 1].signaled = true;
-   C.sync[handle - 1].point++;
+   C.sync[handle - 1].st->signaled = true;
+   C.sync[handle - 1].st->point++;
 }
 
 /* Send one job chain with the V22 selective-flush path, falling back to the
@@ -1450,9 +1471,12 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
       uint32_t h = 0;
       for (uint32_t i = 0; i < S21_MAX_BO; i++) {
          if (!C.sync[i].used) {
-            memset(&C.sync[i], 0, sizeof(C.sync[i]));
+            C.sync[i].st = calloc(1, sizeof(*C.sync[i].st));
+            if (C.sync[i].st == NULL)
+               break;
+            C.sync[i].st->refs = 1;
             C.sync[i].used = true;
-            C.sync[i].signaled = (c->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0;
+            C.sync[i].st->signaled = (c->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0;
             h = i + 1;
             break;
          }
@@ -1471,7 +1495,7 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
          pthread_mutex_unlock(&C.lock);
          return -EINVAL;
       }
-      memset(&C.sync[d->handle - 1], 0, sizeof(C.sync[0]));
+      sync_release_locked(&C.sync[d->handle - 1]);
       pthread_mutex_unlock(&C.lock);
       return 0;
    }
@@ -1510,9 +1534,10 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
          unsigned first = n;
          pthread_mutex_lock(&C.lock);
          for (unsigned i = 0; i < n; i++) {
-            bool signaled = h[i] != 0 && h[i] <= S21_MAX_BO &&
-                            C.sync[h[i] - 1].used && C.sync[h[i] - 1].signaled &&
-                            (points == NULL || C.sync[h[i] - 1].point >= points[i]);
+         bool signaled = h[i] != 0 && h[i] <= S21_MAX_BO &&
+                         C.sync[h[i] - 1].used && C.sync[h[i] - 1].st != NULL &&
+                         C.sync[h[i] - 1].st->signaled &&
+                         (points == NULL || C.sync[h[i] - 1].st->point >= points[i]);
             if (signaled && first == n)
                first = i;
          }
@@ -1536,10 +1561,10 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
       pthread_mutex_lock(&C.lock);
       for (uint32_t i = 0; i < a->count_handles; i++) {
          uint32_t h = handles[i];
-         if (h && h <= S21_MAX_BO && C.sync[h - 1].used) {
-            C.sync[h - 1].signaled = request == DRM_IOCTL_SYNCOBJ_SIGNAL;
+         if (h && h <= S21_MAX_BO && C.sync[h - 1].used && C.sync[h - 1].st != NULL) {
+            C.sync[h - 1].st->signaled = request == DRM_IOCTL_SYNCOBJ_SIGNAL;
             if (request == DRM_IOCTL_SYNCOBJ_SIGNAL)
-               C.sync[h - 1].point++;
+               C.sync[h - 1].st->point++;
          }
       }
       pthread_mutex_unlock(&C.lock);
@@ -1553,8 +1578,12 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
       if (t->src_handle && t->src_handle <= S21_MAX_BO &&
           t->dst_handle && t->dst_handle <= S21_MAX_BO &&
           C.sync[t->src_handle - 1].used && C.sync[t->dst_handle - 1].used) {
-         C.sync[t->dst_handle - 1].signaled = C.sync[t->src_handle - 1].signaled;
-         C.sync[t->dst_handle - 1].point = C.sync[t->src_handle - 1].point;
+         if (t->dst_handle != t->src_handle) {
+            sync_release_locked(&C.sync[t->dst_handle - 1]);
+            C.sync[t->dst_handle - 1].st = C.sync[t->src_handle - 1].st;
+            C.sync[t->dst_handle - 1].st->refs++;
+            C.sync[t->dst_handle - 1].used = true;
+         }
          e = 0;
       }
       pthread_mutex_unlock(&C.lock);
