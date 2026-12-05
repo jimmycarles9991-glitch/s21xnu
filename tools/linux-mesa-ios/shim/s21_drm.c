@@ -12,6 +12,7 @@
  * job. We therefore still use cached CPU mappings (s21_iokit_map) and never
  * assume the Mali-G78 is coherent, without flushing hundreds of unrelated BOs.
  */
+#define _DEFAULT_SOURCE 1   /* usleep() in the syncobj wait loop (glibc -std=c11) */
 #include "s21_iokit.h"
 #include "s21_drm.h"
 
@@ -1214,24 +1215,42 @@ panfrost_submit_ioctl(struct drm_panfrost_submit *s)
                return 0;
             }
             /* Nonzero job status means the GPU already saw the work. Only a
-             * rejected selector is safe to replay as two separate submits. */
-            if (!transport_failed)
+             * rejected selector is safe to replay as two separate submits.
+             * Still complete Mesa's fence: returning without signalling
+             * leaves its wait polling forever (frozen UI after a fault). */
+            if (!transport_failed) {
+               pthread_mutex_lock(&C.lock);
+               sync_signal_locked(s->out_sync);
+               pthread_mutex_unlock(&C.lock);
                return e;
+            }
          }
          if (p.slot != slot || p.jc != s->jc) {
             e = send_list_submit(p.slot, p.jc, p.nva, p.va);
-            if (e)
+            if (e) {
+               pthread_mutex_lock(&C.lock);
+               sync_signal_locked(s->out_sync);
+               pthread_mutex_unlock(&C.lock);
                return e;
+            }
          }
       }
    }
 
    e = drain_pending();
-   if (e)
+   if (e) {
+      pthread_mutex_lock(&C.lock);
+      sync_signal_locked(s->out_sync);
+      pthread_mutex_unlock(&C.lock);
       return e;
+   }
    e = send_list_submit(slot, s->jc, nread, list);
-   if (e)
+   if (e) {
+      pthread_mutex_lock(&C.lock);
+      sync_signal_locked(s->out_sync);
+      pthread_mutex_unlock(&C.lock);
       return e;
+   }
    pthread_mutex_lock(&C.lock);
    sync_signal_locked(s->out_sync);
    pthread_mutex_unlock(&C.lock);
@@ -1478,22 +1497,35 @@ drmIoctlImpl(int fd, unsigned long request, void *arg)
       if (n == 0 || n > S21_MAX_BO || h == NULL || (points == NULL && n > 0 && request == DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT))
          return -EINVAL;
 
-      pthread_mutex_lock(&C.lock);
-      unsigned first = n;
-      for (unsigned i = 0; i < n; i++) {
-         bool signaled = h[i] != 0 && h[i] <= S21_MAX_BO &&
-                         C.sync[h[i] - 1].used && C.sync[h[i] - 1].signaled &&
-                         (points == NULL || C.sync[h[i] - 1].point >= points[i]);
-         if (signaled && first == n)
-            first = i;
+      /* Block (polling at 1 ms) until signalled or the caller's timeout
+       * expires; timeout_nsec == 0 is a single non-blocking poll, < 0 waits
+       * in 30 s slices (Mesa re-ioctls). The old single poll made Mesa spin
+       * in userspace whenever a fence completed after its first check. */
+      int64_t timeout_ns = request == DRM_IOCTL_SYNCOBJ_WAIT
+          ? ((struct drm_syncobj_wait *)arg)->timeout_nsec
+          : ((struct drm_syncobj_timeline_wait *)arg)->timeout_nsec;
+      long maxpoll = timeout_ns == 0 ? 1
+          : timeout_ns > 0 ? (long)(timeout_ns / 1000000LL) + 1 : 30000L;
+      for (long poll = 0; ; poll++) {
+         unsigned first = n;
+         pthread_mutex_lock(&C.lock);
+         for (unsigned i = 0; i < n; i++) {
+            bool signaled = h[i] != 0 && h[i] <= S21_MAX_BO &&
+                            C.sync[h[i] - 1].used && C.sync[h[i] - 1].signaled &&
+                            (points == NULL || C.sync[h[i] - 1].point >= points[i]);
+            if (signaled && first == n)
+               first = i;
+         }
+         pthread_mutex_unlock(&C.lock);
+         if (first != n) {
+            if (first_out != NULL)
+               *first_out = first;
+            return 0;
+         }
+         if (poll + 1 >= maxpoll)
+            return -ETIMEDOUT;
+         usleep(1000);
       }
-      pthread_mutex_unlock(&C.lock);
-
-      if (first == n)
-         return -ETIMEDOUT;
-      if (first_out != NULL)
-         *first_out = first;
-      return 0;
    }
 
    if (request == DRM_IOCTL_SYNCOBJ_RESET || request == DRM_IOCTL_SYNCOBJ_SIGNAL) {
