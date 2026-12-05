@@ -1,8 +1,34 @@
 # iOS on Galaxy S21 (sweet) — Mesa/Panfrost GPU handoff
 
-Updated 2026-12-03. Keep this file short: it is the active handoff for the next agent.
+Updated 2026-12-05. Keep this file short: it is the active handoff for the next agent.
+
+- Active handoff (2026-12-05): full audit of `rguisantos/s21xnu` `claude/p3s-next` @ `7df36e5` complete; six source commits on `testing-mesa-port` (not pushed): `01a3c62` mkpayload NVRAM alignment + test; `b980789` finished the Dec-4 uncommitted batch (EAGL V41–V47 + `ca_hooks.c`, shim V48, XNU 0169/0172/0182/0196, 0142 doorbell-hunk fix, 0171 truncated-hunk fix); `da6159d` EAGL/shim V49–V53; `75b016e` 0197 libs21ci folded into 0145; `d7f18cb` 0198 crash-keep in 0111+0126; `bfd4d13` 0170+0199 wifi log uptime/thinning in 0142. Local checks PASS (host test, `clang -fsyntax-only` on eagl/gl_s21/ca_hooks/ci_guard with stub headers, `bash -n`, patch context + hunk-count validation, NVRAM unit test). **No CI, image, swap or boot yet** — next is one approved XNU CI + linux-mesa-ios CI (artifact gains `libs21ci.dylib`, 9 files), image install scripts must add it to `/usr/bin`, then a user-run combined boot. See "p3s-next audit and port (2026-12-05)" below for the ported/skipped lists with reasons. Root GPU perf blocker unchanged: `mali_busy_abs` not incrementing (`gpu busy=0`, g3d at 130 MHz).
 
 - Active handoff (2026-12-03): ported fork's eagl.c V34-V40 bug fixes/diagnostics to `testing-mesa-port` (commit 13c39c6, pushed to origin/testing-mesa-port). Changes: empty-texture draw suppression + lost-binding rebind (V34), texture name event history (V35), quarantine deleted textures instead of immediate delete (V36), program-last-texture / name-program owner tracking (V37), install() constructor guard in build-ios-mesa.sh + 8-arg -texImageIOSurface: override (V38), install() constructor attribute placement fix (V39), indices_missing NULL-indices guard + install_report at frame 600 + fill_refused logging (V40). No Mesa perf optimizations found in the fork (shim, patch_mesa_*.py, gl_s21.c, shadergen all identical); the fork is p3s bring-up focused, not S21 Mali-G78 perf. These are correctness fixes, not speed wins. Root GPU perf blocker remains: gpu busy=0 in both sniffer logs -> g3d stuck at 130 MHz (rung 0) since mali_busy_abs isn't incrementing; investigate why sweet_mali_submit/mali_submit_wait doesn't update the counter, or try sweetgovboost=1 boot-arg as workaround.
+
+## p3s-next audit and port (2026-12-05)
+
+Compared live `rguisantos/s21xnu:claude/p3s-next` @ `7df36e5` (fetched by SHA; local `p3s/claude/p3s-next` ref was stale at `452e386`) against `testing-mesa-port` HEAD `b6f8a99` plus the uncommitted Dec-4 work. Sweet's `eagl.c`/`s21_drm.c`/`s21_iokit.*`/`gl_s21.c` were byte-identical to p3s@452, so V49–V53 applied as path-limited cherry-picks and now match the live tip.
+
+Ported (commits on `testing-mesa-port`, not pushed, no CI/boot):
+
+- `01a3c62` mkpayload `brcmf_nvram`: double-NUL terminator + 4-byte alignment + overflow check (p3s `0bab191`); sweet's old padding left the body at 3 mod 4 so the length token never matched (proven by new `tools/test_mkpayload_nvram.py`, failed 5/5 before, passes now). The Dec-4 dead `add_fw_to_adt`/`/sweet-fw` code was dropped: no caller, kernel does not read it, firmware is already embedded in XNU (`c071bd0`).
+- `b980789` (finished Dec-4 batch): EAGL V41–V47 + `ca_hooks.c` (V46, S7 port MIT — same iPhone10,3 20H392 root, so the old "do not copy ca_hooks.c" rule is retired; NOTICE.md updated): no-program draws learn their CA function/numbers (vibrancy/blur/colour-matrix), empty-texture watches, quarantine, `/usr/bin/s21-gl.args`. Shim V48 (1024 slots, refusal logs). XNU 0169 RTC calendar (`sweetrtc=0` off; malinop still guards forward-only, so no conflict), 0172 scaler `w30r`, 0182 stale-FG-temp cap relief with 0191 folded in (`sweetfgstale=` polls), 0196 BO refusals logged + 1024 handles/1 GiB (handle table heap-allocated). Also fixed: 0142 doorbell/mbox hunks (plain `bsd/` paths for `patch -p0`; mbox counts were 8/10, body is 5/7) and 0171's truncated final hunk (missing last context line; would not apply).
+- `da6159d` V49–V53: periodic-line thinning (128 KiB ring ~80 s), ASTC whole-block sizes (`glastcalign=0`), refusal counts by reason, failed-CPU-map counts + `glTexImage2D` size log, multi-piece BO CPU mapping (V52, incl. `vm_allocate` wrappers), big-upload mapped-rows check (V53).
+- `75b016e` 0197 libs21ci: `ciguard/` verbatim + build block; kernel hook folded into 0145 `s21_eagl.c` (`.app/`/`.appex/` → `/usr/bin/libs21ci.dylib` if present, `s21ci=0` off; sweet keeps `MAX_LAUNCHES=2`). Fixes SpringBoard pc-0 in `CI::GLContext::init` (Bold Text/CoreUI). **Image scripts must install `libs21ci.dylib` or it is a no-op.**
+- `d7f18cb` 0198: `crash:` lines get their own 16 KiB keep buffer replayed last (0111); first 3 crashes per name get backtraces (0126); `fb scaler open by` thinned (0111).
+- `bfd4d13` 0170+0199 in 0142: wifi lines carry uptime stamps; repeats after line 150 logged every 64th with `(xN)`.
+
+Skipped, with reasons:
+
+- 0173/0174/0177 (driverkitd root-busy/memlimit, IONetworkStack): already covered sweet-side by 0149 (kernel calls `iokitDaemonLaunched()` itself and publishes IONetworkStack; applying 0177 would duplicate the class). Gap: the stand-in only runs via the s21usb path.
+- 0176/0193 GPU drop into root: p3s delivery (userdata-tail pack + `sweet_ufs_read_tail`, which sweet lacks); sweet ships full images. `/usr/bin/s21-gl.args` is baked by image scripts instead.
+- 0187/0188 GPADC battery thermistor + thermal steps: sweet's 0123 has no GPADC code; the battery channel is unverified on S21+ (p3s's own ch5 read out-of-table). Needs an on-device ACPM channel scan first; 0182 already removes the stale-FG cap.
+- 0189/0190 band probe, 0192/0194/0195 scanout probes/contiguity: diagnostics for p3s DECON/DPP direct scanout; sweet has no DPP consumer (panel fed by copy, 0184 TE gate already in).
+- 0201–0209: p3s Ultra 1440×3200 DPU scaling/brightness/second framebuffer. Sweet panel path is its own (0061/0143–0145/0172/0184); not transplantable blind.
+- 0151 digitizer z/yTilt passthrough: stock-file context unverifiable here, negligible benefit for touch-unlock. 0156 sampler→pmsg: 0049 IOKit trace + 0054 sampler already cover it. 0178/0179/0180/0200: already in via 0146/0147/0111+0112/0200. BCM4389 wifi (0149–0168 p3s): sweet is BCM4375; protocol fixes 0164/0168 already ported.
+
+Next: push + approved XNU CI and linux-mesa-ios CI; add `libs21ci.dylib` (9th artifact) to image scripts; one combined user boot. Kill switches: `sweetrtc=0`, `s21ci=0`, `sweetfgstale=0`, `glastcalign=0`, `glkeep=0`, `s21eagl=0`.
 
 ## Goal and proof bar
 
