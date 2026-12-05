@@ -33,7 +33,8 @@ hs = literal_once(
     hs,
     "int sweet_hfs_link_sanitize_enabled(void);\n",
     "int sweet_hfs_link_sanitize_enabled(void);\n"
-    "int sweet_hfs_free_node_enabled(void);\n",
+    "int sweet_hfs_free_node_enabled(void);\n"
+    "int sweet_hfs_free_node_note(void);\n",
 )
 
 es = endian.read_text()
