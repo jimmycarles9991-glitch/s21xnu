@@ -81,6 +81,7 @@ struct s21_bo {
    uint64_t va, size, cpu;
    void *pc[S21_RUN_MAX];        /* V52: each piece's own CPU mapping when cpu is a stitched run */
    bool heap;
+   bool borrowed_cpu;
    uint64_t seq;
 };
 
@@ -515,7 +516,7 @@ static int
 bo_cpu_unmap_locked(struct s21_bo *b)
 {
    int ret = 0;
-   if (b->cpu == 0)
+   if (b->cpu == 0 || b->borrowed_cpu)
       return 0;
    if (b->nk > 1) {
       uint64_t sizes[S21_RUN_MAX];
@@ -550,7 +551,7 @@ bo_destroy_locked(uint32_t handle)
       uint32_t n = 1;
       (void)s21_iokit_scalar(S21_DESTROY_BO, in, 1, out, &n);
    }
-   if (b->cpu)
+   if (b->cpu && !b->borrowed_cpu)
       (void)s21_iokit_unmap(b->k[0], (void *)(uintptr_t)b->cpu);
    if (b->size)
       C.total -= b->size;
@@ -1739,6 +1740,7 @@ s21_drm_import_user(uint64_t uva, uint64_t len, uint32_t *handle, uint64_t *gpu_
    b->k[0] = (uint32_t)out[0];
    b->va = va;
    b->size = len;
+   b->borrowed_cpu = true;
    b->cpu = uva;   /* CPU memory belongs to the caller */
    C.total += len;
    if (handle)

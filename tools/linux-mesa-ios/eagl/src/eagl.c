@@ -734,6 +734,24 @@ image_forget(struct eagl *e, GLuint texture)
  * the old behaviour for an A/B boot. */
 enum wrapped_order { WRAPPED_ABGR, WRAPPED_BGRA, WRAPPED_RGBA };
 
+/* A black coverage mask has an all-zero color triplet. The endpoint
+ * heuristic otherwise mistakes that constant zero for an alpha channel.
+ * Check every visible pixel so sparse colors and row padding cannot vote. */
+static bool
+first_byte_mask(const uint8_t *base, size_t width, size_t height, size_t row)
+{
+	bool coverage = false;
+	for (size_t y = 0; y < height; y++) {
+		const uint8_t *p = base + y * row;
+		for (size_t x = 0; x < width; x++, p += 4) {
+			if (p[1] || p[2] || p[3])
+				return false;
+			coverage |= p[0] != 0;
+		}
+	}
+	return coverage;
+}
+
 static enum wrapped_order
 wrapped_order_of(IOSurfaceRef surface, bool target)
 {
@@ -791,6 +809,14 @@ wrapped_order_of(IOSurfaceRef surface, bool target)
 		}
 	}
 	enum wrapped_order order = last_alpha > first_alpha ? WRAPPED_BGRA : WRAPPED_ABGR;
+	if (order == WRAPPED_BGRA && target && width <= 256 && height <= 256 &&
+	    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == 0) {
+		const uint8_t *locked = IOSurfaceGetBaseAddress(surface);
+		if (locked && first_byte_mask(locked, width, height, row))
+			order = WRAPPED_ABGR;
+		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+	}
+
 
 	if (told++ < 128) {
 		say("hakios-gl: wrapped surface %u (%zux%zu, %s) byte order: %s (%zu/%zu samples have opacity first, %zu last)\n",

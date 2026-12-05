@@ -261,8 +261,9 @@ s21_iokit_map(uint32_t handle, size_t size)
 int
 s21_iokit_unmap(uint32_t handle, void *addr)
 {
-   (void)handle;
-   (void)addr;
+   if (handle && handle <= HOST_MAX_BOS && H.bo[handle - 1].used &&
+       !H.bo[handle - 1].own_cpu && H.bo[handle - 1].cpu == addr)
+      return -EINVAL;  /* client memory was never mapped through IOKit */
    return 0;
 }
 

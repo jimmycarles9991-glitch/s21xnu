@@ -287,6 +287,10 @@ test_import_user(int fd)
    assert(ie == 0);
    assert(h != 0 && va != 0);
    assert(s21_host_live_bos() == 1);
+   for (unsigned i = 0; i < 2; i++) {
+      assert(s21_drm_bo_map(fd, 4096, 0, 0, (uint64_t)h << 32) == mem);
+      assert(s21_drm_bo_unmap(mem, 4096) == 0);
+   }
    assert(drmCloseBufferHandle(fd, h) == 0);
    assert(s21_host_live_bos() == 0);
    free(mem);

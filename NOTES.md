@@ -877,3 +877,15 @@ No channel interpretation or rendering behavior was deliberately changed. Host s
 source channel counts with row padding, zero and positive texture alpha, framebuffer restoration,
 white glyph, zero delta, incompatible pack buffer, readback error and oversized region.
 An actual phone log is needed to identify the fault.
+
+**Call glyph and EGLImage teardown.** Log 68 showed 3268 nonzero first bytes in
+a 90x90 black glyph and no other nonzero channels, with zero upload and texture
+alpha. Classify small attached four-byte format-zero masks using full pixel
+coverage before selecting BGRA. Log 67 recorded two backboardd aborts with
+identical return offsets. Subtracting four from the arm64 return addresses
+identifies eglDestroyImage -> panfrost_resource_destroy -> panfrost_bo_unreference,
+whose cold block logs "munmap failed: %s" before aborting. Imported client CPU
+addresses had been sent to the IOKit unmap path despite belonging to IOSurface.
+Keep those addresses until handle destruction, including across map/unmap cycles.
+Validate dialer pixels, wallpaper picker stability and Metal output on device.
+Boot logo visibility remains open; first framebuffer words do not sample the center.
