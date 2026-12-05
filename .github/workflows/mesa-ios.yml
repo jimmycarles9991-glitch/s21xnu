@@ -12,7 +12,7 @@ on:
         required: false
         default: "0"
   push:
-    branches: [claude/p3s-ufs-mapped-writes]
+    branches: [claude/p3s-ufs-mapped-writes, codex/ci-eagl-call-glyph]
     paths:
       - tools/linux-mesa-ios/**
       - .github/workflows/mesa-ios.yml
@@ -36,7 +36,7 @@ jobs:
 
       - name: Mesa 26.2.4 Panfrost, libs21drm, libs21eagl
         env:
-          AIR_INPUT: ${{ github.event.inputs.air || '0' }}
+          AIR_INPUT: ${{ github.event.inputs.air || (github.ref_name == 'codex/ci-eagl-call-glyph' && '1') || '0' }}
         run: |
           set -euo pipefail
           OUT_DIR="$GITHUB_WORKSPACE/out/mesa-ios" \
