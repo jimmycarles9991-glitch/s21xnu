@@ -6,6 +6,11 @@ name: mesa-ios (p3s)
 
 on:
   workflow_dispatch:
+    inputs:
+      air:
+        description: "Also build libredwoodair (Jesvi-iOS's AIR frontend, Metal shaders), never fatal"
+        required: false
+        default: "0"
   push:
     branches: [claude/p3s-ufs-mapped-writes]
     paths:
@@ -30,10 +35,13 @@ jobs:
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
 
       - name: Mesa 26.2.4 Panfrost, libs21drm, libs21eagl
+        env:
+          AIR_INPUT: ${{ github.event.inputs.air || '0' }}
         run: |
           set -euo pipefail
           OUT_DIR="$GITHUB_WORKSPACE/out/mesa-ios" \
           WORK_DIR="$RUNNER_TEMP/s21-ios-mesa" \
+          S21_AIR="$AIR_INPUT" \
             bash tools/linux-mesa-ios/build-ios-mesa.sh
 
       - name: Check the artifacts (Mach-O arm64) and list their hashes

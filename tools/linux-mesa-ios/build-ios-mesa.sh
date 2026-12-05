@@ -60,6 +60,22 @@ mkdir -p "$MESA"
 tar xf "$TARBALL" -C "$MESA" --strip-components=1
 python3 "$HERE/patch_mesa_ios.py" "$MESA"
 python3 "$HERE/patch_mesa_g78.py" "$MESA"
+# S21_AIR=1: Jesvi-iOS's AIR frontend (Metal shaders -> NIR) and libredwoodair, built after
+# everything else and never fatal while it is being ported to Mesa 26.2 (air/NOTICE.md).
+if [[ "${S21_AIR:-0}" == 1 ]]; then
+   rm -rf "$MESA/src/compiler/air"
+   mkdir -p "$MESA/src/compiler/air"
+   cp "$HERE"/air/*.c "$HERE"/air/*.h "$HERE"/air/meson.build "$MESA/src/compiler/air/"
+   python3 - "$MESA" <<'PY'
+import sys
+m = sys.argv[1] + "/src/compiler/meson.build"
+s = open(m).read()
+assert "subdir('spirv')\n" in s, "no subdir('spirv') in src/compiler/meson.build"
+s = s.replace("subdir('spirv')\n", "subdir('spirv')\nsubdir('air')\n", 1)
+open(m, "w").write(s)
+PY
+   cat "$HERE/air/panfrost-s21.meson" >> "$MESA/src/gallium/drivers/panfrost/meson.build"
+fi
 
 # Host-model test must pass before an iOS build is attempted.
 CC=${CC:-cc} MESA_DIR="$MESA" "$HERE/shim/build-host-test.sh"
@@ -246,6 +262,25 @@ xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
    -L"$OUT_DIR" -lEGL -lGLESv2 -ls21drm -Wl,-rpath,@executable_path \
    "$HERE/test/s21_gpu_test.c" -o "$OUT_DIR/s21-gpu-test"
 codesign -f -s - "$OUT_DIR/s21-gpu-test"
+
+if [[ "${S21_AIR:-0}" == 1 ]]; then
+   set +e
+   ninja -C "$BUILD" -k 0 src/gallium/drivers/panfrost/libredwoodair.dylib > "$WORK_DIR/air-ninja.log" 2>&1
+   air_rc=$?
+   set -e
+   echo "::group::libredwoodair (S21_AIR=1): ninja exit $air_rc, errors"
+   grep -E "error:|FAILED:|undefined symbol|Undefined symbols" "$WORK_DIR/air-ninja.log" | head -200 || true
+   echo "::endgroup::"
+   grep -c "error:" "$WORK_DIR/air-ninja.log" | sed 's/^/libredwoodair errors: /' || true
+   cp "$WORK_DIR/air-ninja.log" "$OUT_DIR/air-ninja.log.txt"
+   if [[ $air_rc == 0 ]]; then
+      cp "$BUILD/src/gallium/drivers/panfrost/libredwoodair.dylib" "$OUT_DIR/"
+      install_name_fix "$OUT_DIR/libredwoodair.dylib"
+      install_name_tool -add_rpath /usr/bin "$OUT_DIR/libredwoodair.dylib"
+      codesign -f -s - "$OUT_DIR/libredwoodair.dylib"
+      nm -gU "$OUT_DIR/libredwoodair.dylib" | grep -c " _rwa_" | sed 's/^/libredwoodair rwa_* functions: /'
+   fi
+fi
 
 echo "iOS Mesa artifacts in $OUT_DIR:"
 ls -lh "$OUT_DIR"
