@@ -143,7 +143,7 @@ EOF_REDWOOD_EPOCH
 patch -p0 <<'EOF_REDWOOD_W5_DIAG2'
 --- bsd/dev/redwood_bcm4375.c
 +++ bsd/dev/redwood_bcm4375.c
-@@ -1545,4 +1545,31 @@
+@@ -1545,4 +1545,32 @@
  		blog("ioctl %u timed out: shared flags %#x%s%s, control ring w %u r %u (device r %u)", cmd, flags,
  		    (flags & SH_ASSERT) ? " ASSERT" : "", (flags & SH_TRAP) ? " TRAP" : "", rings[RING_CTRL_SUBMIT].w_ptr,
  		    rings[RING_CTRL_SUBMIT].r_ptr, idx_read(rings[RING_CTRL_SUBMIT].r_idx_addr));
@@ -172,6 +172,7 @@ patch -p0 <<'EOF_REDWOOD_W5_DIAG2'
 +				pcie2_write(h2d_mb0, 1);
 +				delay(500000);
 +				blog("w5diag3: after regrant+bell completion w %u (was %u)", idx_read(sr->r_idx_addr), cw0);
++				{ extern void sweet_s2mpu_fault_dump(void); sweet_s2mpu_fault_dump(); }
 +			}
 +		}
  		console_dump("(an ioctl timed out)");
@@ -127630,6 +127631,14 @@ sweet_s2mpu_grant(uint64_t sub, uint64_t base, uint64_t size)
 	return hvc5(S2MPU_HVC, sub, base, size, S2MPU_RW);
 }
 
+/* 0142 diag4: S2MPU fault-info buffer (layout from Linux exynos-s2mpu.h) */
+struct sweet_s2fd_info {
+	uint32_t cnt;
+	uint32_t subsys[8], addr_lo[8], addr_hi[8], vid[8], type[8], rw[8], len[8], axid[8], owner[8];
+};
+static uint32_t *sweet_s2fd_buf;
+static uint32_t sweet_s2fd_ch;
+
 static int
 dma_pool(void)
 {
@@ -127656,7 +127665,44 @@ dma_pool(void)
 	bus.pool_virt = ml_io_map_unmappable((vm_offset_t)POOL_PHYS, (vm_size_t)POOL_SIZE, VM_WIMG_DEFAULT);
 	wlog("W3 %s: pool %llx size %llx mapped %lx: %u granted, %u refused (first answer %llx)", bad ? "FAIL" : "PASS",
 	    POOL_PHYS, POOL_SIZE, (unsigned long)bus.pool_virt, ok, bad, first);
+	{
+		/* Register a fault-info buffer at the pool tail with EL3 (Linux
+		 * exynos-s2mpu.c: HVC_CMD_INIT_S2MPUFD = base+0x601, args pa/ch_num/size/0). */
+		sweet_s2fd_buf = (uint32_t *)((uint8_t *)bus.pool_virt + POOL_SIZE - 0x1000);
+		memset(sweet_s2fd_buf, 0, 0x1000);
+		for (uint32_t chn = 1; chn <= 4 && sweet_s2fd_ch == 0; chn++) {
+			uint64_t r = hvc5(0xC6000601ULL, (uint64_t)POOL_PHYS + POOL_SIZE - 0x1000, chn,
+			    sizeof(struct sweet_s2fd_info), 0);
+
+			if (r == 0)
+				sweet_s2fd_ch = chn;
+			else
+				wlog("s2fd init chn %u ret %llx", chn, (unsigned long long)r);
+		}
+		wlog("s2fd: fault-info registered for %u channels", sweet_s2fd_ch);
+	}
 	return bad || !bus.pool_virt ? -1 : 0;
+}
+
+/* 0142 diag4: pull recorded S2MPU faults from EL3 (HVC_CMD_GET_S2MPUFD_FAULT_INFO). */
+void
+sweet_s2mpu_fault_dump(void)
+{
+	if (sweet_s2fd_buf == NULL || sweet_s2fd_ch == 0) {
+		wlog("s2fd: not registered");
+		return;
+	}
+	for (uint32_t ch = 0; ch < sweet_s2fd_ch; ch++) {
+		struct sweet_s2fd_info *fi = &((struct sweet_s2fd_info *)sweet_s2fd_buf)[ch];
+		uint64_t r = hvc5(0xC6000602ULL, ch, 0, 0, 0);
+		uint32_t cnt = fi->cnt > 8 ? 8 : fi->cnt;
+
+		wlog("s2fd ch%u get ret %llx cnt %u", ch, (unsigned long long)r, fi->cnt);
+		for (uint32_t i = 0; i < cnt; i++)
+			wlog("s2fd ch%u[%u]: subsys %u addr %llx vid %u type %u rw %u len %u", ch, i,
+			    fi->subsys[i], (unsigned long long)(((uint64_t)fi->addr_hi[i] << 32) | fi->addr_lo[i]),
+			    fi->vid[i], fi->type[i], fi->rw[i], fi->len[i]);
+	}
 }
 
 static uint32_t wifi_level;
