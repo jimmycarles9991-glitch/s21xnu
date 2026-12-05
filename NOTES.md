@@ -809,3 +809,11 @@ zero; `V52 runs` 2 -> 19; 400-520 MB of 768). Left: one backboardd crash with th
 multi-piece maps. **EAGL V53**: big uploads (256 KiB or more, no unpack buffer) are checked against the process's
 memory map (vm_region_64) with the unpack row length/alignment/skips; when the picture is shorter than its size
 says, only the rows that are there go to the GPU (`V53 SHORT ...`), and the first 12 big uploads are written.
+
+**0204-0205 (2026-12-05): the whole panel, from the DPU.** `sweetdpuscale=1` (with 0201's flips): the Mali copy
+writes the 1125x2436 layer into a 4608-byte-row picture at the start of each flip buffer, and DPP 1 scales 1124x2436
+to 1440x3118 in window 2 at y 41 (DMA SRC_SIZE/OFFSET/IMG_SIZE 0x10/0x14/0x18; DPP IMG_SIZE 0x3c, SCALED 0x200,
+ratios 0x204/0x208 = src<<20/dst, positions 0x570-0x57c, filters 0x2a0/0x210 + 0x1b0 for C; window start/end
+0xc/0x10). Own Catmull-Rom filters. Switched with the first flip in the new layout; S-Boot's values back if the flips
+stop. 0205: touch mapped back to the letterbox SweetHID expects (`sweet_dpu_scaled`), split out so a context
+mismatch cannot keep 0204 out. Untested on the phone.
