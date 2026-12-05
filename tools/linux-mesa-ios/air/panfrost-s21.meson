@@ -6,7 +6,7 @@
 # redwood-drm (our libdrm stand-in is libs21drm, linked through c_link_args).
 s21_air_includes = [inc_include, inc_src, inc_gallium, inc_gallium_aux,
                     inc_gallium_winsys, include_directories('../../drivers')]
-s21_air_deps = [dep_m, idep_air, idep_mesautil, driver_panfrost]
+s21_air_deps = [dep_m, idep_air, idep_mesautil, idep_xmlconfig, driver_panfrost]
 
 libredwoodair = shared_library(
   'redwoodair',

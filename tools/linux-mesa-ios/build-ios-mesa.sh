@@ -286,7 +286,8 @@ if [[ "${S21_AIR:-0}" == 1 ]]; then
    air_rc=$?
    set -e
    echo "::group::libredwoodair (S21_AIR=1): ninja exit $air_rc, errors"
-   grep -E "error:|FAILED:|undefined symbol|Undefined symbols" "$WORK_DIR/air-ninja.log" | head -200 || true
+   grep -E "error:|FAILED:|undefined symbol" "$WORK_DIR/air-ninja.log" | head -200 || true
+   grep -A80 "Undefined symbols" "$WORK_DIR/air-ninja.log" | grep -E "^  \"|Undefined" | head -120 || true
    echo "::endgroup::"
    grep -c "error:" "$WORK_DIR/air-ninja.log" | sed 's/^/libredwoodair errors: /' || true
    cp "$WORK_DIR/air-ninja.log" "$OUT_DIR/air-ninja.log.txt"
