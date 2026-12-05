@@ -4,7 +4,7 @@ Experimental work to bring Apple's open-source **XNU kernel (`xnu-8796`, iOS 16 
 
 The project started as an XNU port for the Xiaomi Redmi Note 10 Pro (`sweet`, Qualcomm SM7150). The S21+ work reuses that kernel and shim code but retargets hardware-specific pieces. Some inherited patches still contain Qualcomm-specific addresses and must not be assumed safe on Exynos.
 
-The older first-light/ramdisk sections below are kept as historical bring-up detail. **Status at a glance is current as of 2026-11-25.** See `NOTES.md` and `ROADMAP-linux-mesa-port.md` for exact boot logs, hashes and open tasks.
+The older first-light/ramdisk sections below are kept as historical bring-up detail. **Status at a glance is current as of 2026-12-05.** See `NOTES.md` and `ROADMAP-linux-mesa-port.md` for exact boot logs, hashes and open tasks.
 
 ## Status at a glance
 
@@ -21,7 +21,7 @@ The older first-light/ramdisk sections below are kept as historical bring-up det
 | UFS storage | Exynos UFS initializes in XNU and exposes the file-backed HFS+ root in `userdata` via a boot-time extent map; raw UFS remains read-only, with overlay/rootrw used for recent boots |
 | UFS HS-G4 | **Passed in boot tests behind `ufshs`** — `PA_PWRMODE` changes from `0x55` to `0x11`; speed not yet measured |
 | GPU proof | **Passed** — Mesa 26.2.4 Panfrost on Mali-G78: exact `glReadPixels()` PASS for clear, textured quad, blended quad and clear+quad (V5/V12 onward) |
-| GPU UI | **Mostly works** — `backboardd` EAGL renders the iOS UI via Mesa in V14+; V22/V23/V24 were stable with zero `export failed`/`CREATE_BO failed` and no respring. Still open: blue↔yellow/red↔blue icon swaps, missing Clock sub-icons, expanded-folder black bar, and ~0.3–0.4 s frames. V24 boot analysed: EGLImage imports hit `EGL_BAD_PARAMETER`, ghosting/colours/Clock sub-icons did not improve. V25 source/scripts are prepared, not built or deployed |
+| GPU UI | **Works** — `backboardd` EAGL renders the iOS UI via Mesa/Panfrost (OpenGL ES only), GPU compositing on Mali-G78. Icon colour swaps fixed (V32, user-confirmed); Control Center white toggles/glyphs, the lockscreen red strip and the expanded-folder/Library black bar fixed by watching CoreAnimation's shader-less draws (`ca_hooks`, EAGL V46 — function 45/20 drawn with libs21eagl's own programs; user-verified 2026-12-05, kernel CI 47498013282 + linux-mesa-ios CI 47494847069). Frame times: user-perceived ~23–38 fps with 10–14 fps stutter bursts; measured on the 2026-12-05 boot at a median EAGL frame interval of 25 ms (active-window 32.5 fps, busiest 10 s ≈35 fps) — not a sustained 60 fps result. Still open: Wi-Fi stalls at the first firmware ioctl (W5); HFS writeback garbage-node panics are gated (0153) and being proven |
 | USB / network | Kernel CDC-ECM console and USB networking work for bringing/logs; iOS itself does not yet use `ue0` |
 | Wi-Fi / cellular / cameras / audio | Not part of the proven current state; keep separate from the GPU win |
 | Safety | Preserve Android, bootloaders, recovery, modem, persist, backups and the `userdata` layout. No GPT changes. Confirm each destructive step |
