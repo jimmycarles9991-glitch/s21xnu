@@ -269,6 +269,14 @@ if [[ "${S21_AIR:-0}" == 1 ]]; then
    grep -n "fp_math_ctrl\|nir_fp_" "$MESA/src/compiler/nir/nir.h" | head -20 || true
    grep -n "stage_name\|_mesa_shader_stage_to\|mesa_shader_stage_name" "$MESA/src/compiler/shader_enums.h" | head || true
    ls "$MESA/src/gallium/winsys/sw" || true
+   grep -n "parent_instr\|^nir_def_instr\|nir_def_instr(" "$MESA/src/compiler/nir/nir.h" | head -6 || true
+   grep -n "nir_metadata_preserve\|^nir_progress\|nir_progress(" "$MESA/src/compiler/nir/nir.h" | head -6 || true
+   grep -n "compute_caps\|nir_options\|get_compiler_options\|create_surface\|surface_destroy" "$MESA/src/gallium/include/pipe/p_screen.h" "$MESA/src/gallium/include/pipe/p_context.h" | head -12 || true
+   grep -n "max_threads_per_block\|subgroup_sizes" "$MESA/src/gallium/include/pipe/p_defines.h" | head || true
+   grep -n -B2 -A12 "^pipe_surface_reference\|pipe_surface_reference(" "$MESA/src/gallium/auxiliary/util/u_inlines.h" | head -30 || true
+   grep -n -A4 "^driParseConfigFiles\|driParseConfigFiles(" "$MESA/src/util/xmlconfig.h" | head -12 || true
+   grep -n -A16 "^struct pipe_framebuffer_state" "$MESA/src/gallium/include/pipe/p_state.h" || true
+   grep -n -A14 "^struct pipe_surface$" "$MESA/src/gallium/include/pipe/p_state.h" || true
    echo "::endgroup::"
    set +e
    ninja -C "$BUILD" -k 0 src/gallium/drivers/panfrost/libredwoodair.dylib > "$WORK_DIR/air-ninja.log" 2>&1

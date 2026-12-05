@@ -417,8 +417,22 @@ say(char *why, size_t why_size, const char *fmt, ...)
  * size), so a one-word buffer would be written past by a cap nobody here asks for yet.
  */
 static bool
+#ifdef S21_AIR
+enum s21_compute_cap { S21_CAP_MAX_THREADS_PER_BLOCK, S21_CAP_SUBGROUP_SIZES };
+#define pipe_compute_cap s21_compute_cap
+#define PIPE_COMPUTE_CAP_MAX_THREADS_PER_BLOCK S21_CAP_MAX_THREADS_PER_BLOCK
+#define PIPE_COMPUTE_CAP_SUBGROUP_SIZES S21_CAP_SUBGROUP_SIZES
+#endif
 compute_cap(struct pipe_screen *screen, enum pipe_compute_cap cap, uint64_t *out)
 {
+#ifdef S21_AIR
+   /* S21_AIR: Mesa 26 has screen->compute_caps in place of get_compute_param */
+   switch (cap) {
+   case S21_CAP_MAX_THREADS_PER_BLOCK: *out = screen->compute_caps.max_threads_per_block; return true;
+   case S21_CAP_SUBGROUP_SIZES: *out = screen->compute_caps.subgroup_sizes; return true;
+   default: return false;
+   }
+#else
    uint64_t v[4] = { 0 };
 
    if (!screen->get_compute_param)
@@ -438,6 +452,7 @@ compute_cap(struct pipe_screen *screen, enum pipe_compute_cap cap, uint64_t *out
    } else {
       return false;
    }
+#endif
    return true;
 }
 
@@ -447,7 +462,7 @@ compute_cap(struct pipe_screen *screen, enum pipe_compute_cap cap, uint64_t *out
  * tools/mesa/air-ir3.patch; a fourth copy would be the point at which they should
  * become one function of the frontend.
  */
-static int
+static unsigned   /* S21_AIR: Mesa 26 wants unsigned */
 type_size_vec4(const struct glsl_type *type, bool bindless)
 {
    return glsl_count_attribute_slots(type, false);
@@ -536,11 +551,11 @@ widen_16bit_varyings(nir_shader *nir)
                nir_def *narrow = base == GLSL_TYPE_FLOAT ? nir_f2f16(&b, &intr->def)
                                : base == GLSL_TYPE_INT   ? nir_i2i16(&b, &intr->def)
                                                          : nir_u2u16(&b, &intr->def);
-               nir_def_rewrite_uses_after(&intr->def, narrow, narrow->parent_instr);
+               nir_def_rewrite_uses_after(&intr->def, narrow, S21_DEF_INSTR(narrow));
             }
          }
       }
-      nir_metadata_preserve(impl, nir_metadata_control_flow);
+      S21_METADATA_PRESERVE(impl, nir_metadata_control_flow);
    }
    _mesa_set_destroy(widened, NULL);
    return true;
@@ -745,8 +760,12 @@ rwa_device_open(char *why, size_t why_size)
    }
 
    device->nir_options =
+#ifdef S21_AIR
+      device->screen->nir_options[MESA_SHADER_COMPUTE];   /* S21_AIR: Mesa 26 */
+#else
       device->screen->get_compiler_options(device->screen, PIPE_SHADER_IR_NIR,
                                            PIPE_SHADER_COMPUTE);
+#endif
    if (!device->nir_options) {
       say(why, why_size, "%s takes no NIR, so no Metal shader can be given to it",
           device->screen->get_name(device->screen));
