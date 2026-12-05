@@ -153,8 +153,8 @@ EOF_REDWOOD_DOORBELL_DIAG
 # the host-ready handshake and starts consuming rings when it sees the enable. Neither of these was in
 # any previously tested candidate.
 patch -p0 <<'EOF_REDWOOD_DOORBELL_OPT'
---- a/bsd/dev/redwood_bcm4375.c
-+++ b/bsd/dev/redwood_bcm4375.c
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
 @@ -740,5 +741,6 @@
  static void
  ring_bell(void)
@@ -167,9 +167,9 @@ EOF_REDWOOD_DOORBELL_OPT
 # host-ready handshake and starts consuming rings when it sees the enable), then log the value to verify
 # the write took effect. Neither was in any previously tested candidate.
 patch -p0 <<'EOF_REDWOOD_MBOX_OPT'
---- a/bsd/dev/redwood_bcm4375.c
-+++ b/bsd/dev/redwood_bcm4375.c
-@@ -3188,8 +3190,10 @@
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -3188,5 +3190,7 @@
  	/* brcmf_pcie_intr_enable() then brcmf_pcie_hostready() [pcie]916..928 (the interrupt itself is not taken: the
  	 * GIC's line stays off and poll_rings() acknowledges the mailbox) */
  	lck_mtx_lock(&ring_lock);

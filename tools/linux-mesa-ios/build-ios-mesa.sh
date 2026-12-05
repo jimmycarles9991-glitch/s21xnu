@@ -212,8 +212,12 @@ xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
    $CF_EAGL -c "$EAGL/src/eagl.c" -o "$EAGL_OBJ/eagl.o"
 xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
    $CF_EAGL -c "$EAGL/src/gl_s21.c" -o "$EAGL_OBJ/gl_s21.o"
+# EAGL V46: CoreAnimation's function_uniform()/function_supported() watched (from the Galaxy S7 port, MIT;
+# eagl/NOTICE.md), so that the draws with no program know their function and its numbers.
 xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
-   -dynamiclib -o "$OUT_DIR/libs21eagl.dylib" "$EAGL_OBJ/eagl.o" "$EAGL_OBJ/gl_s21.o" \
+   $CF_EAGL -c "$EAGL/src/ca_hooks.c" -o "$EAGL_OBJ/ca_hooks.o"
+xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
+   -dynamiclib -o "$OUT_DIR/libs21eagl.dylib" "$EAGL_OBJ/eagl.o" "$EAGL_OBJ/gl_s21.o" "$EAGL_OBJ/ca_hooks.o" \
    -install_name @rpath/libs21eagl.dylib \
    -L"$OUT_DIR" -lGLESv2 -lEGL -ls21drm \
    -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \

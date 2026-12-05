@@ -183,6 +183,7 @@ static long eagl_missing(void *context, unsigned offset);
 
 static void install_report(void);
 static unsigned install_replaced, install_methods, texImageIOSurface8_calls;
+static char extra_args[256];            /* (V43: what s21-gl.args added to the boot-args, written at frame 600) */
 
 static void
 say(const char *format, ...)
@@ -201,6 +202,15 @@ say(const char *format, ...)
 	write(2, line, (size_t)n);
 	s21_iokit_log(line);                    /* (S21) stderr is not always the console */
 }
+
+/* V46 (S21): ca_hooks.c's lines, through say() */
+void
+hakios_gl_log(const char *line)
+{
+	say("%s", line);
+}
+
+const char *hakios_ca_report(void);    /* (ca_hooks.c) what its hooks have said */
 
 static void
 eagl_trace(const char *format, ...)
@@ -399,6 +409,24 @@ static void program_variants(struct eagl *e, GLuint program, GLuint *shaders, GL
 static GLuint draw_variant_begin(struct eagl *e);
 static void draw_variant_end(struct eagl *e, GLuint variant);
 static __thread struct eagl *current;
+/*
+ * V41 (logs 35-38): the textures drawn empty are names made by glGenTextures and bound, and nothing EAGL writes
+ * down fills them (no glTexImage2D, -texImageIOSurface:, attach; no refused call, V40). The next WATCH_CALLS calls this
+ * thread makes after the first bind of a fresh name are kept (slot / 8; 0x8000: the call left an error), whatever
+ * they are -- the ones EAGL passes straight to Mesa too (glCopyTexImage2D, glTexStorage2D, glBlitFramebuffer, ...) --
+ * and a texture drawn empty gets a "gl-at: V41" line with them.
+ */
+#define WATCH_CALLS     24
+#define WATCH_NAMES     1024
+struct watch {
+	GLuint name;
+	uint32_t frame;
+	uint16_t calls[WATCH_CALLS];
+	uint8_t n;
+};
+static struct watch watches[WATCH_NAMES];
+static uint8_t fresh_name[WATCH_NAMES];
+static __thread GLuint t_watch;         /* the fresh name being watched on this thread (0: none) */
 static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
@@ -461,6 +489,15 @@ eagl_enter(struct eagl *e, unsigned offset)
 	}
 	slot_calls[offset / 8]++;
 	e->calls++;
+	if (t_watch != 0) {
+		struct watch *w = &watches[t_watch % WATCH_NAMES];
+
+		if (w->name == t_watch && w->n < WATCH_CALLS) {
+			w->calls[w->n++] = (uint16_t)(offset / 8);
+		} else {
+			t_watch = 0;
+		}
+	}
 	if (slow_calls_us != 0) {
 		call_began_us = now_us();
 	}
@@ -471,9 +508,20 @@ static unsigned last_function = 255;    /* the function CoreAnimation last gave 
 static void
 eagl_leave(struct eagl *e, unsigned offset)
 {
-	GLenum error;
+	GLenum error = 0;
+	bool watching = t_watch != 0 && offset != 0x338;
 
-	if (check_errors && offset != 0x338 && (error = glGetError()) != 0) {
+	if ((check_errors || watching) && offset != 0x338) {
+		error = glGetError();
+	}
+	if (watching && error != 0) {
+		struct watch *w = &watches[t_watch % WATCH_NAMES];
+
+		if (w->name == t_watch && w->n > 0) {
+			w->calls[w->n - 1] |= 0x8000;   /* (V41: this call left an error) */
+		}
+	}
+	if (check_errors && error != 0) {
 		/* (Galaxy S7 port) which draw it was, the first three of each kind (call, error, function, program): one kind
 		   alone (glUniform1fv in sb3's program) used to take all 60 lines before the blurs that come out black */
 		static struct { unsigned offset, error, function; GLint program, seen; } kinds[48];
@@ -582,6 +630,8 @@ note_format(const char *how, GLenum internal, GLenum format, GLenum type, GLsize
 	}
 }
 
+static void summary_kept(void);
+
 static void
 summary(struct eagl *e)
 {
@@ -594,6 +644,7 @@ summary(struct eagl *e)
 	    e->frames, e->all_calls / frames, e->all_draws / frames, e->all_triangles / frames, e->most_calls,
 	    e->most_triangles, e->frame_us / frames, e->flush_us / frames, e->wait_us / frames, e->readback_us / frames,
 	    e->attach_us / frames, e->shared, e->refused, e->shaders, e->programs, widest_texture, tallest_texture, e->errors);
+	summary_kept();
 	for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]) && formats[i].count; i++) {
 		say("hakios-gl:   textures: %s %#x/%#x/%#x: %u times, up to %u x %u\n", formats[i].how, formats[i].internal,
 		    formats[i].format, formats[i].type, formats[i].count, formats[i].widest, formats[i].tallest);
@@ -1665,14 +1716,33 @@ empty_texture_draw(struct eagl *e)
 		say("gl-at: V37 f%u d%u p%u fb%u t%x: unit0 %d, here %u, ctx %u%s; %dx%d -> %s; history%s\n", e->frames + 1, e->draws, e->program, e->framebuffer, thread_number(), actual,
 		    wanted, e->bound[0], rebound ? " (bound again)" : "", width, height, width == 0 ? (empty_skip ? "not drawn" :
 		    "drawn black") : "drawn", history);
-		/* V37: and what this program drew with the last time it had a picture */
-		if (e->program < 1024 && program_last[e->program].texture != 0) {
-			GLuint last = program_last[e->program].texture;
+		/* V41: what this thread did right after it first bound the name (the V37 "last drew with" line made room) */
+		{
+			GLuint drawn = wanted != 0 ? wanted : (GLuint)actual;
+			struct watch *w = &watches[drawn % WATCH_NAMES];
+			char calls[360];
+			size_t at = 0;
 
-			history[0] = 0;
-			name_history(last, history, sizeof(history));
-			say("gl-at: V37 p%u last drew with %u at f%u%s; history%s\n", e->program, last, program_last[e->program].frame,
-			    last == (wanted != 0 ? wanted : (GLuint)actual) ? " (this name)" : "", history);
+			if (w->name == drawn && w->n != 0) {
+				for (unsigned i = 0; i < w->n && at < sizeof(calls) - 40; ) {
+					unsigned slot = w->calls[i] & 0x7fff, k = i + 1;
+					const char *fn = slot == 0 ? "(objc)" : eagl_slot_name(slot * 8);
+
+					while (k < w->n && w->calls[k] == w->calls[i]) {
+						k++;
+					}
+					at += (size_t)snprintf(calls + at, sizeof(calls) - at, " %s%s", strncmp(fn, "gl", 2) == 0 ? fn + 2 : fn,
+					    (w->calls[i] & 0x8000) != 0 ? "!" : "");
+					if (k - i > 1 && at < sizeof(calls) - 8) {
+						at += (size_t)snprintf(calls + at, sizeof(calls) - at, "*%u", k - i);
+					}
+					i = k;
+				}
+				say("gl-at: V41 %u bound new at f%u, then (%u calls, ! = error):%s\n", drawn, w->frame, w->n, calls);
+			} else {
+				say("gl-at: V41 %u: no calls kept after its first bind (bound before it was made here, or on another "
+				    "thread)\n", drawn);
+			}
 		}
 	}
 	if (cases != 0 && (cases & (cases - 1)) == 0) {
@@ -2172,6 +2242,15 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 		t_bound[t_unit] = texture;              /* (V34: this thread's) */
 		name_note(e, texture, 'B', t_unit);
 		quarantine_bound(e, texture);           /* (V36: a name CoreAnimation deleted, bound again) */
+		if (texture != 0 && fresh_name[texture % WATCH_NAMES]) {
+			struct watch *w = &watches[texture % WATCH_NAMES];
+
+			fresh_name[texture % WATCH_NAMES] = 0;          /* (V41: from the next call on) */
+			w->name = texture;
+			w->frame = e->frames + 1;
+			w->n = 0;
+			t_watch = texture;
+		}
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
 		if (image->shared) {
@@ -2465,6 +2544,9 @@ half_float(uint16_t half)
 	return half & 0x8000 ? -value : value;
 }
 
+static bool trace_middle_pixel(struct eagl *e, uint8_t pixel[4], int *px, int *py);
+static size_t noprog_text(char *out, size_t n);
+
 /* gltrace_place: a line about a draw, if any of its first corners is inside the rectangle (or the rectangle inside them). */
 static void
 trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
@@ -2513,6 +2595,25 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 	if (low[0] > trace_place[2] || high[0] < trace_place[0] || low[1] > trace_place[3] || high[1] < trace_place[1]) {
 		return;
 	}
+	/*
+	 * V44 (log 41): CoreAnimation redraws only what changed, with a scissor box around it, and a draw over the whole
+	 * target reaches the rectangle by its corners while the scissor keeps it away. Such draws (10415 lines in one run,
+	 * all of them away from the toggle) are left off the list: the box (bottom-left origin) is turned to the
+	 * corners' top-left origin with the viewport's height, and a draw is listed if the rectangle meets it either way.
+	 */
+	if (glIsEnabled(GL_SCISSOR_TEST)) {
+		GLint box[4] = { 0, 0, 0, 0 }, view[4] = { 0, 0, 0, 0 };
+		float top;
+
+		glGetIntegerv(GL_SCISSOR_BOX, box);
+		glGetIntegerv(GL_VIEWPORT, view);
+		top = (float)(view[1] + view[3] - (box[1] + box[3]));
+		if ((float)box[0] > trace_place[2] || (float)(box[0] + box[2]) < trace_place[0] ||
+		    (((float)box[1] > trace_place[3] || (float)(box[1] + box[3]) < trace_place[1]) &&
+		    (top > trace_place[3] || top + (float)box[3] < trace_place[1]))) {
+			return;
+		}
+	}
 	trace_listed = 1;
 	trace_middle[0] = (low[0] + high[0]) / 2;
 	trace_middle[1] = (low[1] + high[1]) / 2;
@@ -2542,11 +2643,28 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 	    (double)high[0], (double)high[1], e->program, textures, (double)colour[0], (double)colour[1], (double)colour[2],
 	    (double)colour[3], (double)where[0], (double)where[1], glIsEnabled(GL_BLEND) ? "on" : "off", blend[0], blend[1],
 	    glIsEnabled(GL_SCISSOR_TEST) ? "on" : "off", scissor[0], scissor[1], scissor[2], scissor[3]);
+	/*
+	 * V45 (log 42): the Control Center's white toggles are a draw with no program (draw 81: texture 100, 171 x 378, a
+	 * 162 x 162 scissor round the toggle) that leaves 255 255 255 255. Which of CoreAnimation's functions it is, the
+	 * numbers it was given (a colour matrix for "vcm"), and the pixel there before it, on a line of its own.
+	 */
+	if (e->program == 0) {
+		char text[300];
+		size_t at = noprog_text(text, sizeof(text));
+		uint8_t pixel[4] = { 0, 0, 0, 0 };
+		int px = 0, py = 0;
+
+		if (trace_look && at < sizeof(text) - 48 && trace_middle_pixel(e, pixel, &px, &py)) {
+			snprintf(text + at, sizeof(text) - at, "; before it %u %u %u %u at %d,%d", pixel[0], pixel[1], pixel[2], pixel[3],
+			    px, py);
+		}
+		say("gl-at:     no program: %s\n", text);
+	}
 }
 
 /* gltrace_look: the pixel a listed draw has left in the middle of itself (the matrix is CoreAnimation's, the last it gave). */
-static void
-trace_placed_look(struct eagl *e)
+static bool
+trace_middle_pixel(struct eagl *e, uint8_t pixel[4], int *px, int *py)
 {
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	const GLfloat *m = e->matrix != NULL ? e->matrix : identity;
@@ -2554,17 +2672,27 @@ trace_placed_look(struct eagl *e)
 	float y = m[1] * trace_middle[0] + m[5] * trace_middle[1] + m[13];
 	float w = m[3] * trace_middle[0] + m[7] * trace_middle[1] + m[15];
 	GLint view[4] = { 0, 0, 0, 0 };
-	uint8_t pixel[4] = { 0, 0, 0, 0 };
-	int px, py;
 
-	trace_listed = 0;
-	if (!trace_look || w == 0) {
-		return;
+	if (w == 0) {
+		return false;
 	}
 	glGetIntegerv(GL_VIEWPORT, view);
-	px = view[0] + (int)((x / w + 1) / 2 * (float)view[2]);
-	py = view[1] + (int)((y / w + 1) / 2 * (float)view[3]);
-	glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+	*px = view[0] + (int)((x / w + 1) / 2 * (float)view[2]);
+	*py = view[1] + (int)((y / w + 1) / 2 * (float)view[3]);
+	glReadPixels(*px, *py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+	return true;
+}
+
+static void
+trace_placed_look(struct eagl *e)
+{
+	uint8_t pixel[4] = { 0, 0, 0, 0 };
+	int px = 0, py = 0;
+
+	trace_listed = 0;
+	if (!trace_look || !trace_middle_pixel(e, pixel, &px, &py)) {
+		return;
+	}
 	say("gl-at:     it left %u %u %u %u (red green blue alpha) at %d,%d of the framebuffer%s\n", pixel[0], pixel[1], pixel[2],
 	    pixel[3], px, py, glGetError() ? " (not readable)" : "");
 }
@@ -3239,6 +3367,20 @@ census_name(unsigned function)
 
 	memcpy(name, function < 90 ? names + 4 * function : "?  ", 3);
 	return name;
+}
+
+/* V45: which of CoreAnimation's functions a draw with no program is, and its numbers (for gltrace_place) */
+static size_t
+noprog_text(char *out, size_t n)
+{
+	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
+	size_t used = (size_t)snprintf(out, n, "function %u (%s), %u numbers:", function, function < 90 ? census_name(function) :
+	    "not known", function < 90 ? function_given[function] : 0);
+
+	for (unsigned i = 0; function < 90 && i < function_given[function] && i < 20 && used < n - 12; i++) {
+		used += (size_t)snprintf(out + used, n - used, " %.3g", (double)function_values[function][i]);
+	}
+	return used < n ? used : n - 1;
 }
 
 /* From inject.c: CoreAnimation asked whether the function it is about to use exists, and was told no. */
@@ -4393,6 +4535,7 @@ my_glGenTextures(void *context, GLsizei n, GLuint *textures)
 	glGenTextures(n, textures);
 	for (GLsizei i = 0; i < n; i++) {
 		name_note(e, textures[i], 'G', (uint32_t)n);
+		fresh_name[textures[i] % WATCH_NAMES] = 1;      /* (V41) */
 	}
 	EAGL_LEAVE(e, 0x318);
 }
@@ -4415,14 +4558,25 @@ my_glGenTextures(void *context, GLsizei n, GLuint *textures)
 #define QUARANTINE_FRAMES       3600
 #define QUARANTINE_PIXELS       (512u * 512u)
 #define QUARANTINE_BYTES        (32u << 20)     /* (V37: at four bytes a pixel, what the kept ones may hold) */
+/*
+ * V42 (log 39): V41 shows that between the second glGenTextures of a snapshot ("G1 B0 F<surface> R B P D0 X0 G1") and
+ * the draw that comes out empty on the next frame, CoreAnimation makes no call at all on that name: "40 bound new at
+ * f636, then (1 calls): DrawElements". So the draw is of the old name, the snapshot texture deleted a frame before --
+ * V36's reading -- and V36 did not keep it, because it is the size of the screen (D0). A texture that is an IOSurface's
+ * own memory (shared, V22) costs nothing to keep: it is now kept too, whatever its size, for QUARANTINE_SHARED_FRAMES
+ * frames and at most QUARANTINE_SHARED_N at a time ("gl-at: V36 stale bind ... (shared)" says when it is drawn).
+ */
+#define QUARANTINE_SHARED_N     8
+#define QUARANTINE_SHARED_FRAMES 120
 struct quarantined {
 	GLuint name;
 	uint32_t deleted, bound, binds, bytes;
+	bool shared;                    /* (V42) an IOSurface's own memory: no bytes of its own */
 };
 static uint32_t quarantine_bytes;
 static struct quarantined quarantine[QUARANTINE_N];
 static unsigned quarantine_count;
-static int quarantine_on = 1;
+static int quarantine_on = 1, quarantine_shared_on = 1;  /* (boot-arg glkeep=0: neither; glkeepbig=0: V42 off) */
 static unsigned quarantine_kept, quarantine_freed, stale_binds, stale_told;
 
 /* what CoreAnimation's glDeleteTextures did: forget what EAGL knows of the name, and delete it */
@@ -4470,6 +4624,7 @@ quarantine_keep(struct eagl *e, GLuint name)
 {
 	GLint was = 0, width = 0, height = 0;
 	unsigned oldest = 0;
+	bool shared;
 
 	if (!quarantine_on || name == 0 || !name_was_2d(name)) {
 		return false;
@@ -4479,11 +4634,31 @@ quarantine_keep(struct eagl *e, GLuint name)
 	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
 	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
 	glBindTexture(GL_TEXTURE_2D, (GLuint)was == name ? 0 : (GLuint)was);
-	if (width <= 0 || height <= 0 || (uint64_t)width * (uint64_t)height > QUARANTINE_PIXELS) {
+	{
+		struct image *image = image_of(e, name);
+
+		shared = image != NULL && image->shared && quarantine_shared_on;
+	}
+	if (width <= 0 || height <= 0 || (!shared && (uint64_t)width * (uint64_t)height > QUARANTINE_PIXELS)) {
 		return false;
 	}
+	if (shared) {
+		unsigned kept = 0, oldest_shared = QUARANTINE_N;
+
+		for (unsigned i = 0; i < quarantine_count; i++) {
+			if (quarantine[i].shared) {
+				kept++;
+				if (oldest_shared == QUARANTINE_N || quarantine[i].deleted < quarantine[oldest_shared].deleted) {
+					oldest_shared = i;
+				}
+			}
+		}
+		if (kept >= QUARANTINE_SHARED_N && oldest_shared != QUARANTINE_N) {
+			quarantine_drop(e, oldest_shared);
+		}
+	}
 	while (quarantine_count != 0 && (quarantine_count == QUARANTINE_N ||
-	    quarantine_bytes + (uint32_t)width * (uint32_t)height * 4u > QUARANTINE_BYTES)) {
+	    (!shared && quarantine_bytes + (uint32_t)width * (uint32_t)height * 4u > QUARANTINE_BYTES))) {
 		oldest = 0;
 		for (unsigned i = 1; i < quarantine_count; i++) {
 			uint32_t a = quarantine[i].bound > quarantine[i].deleted ? quarantine[i].bound : quarantine[i].deleted;
@@ -4499,7 +4674,8 @@ quarantine_keep(struct eagl *e, GLuint name)
 	quarantine[quarantine_count].name = name;
 	quarantine[quarantine_count].deleted = quarantine[quarantine_count].bound = e->frames + 1;
 	quarantine[quarantine_count].binds = 0;
-	quarantine[quarantine_count].bytes = (uint32_t)width * (uint32_t)height * 4u;
+	quarantine[quarantine_count].bytes = shared ? 0 : (uint32_t)width * (uint32_t)height * 4u;
+	quarantine[quarantine_count].shared = shared;
 	quarantine_bytes += quarantine[quarantine_count].bytes;
 	quarantine_count++;
 	quarantine_kept++;
@@ -4516,13 +4692,14 @@ quarantine_bound(struct eagl *e, GLuint name)
 		quarantine[i].bound = e->frames + 1;
 		quarantine[i].binds++;
 		stale_binds++;
-		if (quarantine[i].binds == 1 && stale_told < 14) {
+		if (quarantine[i].binds == 1 && stale_told < 8) {
 			char history[280] = "";
 
 			stale_told++;
 			name_history(name, history, sizeof(history));
-			say("gl-at: V36 f%u stale bind of %u (deleted at f%u, kept alive) on unit %u, thread %x; history%s\n",
-			    e->frames + 1, name, quarantine[i].deleted, t_unit, thread_number(), history);
+			say("gl-at: V36 f%u stale bind of %u (deleted at f%u, kept alive%s) on unit %u, thread %x; history%s\n",
+			    e->frames + 1, name, quarantine[i].deleted, quarantine[i].shared ? ", shared: V42" : "", t_unit,
+			    thread_number(), history);
 		}
 		if ((stale_binds & (stale_binds - 1)) == 0) {
 			say("hakios-gl: V36: %u binds of deleted textures kept alive; %u kept, %u freed, %u now\n", stale_binds,
@@ -4530,6 +4707,26 @@ quarantine_bound(struct eagl *e, GLuint name)
 		}
 		return;
 	}
+}
+
+/* V43: how the quarantine went, in each summary ("after N frames") */
+static void
+summary_kept(void)
+{
+	unsigned shared = 0;
+
+	for (unsigned i = 0; i < quarantine_count; i++) {
+		shared += quarantine[i].shared;
+	}
+	say("hakios-gl: V43 kept: %u deleted textures kept so far, %u freed, %u kept now (%u shared); %u binds of kept names; "
+	    "%u draws with an empty texture\n", quarantine_kept, quarantine_freed, quarantine_count, shared, stale_binds,
+	    empty_skipped);
+	/*
+	 * V46 (log 43): no draw with no program had ever known its function (90, "not known", in every log): nothing called
+	 * hakios_gl_function_values(), because ca_hooks.c, which watches CoreAnimation's function_uniform(), had not been
+	 * brought over from the Galaxy S7 port. What its hooks said when the library was loaded, here, where it is seen.
+	 */
+	say("hakios-gl: V46 CoreAnimation hooks: %.300s\n", hakios_ca_report()[0] ? hakios_ca_report() : "nothing said (not run)");
 }
 
 static void
@@ -4541,7 +4738,7 @@ quarantine_sweep(struct eagl *e)
 	for (unsigned i = 0; i < quarantine_count;) {
 		uint32_t last = quarantine[i].bound > quarantine[i].deleted ? quarantine[i].bound : quarantine[i].deleted;
 
-		if (e->frames + 1 - last > QUARANTINE_FRAMES) {
+		if (e->frames + 1 - last > (quarantine[i].shared ? QUARANTINE_SHARED_FRAMES : QUARANTINE_FRAMES)) {
 			quarantine_drop(e, i);          /* (the last one moves into i: look at i again) */
 		} else {
 			i++;
@@ -5835,16 +6032,26 @@ static void __attribute__((constructor)) install(void)
 
 	/* the kernel's boot-args are where a run is told things */
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-		/* (Galaxy S7 port) and the drop zone's gl.args, one line: the boot line has room for no more */
-		FILE *more = fopen("/private/var/herolte/gl.args", "r");
-		size_t used = strlen(arguments);
+		/*
+		 * (Galaxy S7 port) and the drop zone's gl.args, one line: the boot line has room for no more. V43 (p3s): also
+		 * /usr/bin/s21-gl.args, which the GPU drop (gpu_drop_write.py --gl-args, kernel 0176) can put there, so that
+		 * EAGL's options change without a new boot image.
+		 */
+		static const char *const more_paths[] = { "/private/var/herolte/gl.args", "/usr/bin/s21-gl.args" };
 
-		if (more != NULL) {
-			if (used + 2 < sizeof(arguments) && fgets(arguments + used + 1, (int)(sizeof(arguments) - used - 1), more) != NULL) {
-				arguments[used] = ' ';
-				say("hakios-gl: gl.args: %s\n", arguments + used + 1);
+		for (unsigned k = 0; k < sizeof(more_paths) / sizeof(more_paths[0]); k++) {
+			FILE *more = fopen(more_paths[k], "r");
+			size_t used = strlen(arguments);
+
+			if (more != NULL) {
+				if (used + 2 < sizeof(arguments) &&
+				    fgets(arguments + used + 1, (int)(sizeof(arguments) - used - 1), more) != NULL) {
+					arguments[used] = ' ';
+					arguments[strcspn(arguments, "\r\n")] = 0;
+					snprintf(extra_args, sizeof(extra_args), "%s", arguments + used + 1);
+				}
+				fclose(more);
 			}
-			fclose(more);
 		}
 		if ((argument = strstr(arguments, "gltrace=")) != NULL) {
 			trace_last = trace_first = (unsigned)strtoul(argument + 8, (char **)&argument, 10);
@@ -5923,6 +6130,7 @@ static void __attribute__((constructor)) install(void)
 		empty_skip = strstr(arguments, "glempty=0") == NULL;
 		empty_rebind = strstr(arguments, "glrebind=0") == NULL;
 		quarantine_on = strstr(arguments, "glkeep=0") == NULL;
+		quarantine_shared_on = strstr(arguments, "glkeepbig=0") == NULL;
 		say("hakios-gl: V38: draws with an empty texture on unit 0 %s, lost bindings %s, deleted textures %s\n",
 		    empty_skip ? "left out" : "drawn", empty_rebind ? "bound again" : "left", quarantine_on ? "kept a while" :
 		    "deleted at once");
@@ -6030,8 +6238,11 @@ install_report(void)
 		return;
 	}
 	done = true;
+	if (extra_args[0] != 0) {
+		say("gl-at: V43 gl.args: %.200s\n", extra_args);
+	}
 	list = class_copyMethodList(class, &count);
-	used = (size_t)snprintf(line, sizeof(line), "gl-at: V40 m: %u of %u replaced, 8-argument -texImageIOSurface: called %u "
+	used = (size_t)snprintf(line, sizeof(line), "hakios-gl: V40 m: %u of %u replaced, 8-argument -texImageIOSurface: called %u "
 	    "times; EAGLContext's %u:", install_replaced, install_methods, texImageIOSurface8_calls, count);
 	for (unsigned i = 0; list != NULL && i < count; i++) {
 		const char *name = sel_getName(method_getName(list[i]));
@@ -6039,7 +6250,7 @@ install_report(void)
 
 		if (used + 1 + len >= sizeof(line) - 1) {
 			say("%s\n", line);
-			used = (size_t)snprintf(line, sizeof(line), "gl-at: V40 m:");
+			used = (size_t)snprintf(line, sizeof(line), "hakios-gl: V40 m:");
 		}
 		used += (size_t)snprintf(line + used, sizeof(line) - used, " %.*s", (int)(sizeof(line) - 16), name);
 		if (used >= sizeof(line) - 1) {

@@ -1,0 +1,63 @@
+diff --git a/bsd/dev/sweet_max77705.c b/bsd/dev/sweet_max77705.c
+index 6183108..9aa144f 100644
+--- a/bsd/dev/sweet_max77705.c
++++ b/bsd/dev/sweet_max77705.c
+@@ -46,6 +46,12 @@ int sweet_tmu_hottest(void);                     /* 0140: hottest SoC zone, C, -
+ static int mx_tlevel, mx_thot;
+ static uint32_t mx_therm_cc;   /* 0 = no cap */
+ static uint32_t mx_soc_cc;     /* cap from the SoC temperature, 0 = none */
++/* 0182: FG TEMP keeps Android's last reading under iOS (see mx_poll). A reading unchanged for mx_fgstale polls
++ * (default 60 x the 2 s sweetbattpoll = 2 minutes) no longer caps the CPU/GPU clocks or the charge current; the
++ * SoC-temperature charge cap stays and a stale value cannot trigger the 55 C recovery reset (0191).
++ * Boot-arg sweetfgstale=N polls (0 = trust the reading as before). */
++static uint32_t mx_fgstale = 60, mx_t_same;   /* polls; 60 x the 2 s default = 2 min */
++static int mx_t_last = -2000, mx_t_stale;
+ 
+ #define MX_BANK_PA   0x10430020U   /* gpp1 */
+ #define MX_CON       0x00U
+@@ -366,6 +372,23 @@ mx_poll(void)
+ 			}
+ 			mx_soc_cc = soc_cc;
+ 		}
++		if (t10 > -1000) {
++			if (t10 == mx_t_last) {
++				if (mx_t_same < 0xFFFF) {
++					mx_t_same++;
++				}
++			} else {
++				mx_t_same = 0;
++				mx_t_last = t10;
++			}
++			int stale = mx_fgstale != 0 && mx_t_same >= mx_fgstale;
++			if (stale != mx_t_stale) {
++				mx_log(stale ? "chg: battery temp %d.%d C unchanged for %u s (FG TEMP is not live under iOS): no clock cap from it"
++				    : "chg: battery temp moves again (%d.%d C, after %u s): thermal level from it", t10 / 10,
++				    (t10 < 0 ? -t10 : t10) % 10, (unsigned)((uint64_t)mx_t_same * mx_poll_ms / 1000U));
++				mx_t_stale = stale;
++			}
++		}
+ 		if (t10 > -1000) {
+ 			int lv = mx_tlevel;
+ 			int up = t10 >= 460 ? 3 : t10 >= 450 ? 2 : t10 >= 430 ? 1 : 0;
+@@ -384,8 +407,11 @@ mx_poll(void)
+ 			if (mx_soc_cc && (!mx_therm_cc || mx_soc_cc < mx_therm_cc)) {
+ 				mx_therm_cc = mx_soc_cc;
+ 			}
+-			sweet_thermal_src(1, lv >= 3);
+-			mx_thot = t10 >= 550 ? mx_thot + 1 : 0;
++			if (mx_t_stale) {
++				mx_therm_cc = mx_soc_cc;   /* 0182: only the SoC temperature caps the charge current */
++			}
++			sweet_thermal_src(1, lv >= 3 && !mx_t_stale);
++			mx_thot = t10 >= 550 && !mx_t_stale ? mx_thot + 1 : 0;   /* 0191: not from a stale FG TEMP */
+ 			if (mx_thot >= 2) {
+ 				mx_log("chg: battery %d.%d C twice: reset into the recovery", t10 / 10, t10 % 10);
+ 				sweet_reboot_recovery_ext("battery over 55 C");
+@@ -419,6 +445,7 @@ sweet_max77705_start(void)
+ 	}
+ 	mx_started = 1;
+ 	PE_parse_boot_argn("sweetchg", &mx_write_ok, sizeof(mx_write_ok));
++	PE_parse_boot_argn("sweetfgstale", &mx_fgstale, sizeof(mx_fgstale));
+ 	PE_parse_boot_argn("sweetchg_cc", &mx_cc_ma, sizeof(mx_cc_ma));
+ 	PE_parse_boot_argn("sweetchg_ilim", &mx_ilim_ma, sizeof(mx_ilim_ma));
+ 	{
