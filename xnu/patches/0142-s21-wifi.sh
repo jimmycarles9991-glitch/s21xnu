@@ -127692,7 +127692,10 @@ sweet_s2mpu_fault_dump(void)
 		wlog("s2fd: not registered");
 		return;
 	}
-	for (uint32_t ch = 0; ch < sweet_s2fd_ch; ch++) {
+	/* diag4b (boot 184505: GET(0) -> 0x604, cnt 0, count inconclusive): probe
+	 * channels 0..3 regardless of the registered count to map EL3 semantics. */
+	wlog("s2fd: probing channels 0..3 (registered %u)", sweet_s2fd_ch);
+	for (uint32_t ch = 0; ch < 4; ch++) {
 		struct sweet_s2fd_info *fi = &((struct sweet_s2fd_info *)sweet_s2fd_buf)[ch];
 		uint64_t r = hvc5(0xC6000602ULL, ch, 0, 0, 0);
 		uint32_t cnt = fi->cnt > 8 ? 8 : fi->cnt;
