@@ -127728,9 +127728,4 @@ patch -p0 <<'EOF_REDWOOD_HOST_SCB_DIAG'
 +	blog("scratch diag after writes: shared+64 %#x, +68 %#x, +72 %#x; host_cap %#x",
 +	    tcm_r32(shared_addr + SH_HOST_SCB_ADDR), tcm_r32(shared_addr + SH_HOST_SCB_ADDR + 4),
 +	    tcm_r32(shared_addr + SH_HOST_SCB_SIZE), tcm_r32(shared_addr + SH_HOST_CAP));
-@@ -2027,0 +2034,4 @@
-+		blog("shared2 diag: flags2 %#x, host scb %#x%08x size %u, hscb %s",
-+		    tcm_r32(shared_addr + SH_FLAGS2), tcm_r32(shared_addr + SH_HOST_SCB_ADDR + 4),
-+		    tcm_r32(shared_addr + SH_HOST_SCB_ADDR), tcm_r32(shared_addr + SH_HOST_SCB_SIZE),
-+		    (tcm_r32(shared_addr + SH_FLAGS2) & SH2_HSCB) ? "asked" : "not asked");
 EOF_REDWOOD_HOST_SCB_DIAG
