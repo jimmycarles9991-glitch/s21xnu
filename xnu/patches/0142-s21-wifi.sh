@@ -462,6 +462,7 @@ cat > bsd/dev/sweet_wifi.c <<'EOF_SWEET_SRC'
 #include <kern/sched_prim.h>
 #include <kern/locks.h>
 #include <machine/machine_routines.h>
+#include <mach/mach_time.h>        /* 0170: mach_absolute_time */
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
@@ -498,6 +499,18 @@ wlog(const char *fmt, ...)
 	sweet_mali_log_str(line);
 }
 
+/* 0170 (from p3s): seconds since boot (tenths) at the head of each Wi-Fi line, so when wifid asks and
+ * waits shows in the log */
+static void
+sw_uptime(unsigned *sec, unsigned *tenth)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	*sec = (unsigned)(ns / NSEC_PER_SEC);
+	*tenth = (unsigned)((ns / (NSEC_PER_SEC / 10)) % 10);
+}
+
 /* Jesvi's loader log: their lines already begin "wifi: " and end in a newline */
 void loader_log_line(const char *line);
 void
@@ -510,13 +523,18 @@ loader_log_line(const char *line)
 	while (n && (b[n - 1] == '\n' || b[n - 1] == '\r')) {
 		b[--n] = 0;
 	}
-	if (strncmp(b, "wifi", 4) != 0) {
-		char c[190];
-		snprintf(c, sizeof(c), "wifi: %s", b);
+	{
+		char c[200];
+		unsigned sec, tenth;
+
+		sw_uptime(&sec, &tenth);
+		if (strncmp(b, "wifi: ", 6) == 0) {
+			snprintf(c, sizeof(c), "wifi: %u.%u %s", sec, tenth, b + 6);
+		} else {
+			snprintf(c, sizeof(c), "wifi: %u.%u %s", sec, tenth, b);
+		}
 		sweet_mali_log_str(c);
-		return;
 	}
-	sweet_mali_log_str(b);
 }
 
 int redwood_wifi_tell(const char *format, ...) __printflike(1, 2);
@@ -127142,11 +127160,43 @@ sweet_wifi_printf(const char *fmt, ...)
 			wp_buf[wp_len++] = *c;
 		}
 		if (*c == '\n' || wp_len >= sizeof(wp_buf) - 1) {
-			char line[192];
+			char line[200];
+			unsigned sec, tenth;
+
 			wp_buf[wp_len] = 0;
-			snprintf(line, sizeof(line), "%s %s", wp_lines < 150 ? "wifi:" : "wnet:", wp_buf);
+			sw_uptime(&sec, &tenth);
 			wp_lines++;
 			wp_len = 0;
+			/*
+			 * 0199 (from p3s): after the first 150, a line already said is said again only every 64th
+			 * time (wifid's CURRENT_NETWORK and "sets 383" polls, ~5 lines a second, filled a third
+			 * of the 128 KiB ring). The 16 most recent distinct texts are remembered with their counts.
+			 */
+			if (wp_lines > 150) {
+				static struct { uint32_t hash, seen; } wp_recent[16];
+				static unsigned wp_next;
+				uint32_t h = 2166136261u;
+				unsigned k;
+				for (const char *q = wp_buf; *q; q++) {
+					h = (h ^ (uint8_t)*q) * 16777619u;
+				}
+				for (k = 0; k < 16 && wp_recent[k].hash != h; k++) {
+				}
+				if (k == 16) {
+					k = wp_next++ % 16;
+					wp_recent[k].hash = h;
+					wp_recent[k].seen = 0;
+				}
+				if (++wp_recent[k].seen > 1 && wp_recent[k].seen % 64 != 0) {
+					continue;
+				}
+				if (wp_recent[k].seen > 1) {
+					snprintf(line, sizeof(line), "wnet: %u.%u %s (x%u)", sec, tenth, wp_buf, wp_recent[k].seen);
+					sweet_mali_log_str(line);
+					continue;
+				}
+			}
+			snprintf(line, sizeof(line), "%s %u.%u %s", wp_lines <= 150 ? "wifi:" : "wnet:", sec, tenth, wp_buf);
 			sweet_mali_log_str(line);
 		}
 	}
