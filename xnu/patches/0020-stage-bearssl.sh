@@ -7,8 +7,17 @@ bearssl_sha=7bea48e5e850ab4cafbe68d3765cdaba13a86d6f
 bearssl_tmp=$(mktemp -d)
 trap 'rm -rf "$bearssl_tmp"' EXIT
 git init -q "$bearssl_tmp"
-git -C "$bearssl_tmp" fetch -q --depth 1 \
-    https://www.bearssl.org/git/BearSSL "$bearssl_sha"
+# bearssl.org's git-http-backend intermittently returns 502 (seen 2026-12-05);
+# retry the shallow fetch a few times before giving up.
+for attempt in 1 2 3 4; do
+  if git -C "$bearssl_tmp" fetch -q --depth 1 \
+      https://www.bearssl.org/git/BearSSL "$bearssl_sha"; then
+    break
+  fi
+  echo "bearssl fetch attempt $attempt failed; retrying" >&2
+  sleep $((attempt * 5))
+  [ "$attempt" -lt 4 ] || exit 1
+done
 git -C "$bearssl_tmp" checkout -q FETCH_HEAD
 [[ "$(git -C "$bearssl_tmp" rev-parse HEAD)" == "$bearssl_sha" ]]
 python3 - "$bearssl_tmp" <<'PY'
