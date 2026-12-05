@@ -1,0 +1,91 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 36c2e52..bb19a88 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -708,9 +708,86 @@ AppleCLCD::swap(const uint8_t *rec, task_t task)
+ 	}
+ }
+ 
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * 0210: read-only dump of how the display path is programmed (DECON0 windows and
++ * DPU0 RDMA/DPP channels), at the first present and the 600th. Register layout
++ * from the Linux Exynos2100 dpu30 cal_2100 headers (regs-decon.h/regs-dpp.h in
++ * the S21 Linux tree) and the exynos2100 DTS bases: DECON regs 0x19f00000,
++ * windows 0x19f10000, wincon 0x19f30000 (per-window stride 0x1000), RDMA
++ * 0x19cb0000, DPP 0x19cd0000 (per-channel stride 0x1000, active shadow +0x400).
++ * Boot-arg sweetdeconprobe=0 turns it off. First step toward programming a
++ * window/DPP ourselves (direct scanout) instead of only GPU-copying into the
++ * boot framebuffer; nothing is written here.
++ */
++static void
++sweet_decon_dump(void)
++{
++	static volatile uint32_t *decon, *win, *wincon, *rdma, *dpp;
++	static int on = -1;
++	char line[224];
++
++	if (on < 0) {
++		int v = 1;
++
++		PE_parse_boot_argn("sweetdeconprobe", &v, sizeof(v));
++		on = v;
++	}
++	if (!on) {
++		return;
++	}
++	if (decon == NULL) {
++		decon = (volatile uint32_t *)ml_io_map(0x19f00000, 0x1000);
++		win = (volatile uint32_t *)ml_io_map(0x19f10000, 0x6000);
++		wincon = (volatile uint32_t *)ml_io_map(0x19f30000, 0x6000);
++		rdma = (volatile uint32_t *)ml_io_map(0x19cb0000, 0x9000);
++		dpp = (volatile uint32_t *)ml_io_map(0x19cd0000, 0x9000);
++		if (decon == NULL || win == NULL || wincon == NULL || rdma == NULL || dpp == NULL) {
++			on = 0;
++			return;
++		}
++	}
++	snprintf(line, sizeof(line), "decon: GLOBAL_CON %x TRIG_CON %x HW_TE_CNT %x", decon[0x20 / 4], decon[0x30 / 4], decon[0x38 / 4]);
++	sweet_mali_log_str(line);
++	for (uint32_t wi = 0; wi < 5; wi++) {
++		uint32_t base = wi * 0x400;
++
++		snprintf(line, sizeof(line), "decon win %u: con %x (en %u ch %u) func0 %x start %x end %x",
++		    wi, wincon[base], wincon[base] & 1, (wincon[base] >> 4) & 0xF, win[base + 1], win[base + 3],
++		    win[base + 4]);
++		sweet_mali_log_str(line);
++	}
++	for (uint32_t ch = 0; ch < 8; ch++) {
++		uint32_t rb = ch * 0x400;
++		uint32_t ra = rb + 0x100;
++
++		if (rdma[rb] == 0 && rdma[ra] == 0) {
++			continue;
++		}
++		snprintf(line, sizeof(line), "dpu ch %u: rdma en %x/%x in_ctrl %x/%x base %x/%x stride %x/%x srcsz %x/%x dpp_img %x",
++		    ch, rdma[rb], rdma[ra], rdma[rb + 2], rdma[ra + 2], rdma[rb + 16], rdma[ra + 16],
++		    rdma[rb + 20], rdma[ra + 20], rdma[rb + 4], rdma[ra + 4], dpp[ch * 0x400 + 15]);
++		sweet_mali_log_str(line);
++		if (ch == 1 || ch == 3 || ch == 7) {
++			snprintf(line, sizeof(line), "dpu ch %u scaler: %x ratios %x %x", ch, dpp[ch * 0x400 + 0x80],
++			    dpp[ch * 0x400 + 0x81], dpp[ch * 0x400 + 0x82]);
++			sweet_mali_log_str(line);
++		}
++	}
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
++	{
++		static volatile uint32_t sweet_decon_presents;
++		uint32_t dn = ++sweet_decon_presents;
++
++		if (dn == 1 || dn == 600)
++			sweet_decon_dump();
++	}
+ 	uint32_t mask = get32(rec, 0x104);
+ 
+ 
