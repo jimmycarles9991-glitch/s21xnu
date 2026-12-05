@@ -1,0 +1,237 @@
+S21 Ultra (p3s): Metal for a few app extensions only, through Jesvi-iOS's RedwoodMetal driver
+(MIT; metal/redwood, tools/linux-mesa-ios/air: libredwoodair on our Mesa 26.2.4 Panfrost).
+
+- SweetMali: boot-arg sweetmetal=2 publishes IOAcceleratorES without MetalPluginName/ClassName, so no
+  process finds a driver by itself (=1, the old system-wide SweetMetal plugin, is unchanged).
+- s21_eagl.c: boot-arg s21metal=1 gives the Gradient, Photos and Emoji poster extensions
+  /usr/bin/libs21metalon.dylib besides libs21ci (when the file is there); that library answers the
+  plugin's name and class inside the process (dyld interposing of the IORegistry reads), so Metal loads
+  /usr/bin/RedwoodMetal.bundle there. Jesvi-iOS: Metal system-wide made mediaserverd abort; PosterBoard
+  itself draws scrambled glyphs with it, so it is not in the list.
+- s21_drop.c: a pack may hold files of one bundle directory, /usr/bin/<Name>.bundle/<file>, made 0755 if
+  missing (still /usr/bin only, no "..", no deeper path).
+
+Both boot-args default to off: without them nothing changes.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 47dd86e..7ff5d08 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -1219,12 +1219,18 @@ SweetMali::start(IOService *provider)
+ 		if (PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal)) && metal != 0) {
+ 			IOAcceleratorES *acc = OSTypeAlloc(IOAcceleratorES);
+ 			if (acc != NULL && acc->init()) {
+-				acc->setProperty("MetalPluginName", "SweetMetal");
+-				acc->setProperty("MetalPluginClassName", "SweetMTLDevice");
++				/* 0210: sweetmetal=2 publishes the accelerator without a plugin: only the processes
++				 * the kernel gives libs21metalon (s21_eagl.c, s21metal=1) are told of a driver
++				 * (/usr/bin/RedwoodMetal.bundle), every other Metal client finds none, as before */
++				if (metal != 2) {
++					acc->setProperty("MetalPluginName", "SweetMetal");
++					acc->setProperty("MetalPluginClassName", "SweetMTLDevice");
++				}
+ 				acc->setProperty(kIOUserClientClassKey, "SweetMaliUserClient");
+ 				if (acc->attach(this)) {
+ 					acc->registerService();
+-					sweet_mali_log_str("service: IOAcceleratorES (SweetMetal) published");
++					sweet_mali_log_str(metal == 2 ? "service: IOAcceleratorES published, no plugin (per process, 0210)"
++					    : "service: IOAcceleratorES (SweetMetal) published");
+ 				}
+ 			}
+ 			OSSafeReleaseNULL(acc);
+diff --git a/bsd/dev/s21_drop.c b/bsd/dev/s21_drop.c
+index 21ee309..7322d6f 100644
+--- a/bsd/dev/s21_drop.c
++++ b/bsd/dev/s21_drop.c
+@@ -12,7 +12,12 @@
+  * u32 reserved, sha256[32], 16 free. Each file: if the root already has it with that SHA-256 it is left alone;
+  * otherwise the pack's copy is read and checked (SHA-256) first, then written over the path (size set, fsync) and
+  * read back and checked again. Nothing is deleted. Every step goes to the kernel log ("drop: ...").
++ *
++ * 0210: one level of directory is allowed when it is a bundle, /usr/bin/<Name>.bundle/<file> (Metal loads its
++ * driver as a bundle: RedwoodMetal.bundle/RedwoodMetal and its Info.plist). The directory is made (0755) if it is
++ * not there; still no "..", no deeper path.
+  */
++#include <sys/namei.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/vnode.h>
+@@ -164,6 +169,23 @@ file_write(const char *path, uint64_t pblk, uint32_t bytes, uint32_t mode, uint8
+ 	return e;
+ }
+ 
++/* 0210: the length of "/usr/bin/<Name>.bundle" when p is a file directly in such a bundle, else 0 */
++static size_t
++bundle_dir_len(const char *p)
++{
++	const char *slash = strchr(p + 9, '/');
++	size_t d;
++
++	if (slash == NULL || strchr(slash + 1, '/') != NULL || slash[1] == 0) {
++		return 0;
++	}
++	d = (size_t)(slash - p);
++	if (d < 9 + 1 + 7 || strncmp(slash - 7, ".bundle", 7) != 0) {
++		return 0;
++	}
++	return d;
++}
++
+ static bool
+ path_ok(const char *p)
+ {
+@@ -172,12 +194,54 @@ path_ok(const char *p)
+ 	if (n == 0 || n >= 96 || strncmp(p, "/usr/bin/", 9) != 0 || n == 9) {
+ 		return false;
+ 	}
+-	if (strnstr(p, "..", n) != NULL || strchr(p + 9, '/') != NULL) {
++	if (strnstr(p, "..", n) != NULL) {
++		return false;
++	}
++	if (strchr(p + 9, '/') != NULL && bundle_dir_len(p) == 0) {
+ 		return false;
+ 	}
+ 	return true;
+ }
+ 
++/* 0210: make /usr/bin/<Name>.bundle if it is not there (mkdir1at's steps, kernel side) */
++static int
++bundle_mkdir(const char *path, size_t len, vfs_context_t ctx)
++{
++	char dir[96];
++	struct nameidata nd;
++	struct vnode_attr va;
++	vnode_t dvp, vp;
++	int e;
++
++	memcpy(dir, path, len);
++	dir[len] = 0;
++	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(dir), ctx);
++	nd.ni_cnd.cn_flags |= WILLBEDIR;
++	e = namei(&nd);
++	if (e) {
++		return e;
++	}
++	dvp = nd.ni_dvp;
++	vp = nd.ni_vp;
++	if (vp == NULLVP) {
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_type, VDIR);
++		VATTR_SET(&va, va_mode, 0755);
++		e = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
++		if (e == 0) {
++			dlog("drop: %s made", dir);
++		}
++	} else if (vnode_vtype(vp) != VDIR) {
++		e = ENOTDIR;
++	}
++	nameidone(&nd);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	vnode_put(dvp);
++	return e;
++}
++
+ void
+ s21_drop_install(void)
+ {
+@@ -238,7 +302,13 @@ s21_drop_install(void)
+ 			bad++;
+ 			continue;
+ 		}
+-		r = file_write(path, blk + first, bytes, mode, buf, ctx);
++		r = 0;
++		if (bundle_dir_len(path) != 0) {
++			r = bundle_mkdir(path, bundle_dir_len(path), ctx);
++		}
++		if (r == 0) {
++			r = file_write(path, blk + first, bytes, mode, buf, ctx);
++		}
+ 		if (r == 0) {
+ 			r = file_sha(path, buf, got, &size, ctx);
+ 		}
+diff --git a/bsd/dev/s21_eagl.c b/bsd/dev/s21_eagl.c
+index 617748c..2149f9a 100644
+--- a/bsd/dev/s21_eagl.c
++++ b/bsd/dev/s21_eagl.c
+@@ -21,6 +21,12 @@
+  * images once Bold Text was on; SpringBoard then died at every start).
+  * libs21ci makes +[CIContext internalGLContextWithOptions:] answer nil.
+  * boot-arg s21ci=0 leaves it out (default 1).
++ *
++ * 0210: Metal for a few app extensions only (boot-arg s21metal=1, default 0): the wallpaper
++ * extensions Jesvi-iOS found to work with its Metal driver (Gradient, Photos and Emoji posters)
++ * get /usr/bin/libs21metalon.dylib as well, when it is there. It answers MetalPluginName and
++ * MetalPluginClassName inside that process, so Metal loads /usr/bin/RedwoodMetal.bundle there
++ * and nowhere else (SweetMali's sweetmetal=2 publishes the accelerator without them).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -39,6 +45,7 @@ uint64_t s21_eagl_dyld_flags(void);
+ #define S21EAGL_AMFI_FLAGS     0x7bull
+ #define S21CI_SHIM             "/usr/bin/libs21ci.dylib"
+ #define S21CI_SAID             12      /* injections named in the log; the rest are only counted */
++#define S21METAL_SHIM          "/usr/bin/libs21metalon.dylib"
+ 
+ extern void sweet_mali_log_str(const char *s);
+ 
+@@ -48,6 +55,41 @@ static int s21eagl_pid = -1;
+ static int s21ci_mode = -1;
+ static int s21ci_have;          /* 1 once the dylib was found: it is never taken away during a boot */
+ static unsigned s21ci_count;
++static int s21metal_mode = -1;
++static int s21metal_have = -1;
++static unsigned s21metal_count;
++
++/* 0210: the extensions that get Metal (s21metal=1) */
++static const char *const s21metal_targets[] = {
++	"/GradientPosterExtension.appex/",
++	"/PhotosPosterProvider.appex/",
++	"/EmojiPosterExtension.appex/",
++};
++
++static int
++s21_metal_wanted(const char *path)
++{
++	if (s21metal_mode < 0) {
++		s21metal_mode = 0;
++		PE_parse_boot_argn("s21metal", &s21metal_mode, sizeof(s21metal_mode));
++	}
++	if (s21metal_mode == 0) {
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(s21metal_targets) / sizeof(s21metal_targets[0]); i++) {
++		if (strnstr(path, s21metal_targets[i], MAXPATHLEN) != NULL) {
++			if (s21metal_have < 0) {
++				vnode_t vp = NULLVP;
++				s21metal_have = vnode_lookup(S21METAL_SHIM, 0, &vp, vfs_context_kernel()) == 0;
++				if (s21metal_have) {
++					vnode_put(vp);
++				}
++			}
++			return s21metal_have;
++		}
++	}
++	return 0;
++}
+ 
+ /* 0197: an app or app extension gets libs21ci (CoreImage's GL fallback answers nil). */
+ static int
+@@ -73,6 +115,16 @@ s21_ci_env(const char *path, int pid, const char **extra)
+ 		s21ci_have = 1;
+ 	}
+ 	extra[0] = "DYLD_INSERT_LIBRARIES=" S21CI_SHIM;
++	if (s21_metal_wanted(path)) {
++		extra[0] = "DYLD_INSERT_LIBRARIES=" S21CI_SHIM ":" S21METAL_SHIM;
++		if (++s21metal_count <= S21CI_SAID) {
++			name = strrchr(path, '/');
++			snprintf(b, sizeof(b), "S21METAL-kernel: %s (pid %d) gets %s (%u)", name ? name + 1 : path, pid,
++			    S21METAL_SHIM, s21metal_count);
++			printf("%s\n", b);
++			sweet_mali_log_str(b);
++		}
++	}
+ 	if (++s21ci_count <= S21CI_SAID) {
+ 		name = strrchr(path, '/');
+ 		snprintf(b, sizeof(b), "S21CI-kernel: %s (pid %d) gets %s (%u)", name ? name + 1 : path, pid,
