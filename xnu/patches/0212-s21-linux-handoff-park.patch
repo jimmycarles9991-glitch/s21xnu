@@ -28,7 +28,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +			continue;
 +		}
  		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
-@@ -141,4 +161,33 @@
+@@ -141,4 +161,41 @@
  		IOLog("SWEET CPU: cpu=%u mpidr=0x%x came alive; SGI1 OK\n",
  		    i, topology->cpus[i].phys_id);
  	}
@@ -60,5 +60,13 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +		}
 +		IOLog("SWEET CPU: linuxpark: CPU_ON mpidr=0x%x stub=0x%llx rc=%d\n",
 +		    topology->cpus[lh_park_logical].phys_id, stub_pa, lh_rc);
++		if (lh_rc == 0 && mb != NULL) {
++			uint32_t lh_magic = mb[0];
++			uint64_t lh_hb0 = ((volatile uint64_t *)mb)[3];
++
++			IOSleep(200);
++			IOLog("SWEET CPU: linuxpark: stub magic=0x%x heartbeat %llu -> %llu\n",
++			    lh_magic, lh_hb0, ((volatile uint64_t *)mb)[3]);
++		}
 +	}
  	/* Publish exactly once, after every selected CPU has completed initCPU(). */
