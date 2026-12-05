@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1855,9 +1855,234 @@
+@@ -1855,9 +1855,246 @@
  		    ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
  		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
  		    exit_reason_desc ? exit_reason_desc : "none", sweet_ufd);
@@ -211,23 +211,35 @@
 +	}
 +}
 +
-+/* crash loops: log the first 2 deaths of each process name, then every 25th */
++/*
++ * crash loops: log the first 2 deaths of each process name, then every 25th. The first 3 crashes of a
++ * name by a crash signal (not SIGKILL) also get the reason text and backtrace (0198, from p3s; before,
++ * only a name's first death of any kind got one, so a crash after a kill had none).
++ */
++#define SWEET_EXIT_BACKTRACES 3
 +static int
-+sweet_exit_should_log(const char *name)
++sweet_exit_should_log(const char *name, bool crash, bool *first_crash)
 +{
-+	static struct { char n[17]; uint32_t c; } seen[96];
++	static struct { char n[17]; uint32_t c; uint8_t crashes; } seen[96];
 +	static uint32_t nseen;
++	*first_crash = false;
 +	for (uint32_t i = 0; i < nseen; i++) {
 +		if (!strncmp(seen[i].n, name, 16)) {
 +			uint32_t c = ++seen[i].c;
-+			return c <= 2 || (c % 25) == 0 ? (int)c : 0;
++			if (crash && seen[i].crashes < SWEET_EXIT_BACKTRACES) {
++				seen[i].crashes++;
++				*first_crash = true;
++			}
++			return c <= 2 || (c % 25) == 0 || *first_crash ? (int)c : 0;
 +		}
 +	}
 +	if (nseen < 96) {
 +		strlcpy(seen[nseen].n, name, sizeof(seen[nseen].n));
 +		seen[nseen].c = 1;
++		seen[nseen].crashes = crash ? 1 : 0;
 +		nseen++;
 +	}
++	*first_crash = crash;
 +	return 1;
 +}
 +#endif
@@ -235,7 +247,7 @@
  void
  proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  {
-@@ -1875,7 +2100,38 @@
+@@ -1875,7 +2100,39 @@
  		proc_handle_critical_exit(p, rv);
  	}
  
@@ -250,7 +262,8 @@
 +	    !(PROC_HAS_EXITREASON(p) && p->p_exit_reason->osr_namespace == 1 && p->p_exit_reason->osr_code == 9) &&
 +	    !(WIFSIGNALED(rv) && WTERMSIG(rv) == SIGHUP)) {
 +		static int sweet_exit_logs;
-+		int nth = sweet_exit_should_log(p->p_comm);
++		bool first_crash = false;
++		int nth = sweet_exit_should_log(p->p_comm, WIFSIGNALED(rv) && WTERMSIG(rv) != SIGKILL, &first_crash);
 +		if (nth && sweet_exit_logs < 300) {
 +			char sl[184];
 +			char *desc = PROC_HAS_EXITREASON(p) ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
@@ -262,8 +275,8 @@
 +			    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL,
 +			    (proc_getcsflags(p) & CS_KILLED) ? " CS_KILLED" : "", desc != NULL ? desc : "");
 +			sweet_mali_log_str(sl);
-+			/* the reason text, for the first death of each name (we are on the dying thread) */
-+			if (nth == 1 && p == current_proc() && WIFSIGNALED(rv) && WTERMSIG(rv) != SIGKILL) {
++			/* the reason text and backtrace, for the first 3 crashes of each name (we are on the dying thread) */
++			if (first_crash && p == current_proc()) {
 +				sweet_crash_messages(p);
 +			}
 +		}

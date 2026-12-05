@@ -113,6 +113,14 @@ static char mali_keep[24576];
 static uint32_t mali_keep_len;
 static char mali_keep_fb[16384];          /* display lines ("fb "): own room, the main buffer is full of dvfs/wifi by the time video plays */
 static uint32_t mali_keep_fb_len;
+/*
+ * 0198 (from p3s): exits and crash backtraces ("crash:") get their own room, replayed last. The main buffer
+ * was full of wifi/dvfs lines early and the 128 KiB ring held only the last ~80 s, so a first crash and its
+ * backtrace were in neither.
+ */
+static char mali_keep_crash[16384];
+static uint32_t mali_keep_crash_len;
+static uint32_t mali_scaler_opens;
 static void mali_log(const char *fmt, ...) __printflike(1, 2);
 static void
 mali_log(const char *fmt, ...)
@@ -122,13 +130,32 @@ mali_log(const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
+	/* 0198: "fb scaler open by <name> type N" repeats hundreds of times in the Lock Screen editor, filling
+	 * the display keep and much of the ring: the first 8 opens, then every 256th with the count */
+	if (!strncmp(line, "fb scaler open by ", 18)) {
+		uint32_t k = (uint32_t)OSIncrementAtomic((volatile SInt32 *)&mali_scaler_opens) + 1;
+		if (k > 8) {
+			if (k % 256 != 0) {
+				return;
+			}
+			size_t l = strlen(line);
+			snprintf(line + l, sizeof(line) - l, " (%u opens)", k);
+		}
+	}
 	printf("sweet_mali: %s\n", line);
 	s21_plog(line);
 	/* job failures/timeouts are also kept for the replay before a recovery reboot (sweet_mali_keep_dump) */
 	/* ... and the clock settings and present-copy timings, which the 128 KiB ring loses by the end of a run (run164) */
-	if (!strncmp(line, "job ", 4) || !strncmp(line, "fault", 5) || !strncmp(line, "recover", 7) ||
+	if (!strncmp(line, "crash:", 6)) {
+		uint32_t n = (uint32_t)strlen(line);
+		uint32_t at = (uint32_t)OSAddAtomic((SInt32)(n + 1), (volatile SInt32 *)&mali_keep_crash_len);
+		if (at + n + 1 <= sizeof(mali_keep_crash)) {
+			memcpy(mali_keep_crash + at, line, n);
+			mali_keep_crash[at + n] = '\n';
+		}
+	} else if (!strncmp(line, "job ", 4) || !strncmp(line, "fault", 5) || !strncmp(line, "recover", 7) ||
 	    !strncmp(line, "dvfs", 4) || !strncmp(line, "gpucomp:", 8) || !strncmp(line, "chg:", 4) || !strncmp(line, "keys:", 5) ||
-	    !strncmp(line, "crash:", 6) || !strncmp(line, "wifi", 4)) {
+	    !strncmp(line, "wifi", 4)) {
 		/* several threads log (governor, charger, keys, exits): reserve the space atomically */
 		uint32_t n = (uint32_t)strlen(line);
 		uint32_t at = (uint32_t)OSAddAtomic((SInt32)(n + 1), (volatile SInt32 *)&mali_keep_len);
@@ -170,6 +197,19 @@ sweet_mali_keep_dump(void)
 		}
 		ln[n] = 0;
 		i++;
+		if (n) {
+			s21_plog(ln);
+		}
+	}
+	/* 0198: the exits and crash backtraces last, so the ring ends with them */
+	for (uint32_t k = 0, ce = mali_keep_crash_len < sizeof(mali_keep_crash) ? mali_keep_crash_len :
+	    (uint32_t)sizeof(mali_keep_crash); k < ce;) {
+		uint32_t n = 0;
+		while (k < ce && mali_keep_crash[k] != '\n' && n < sizeof(ln) - 4) {
+			ln[n++] = mali_keep_crash[k++];
+		}
+		ln[n] = 0;
+		k++;
 		if (n) {
 			s21_plog(ln);
 		}
