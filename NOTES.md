@@ -822,4 +822,10 @@ mismatch cannot keep 0204 out. Untested on the phone.
 AppleCLCD (IOMFBBrightnessLevel) and on the backlight (brightness, brightness-nits), after Jesvi-iOS's
 MiniIOMobileFramebuffer.cpp (APSL, user's consent). `sweetbl=1`: DSIM0 (0x19ec0000) FIFO writes 9F A5 A5, F0 5A 5A,
 51 DBV(2), F7 0F, F0 A5 A5, 9F 5A 5A (s6e3had unbound3 = p3). Slider 0..65536 -> 2 + 498 s^2 nits; 500 nits = DBV
-0x3FF. `bl:` lines log every key iOS sets (first 24) and each level sent. Untested.
+0x3FF. `bl:` lines log every key iOS sets (first 24) and each level sent. Log 61 (kit 58): 512 levels sent, 0
+failed, DBV 0x8..0x34c; the user: "o controle de luz funcionou perfeitamente".
+
+**0209 (2026-12-05): height between.** With `sweetdpuscale=2`, `sweetdpuh=N` (3118..3200, even) gives N rows in the
+middle and (3200 - N) / 2 black above and below; e.g. 3160: 20 rows each, 1.3 % stretch. Log 61 (kit 58, =2):
+`dpu scale: on ... -> 1440x3200 at y 0`, DPP cfg errors 0, 2100 flips, 0 late, TE 60.3 Hz. The user asked for
+"a little black above and below".
