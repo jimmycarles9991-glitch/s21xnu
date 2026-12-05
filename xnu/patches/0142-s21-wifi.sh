@@ -136,6 +136,31 @@ patch -p0 <<'EOF_REDWOOD_EPOCH'
 @@ -857,0 +865 @@
 +		r->epoch = 1;
 EOF_REDWOOD_EPOCH
+# W5 diag2 (2026-12-05): at the first ioctl timeout, compare the last submitted
+# control item as seen through the cacheable pool mapping vs an uncached alias of
+# the same physical page, plus the BAR0 window register. Distinguishes host-side
+# coherency (stale cache) from device-side DMA/doorbell failure.
+patch -p0 <<'EOF_REDWOOD_W5_DIAG2'
+--- bsd/dev/redwood_bcm4375.c
++++ bsd/dev/redwood_bcm4375.c
+@@ -1545,4 +1545,16 @@
+ 		blog("ioctl %u timed out: shared flags %#x%s%s, control ring w %u r %u (device r %u)", cmd, flags,
+ 		    (flags & SH_ASSERT) ? " ASSERT" : "", (flags & SH_TRAP) ? " TRAP" : "", rings[RING_CTRL_SUBMIT].w_ptr,
+ 		    rings[RING_CTRL_SUBMIT].r_ptr, idx_read(rings[RING_CTRL_SUBMIT].r_idx_addr));
++		{
++			struct ring *sr = &rings[RING_CTRL_SUBMIT];
++			uint16_t last = sr->w_ptr == 0 ? (uint16_t)(sr->depth - 1) : (uint16_t)(sr->w_ptr - 1);
++			const uint8_t *item_c = sr->buf + (size_t)last * sr->item_len;
++			uint64_t item_phys = bus->pool_phys + ((uintptr_t)item_c - (uintptr_t)pool);
++			uint8_t *alias = (uint8_t *)ml_io_map_unmappable((vm_offset_t)item_phys, 0x1000, VM_WIMG_IO);
++			const uint8_t *item_a = alias != NULL ? alias : item_c;
++
++			blog("w5diag: item %u phys %llx cached %02x%02x%02x%02x alias %02x%02x%02x%02x mb_int %#x bar0win %#x",
++			    last, (unsigned long long)item_phys, item_c[0], item_c[1], item_c[2], item_c[3],
++			    item_a[0], item_a[1], item_a[2], item_a[3], pcie2_read(mb_int), r32(cfg, CFG_BAR0_WINDOW));
++		}
+ 		console_dump("(an ioctl timed out)");
+EOF_REDWOOD_W5_DIAG2
 # Keep only the doorbell readback diagnostic. Both the legacy offset change
 # (0x140/0x144) and the b1lte magic value (0x12345678) were tested on the device
 # and are negative: the firmware still never consumes the control ring. The
