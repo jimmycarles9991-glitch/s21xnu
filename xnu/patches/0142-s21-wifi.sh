@@ -143,7 +143,7 @@ EOF_REDWOOD_EPOCH
 patch -p0 <<'EOF_REDWOOD_W5_DIAG2'
 --- bsd/dev/redwood_bcm4375.c
 +++ bsd/dev/redwood_bcm4375.c
-@@ -1545,4 +1545,32 @@
+@@ -1545,4 +1545,53 @@
  		blog("ioctl %u timed out: shared flags %#x%s%s, control ring w %u r %u (device r %u)", cmd, flags,
  		    (flags & SH_ASSERT) ? " ASSERT" : "", (flags & SH_TRAP) ? " TRAP" : "", rings[RING_CTRL_SUBMIT].w_ptr,
  		    rings[RING_CTRL_SUBMIT].r_ptr, idx_read(rings[RING_CTRL_SUBMIT].r_idx_addr));
@@ -173,6 +173,27 @@ patch -p0 <<'EOF_REDWOOD_W5_DIAG2'
 +				delay(500000);
 +				blog("w5diag3: after regrant+bell completion w %u (was %u)", idx_read(sr->r_idx_addr), cw0);
 +				{ extern void sweet_s2mpu_fault_dump(void); sweet_s2mpu_fault_dump(); }
++				/* Diag5: doorbell location sweep. Upstream uses core+0x140/0x144;
++				 * rev64 vendor uses +0xa20/0xa24 (current, readback 1/1, consumed
++				 * never). Neither was tried at wrapper base (+0x100000). Try each
++				 * pair (mb1 hostready then mb0 ring-bell) and watch completion. */
++				{
++					static const uint32_t cand[3][2] = {
++						{ 0x140, 0x144 }, { 0x100140, 0x100144 }, { 0x100a20, 0x100a24 },
++					};
++
++					for (int ci = 0; ci < 3; ci++) {
++						pcie2_write(cand[ci][1], 1);
++						pcie2_write(cand[ci][0], 1);
++						(void)pcie2_read(cand[ci][0]);
++						delay(300000);
++						blog("w5diag5: cand mb1=%#x mb0=%#x completion w %u (rb %#x/%#x)",
++						    cand[ci][1], cand[ci][0], idx_read(sr->r_idx_addr),
++						    pcie2_read(cand[ci][1]), pcie2_read(cand[ci][0]));
++					}
++					pcie2_write(h2d_mb1, 1);
++					pcie2_write(h2d_mb0, 1);
++				}
 +			}
 +		}
  		console_dump("(an ioctl timed out)");

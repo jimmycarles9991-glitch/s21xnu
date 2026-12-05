@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -120,6 +120,26 @@
+@@ -120,6 +120,32 @@
  	/* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
  	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
  		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
@@ -20,6 +20,12 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +			lh_park_logical = 3;
 +			IOLog("SWEET CPU: linuxpark: parking cpu=%u mpidr=0x%x carveout=0x%llx\n",
 +			    lh_park_logical, topology->cpus[lh_park_logical].phys_id, lh_carve);
++			{
++				char ln[160];
++				snprintf(ln, sizeof(ln), "linuxpark: parking cpu=%u mpidr=0x%x carveout=0x%llx",
++				    lh_park_logical, topology->cpus[lh_park_logical].phys_id, lh_carve);
++				sweet_mali_log_str(ln);
++			}
 +		}
 +	}
  	for (unsigned int i = 0; i < topology->num_cpus; i++) {
@@ -28,7 +34,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +			continue;
 +		}
  		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
-@@ -141,4 +161,41 @@
+@@ -141,4 +161,47 @@
  		IOLog("SWEET CPU: cpu=%u mpidr=0x%x came alive; SGI1 OK\n",
  		    i, topology->cpus[i].phys_id);
  	}
@@ -67,6 +73,12 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 +			IOSleep(200);
 +			IOLog("SWEET CPU: linuxpark: stub magic=0x%x heartbeat %llu -> %llu\n",
 +			    lh_magic, lh_hb0, ((volatile uint64_t *)mb)[3]);
++			{
++				char ln[160];
++				snprintf(ln, sizeof(ln), "linuxpark: stub magic=0x%x heartbeat %llu -> %llu",
++				    lh_magic, lh_hb0, ((volatile uint64_t *)mb)[3]);
++				sweet_mali_log_str(ln);
++			}
 +		}
 +	}
  	/* Publish exactly once, after every selected CPU has completed initCPU(). */
