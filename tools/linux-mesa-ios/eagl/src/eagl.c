@@ -118,6 +118,9 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 #define GL_UNPACK_ROW_LENGTH            0x0cf2
 #define GL_UNPACK_ALIGNMENT             0x0cf5
 #define GL_PACK_ROW_LENGTH              0x0d02
+#define GL_PACK_SKIP_ROWS               0x0d03
+#define GL_PACK_SKIP_PIXELS             0x0d04
+#define GL_PIXEL_PACK_BUFFER_BINDING    0x88ed
 #define GL_PACK_ALIGNMENT               0x0d05
 #define GL_TEXTURE_2D                   0x0de1
 #define GL_UNSIGNED_BYTE                0x1401
@@ -400,6 +403,7 @@ static int trace_function = -1, trace_function_after = 1;       /* boot-arg gltr
 static int trace_function_met;                                  /* ... CoreAnimation makes of its function N with no program */
 static float trace_place[4];                    /* boot-arg gltrace_place=X0,Y0,X1,Y1: of those frames, only the draws that touch this */
 static int trace_placed, trace_placing;         /* ... is set; ... and this frame is one of them */
+static int trace_area;                          /* gltrace_area=1: compare the 90x90 glyph draw before and after */
 static int trace_look;                          /* boot-arg gltrace_look=1: ... and what each of them left in the middle of itself */
 static int trace_shaders;                       /* boot-arg gltrace_shaders=1: the text of the shaders of every program that draws */
 static int trace_uniforms_on;                   /* boot-arg gltrace_uniforms=1: and what every traced draw gave its program */
@@ -2558,6 +2562,113 @@ half_float(uint16_t half)
 static bool trace_middle_pixel(struct eagl *e, uint8_t pixel[4], int *px, int *py);
 static size_t noprog_text(char *out, size_t n);
 
+#define TRACE_AREA_LIMIT 96
+
+static __thread struct {
+	GLint box[4];
+	GLint framebuffer;
+	GLuint texture;
+	unsigned samples;
+	bool pending;
+	uint8_t before[TRACE_AREA_LIMIT * TRACE_AREA_LIMIT * 4];
+} glyph_trace;
+
+static bool
+glyph_trace_read(const GLint box[4], uint8_t *pixels)
+{
+	GLint pack = 0, row_length = 0, skip_rows = 0, skip_pixels = 0, buffer = 0;
+	GLint draw = 0, read = 0;
+
+	glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &buffer);
+	glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+	glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
+	glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	if (buffer || row_length || skip_rows || skip_pixels || draw != read || draw != glyph_trace.framebuffer) {
+		return false;
+	}
+	glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+	glReadPixels(box[0], box[1], box[2], box[3], GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	glPixelStorei(GL_PACK_ALIGNMENT, pack);
+	return glGetError() == 0;
+}
+
+static void
+glyph_trace_begin(struct eagl *e, const float low[2], const float high[2])
+{
+	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	const GLfloat *m = e->matrix != NULL ? e->matrix : identity;
+	float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
+	GLint view[4] = { 0, 0, 0, 0 };
+
+	glGetIntegerv(GL_VIEWPORT, view);
+	for (unsigned i = 0; i < 4; i++) {
+		float x = (i & 1) ? high[0] : low[0], y = (i & 2) ? high[1] : low[1];
+		float w = m[3] * x + m[7] * y + m[15];
+		float clip[2] = { m[0] * x + m[4] * y + m[12], m[1] * x + m[5] * y + m[13] };
+
+		if (!(w > 0)) {
+			return;
+		}
+		for (unsigned axis = 0; axis < 2; axis++) {
+			float ndc = clip[axis] / w;
+			if (!(ndc >= -1 && ndc <= 1)) {
+				return;
+			}
+			float p = view[axis] + (ndc + 1) * 0.5f * view[axis + 2];
+			lo[axis] = p < lo[axis] ? p : lo[axis];
+			hi[axis] = p > hi[axis] ? p : hi[axis];
+		}
+	}
+	for (unsigned axis = 0; axis < 2; axis++) {
+		GLint first = (GLint)lo[axis], last = (GLint)hi[axis];
+		if ((float)last < hi[axis]) {
+			last++;
+		}
+		if (first < 0 || last <= first || last - first > TRACE_AREA_LIMIT) {
+			return;
+		}
+		glyph_trace.box[axis] = first;
+		glyph_trace.box[axis + 2] = last - first;
+	}
+	glyph_trace.framebuffer = (GLint)e->framebuffer;
+	glyph_trace.texture = e->bound[0];
+	glyph_trace.samples++;
+	glyph_trace.pending = glyph_trace_read(glyph_trace.box, glyph_trace.before);
+	if (!glyph_trace.pending) {
+		say("gl-at: glyph f%u d%u: before read unavailable\n", e->frames + 1, e->draws);
+	}
+}
+
+static void
+glyph_trace_end(struct eagl *e)
+{
+	uint8_t after[TRACE_AREA_LIMIT * TRACE_AREA_LIMIT * 4];
+	unsigned changed = 0, white = 0, total;
+
+	if (!glyph_trace.pending) {
+		return;
+	}
+	glyph_trace.pending = false;
+	if (!glyph_trace_read(glyph_trace.box, after)) {
+		say("gl-at: glyph f%u d%u: after read unavailable\n", e->frames + 1, e->draws);
+		return;
+	}
+	total = (unsigned)(glyph_trace.box[2] * glyph_trace.box[3]);
+	for (unsigned i = 0; i < total * 4; i += 4) {
+		const uint8_t *src = glyph_trace.before + i, *dst = after + i;
+
+		changed += memcmp(src, dst, 4) != 0;
+		white += dst[0] >= 235 && dst[1] >= 235 && dst[2] >= 235 &&
+		    (src[0] < 235 || src[1] < 235 || src[2] < 235);
+	}
+	say("gl-at: glyph f%u d%u fb%u tex%u: %dx%d at %d,%d; changed %u/%u, became white %u\n",
+	    e->frames + 1, e->draws, e->framebuffer, glyph_trace.texture, glyph_trace.box[2], glyph_trace.box[3],
+	    glyph_trace.box[0], glyph_trace.box[1], changed, total, white);
+}
+
 /* gltrace_place: a line about a draw, if any of its first corners is inside the rectangle (or the rectangle inside them). */
 static void
 trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
@@ -2624,6 +2735,21 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 		    (top > trace_place[3] || top + (float)box[3] < trace_place[1]))) {
 			return;
 		}
+	}
+	if (trace_area) {
+		GLint width = 0, height = 0;
+
+		if (glyph_trace.samples >= 48 || e->bound[0] == 0) {
+			return;
+		}
+		glActiveTexture(GL_TEXTURE0);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+		glActiveTexture(GL_TEXTURE0 + e->unit);
+		if (width == 90 && height == 90) {
+			glyph_trace_begin(e, low, high);
+		}
+		return;
 	}
 	trace_listed = 1;
 	trace_middle[0] = (low[0] + high[0]) / 2;
@@ -4430,6 +4556,9 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 		}
 	}
 	draw_variant_end(e, variant);
+	if (trace_area) {
+		glyph_trace_end(e);
+	}
 	icon_probe_display(e, 0, NULL, first, count);
 	if (trace_listed) {
 		trace_placed_look(e);
@@ -4478,6 +4607,9 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		}
 	}
 	draw_variant_end(e, variant);
+	if (trace_area) {
+		glyph_trace_end(e);
+	}
 	icon_probe_display(e, type, indices, 0, count);
 	if (trace_listed) {
 		trace_placed_look(e);
@@ -6226,6 +6358,7 @@ static void __attribute__((constructor)) install(void)
 		}
 		trace_lit = strstr(arguments, "gltrace_lit=1") != NULL;
 		trace_look = strstr(arguments, "gltrace_look=1") != NULL;
+		trace_area = strstr(arguments, "gltrace_area=1") != NULL;
 		trace_shaders = strstr(arguments, "gltrace_shaders=1") != NULL;
 		function_numbers = strstr(arguments, "glnumbers=1") != NULL;
 		trace_uniforms_on = strstr(arguments, "gltrace_uniforms=1") != NULL;

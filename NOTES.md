@@ -852,3 +852,13 @@ Metal path (MIT, commit 1b184e5; user's consent "vai dar pra aproveitar bastante
 - Next: boot with `sweetmetal=2 s21metal=1` and the `--metal` pack; look for "S21METAL-kernel:" and
   "user: metal:" lines (device open, pipelines). Unknowns: whether Metal accepts the accelerator port
   (Jesvi's -initWithAcceleratorPort: ignores it), and the IOSurface import of CAMetalLayer drawables.
+
+**Call button probe (2026-12-05).** Log 60, frame 700: draw 28 painted the green circle; draw 29
+used a 90 x 90 texture and white modulation with the same center. That pixel stayed green. This does
+not establish whether the rest of the glyph was painted. Add the opt-in `gltrace_area=1` to a bounded
+`gltrace_place` trace, e.g. `gltrace=1-99999 gltrace_place=518,1910,608,2000 gltrace_area=1`. The
+probe reads the same framebuffer region immediately before and after the selected draw, counts changed
+RGBA pixels and pixels newly near white, and keeps at most 48 samples per thread. It labels failed reads
+instead of treating them as zero change. The 90 x 90 filter and 96 x 96 readback limit keep this diagnostic
+specific to small glyphs. Host GL stubs covered a white arc off-center, zero changes, incompatible pack
+buffer, readback error and an oversized region. The iOS binary build and a new phone log are pending.
