@@ -143,7 +143,7 @@ EOF_REDWOOD_EPOCH
 patch -p0 <<'EOF_REDWOOD_W5_DIAG2'
 --- bsd/dev/redwood_bcm4375.c
 +++ bsd/dev/redwood_bcm4375.c
-@@ -1545,4 +1545,16 @@
+@@ -1545,4 +1545,31 @@
  		blog("ioctl %u timed out: shared flags %#x%s%s, control ring w %u r %u (device r %u)", cmd, flags,
  		    (flags & SH_ASSERT) ? " ASSERT" : "", (flags & SH_TRAP) ? " TRAP" : "", rings[RING_CTRL_SUBMIT].w_ptr,
  		    rings[RING_CTRL_SUBMIT].r_ptr, idx_read(rings[RING_CTRL_SUBMIT].r_idx_addr));
@@ -158,6 +158,21 @@ patch -p0 <<'EOF_REDWOOD_W5_DIAG2'
 +			blog("w5diag: item %u phys %llx cached %02x%02x%02x%02x alias %02x%02x%02x%02x mb_int %#x bar0win %#x",
 +			    last, (unsigned long long)item_phys, item_c[0], item_c[1], item_c[2], item_c[3],
 +			    item_a[0], item_a[1], item_a[2], item_a[3], pcie2_read(mb_int), r32(cfg, CFG_BAR0_WINDOW));
++			{
++				/* Diag3: if the device still has not consumed, re-grant the pool
++				 * to PCIE_GEN2 (7), PCIE_GEN4 (11) and DEFAULT (12), ring again
++				 * and see if the completion index moves. */
++				extern uint64_t sweet_s2mpu_grant(uint64_t, uint64_t, uint64_t);
++				uint16_t cw0 = idx_read(sr->r_idx_addr);
++				static const uint64_t subs[3] = { 7, 11, 12 };
++
++				for (int gi = 0; gi < 3; gi++)
++					for (uint64_t a = 0x92400000ULL; a < 0x92800000ULL; a += 0x8000ULL)
++						(void)sweet_s2mpu_grant(subs[gi], a, 0x8000ULL);
++				pcie2_write(h2d_mb0, 1);
++				delay(500000);
++				blog("w5diag3: after regrant+bell completion w %u (was %u)", idx_read(sr->r_idx_addr), cw0);
++			}
 +		}
  		console_dump("(an ioctl timed out)");
 EOF_REDWOOD_W5_DIAG2
@@ -127606,6 +127621,13 @@ hvc5(uint64_t f, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 	__asm__ volatile ("dsb sy\n\thvc #0\n\tdsb sy" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4) : :
 	    "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
 	return x0;
+}
+
+/* 0142 diag3: exported for redwood_bcm4375.c's W5 diagnostic */
+uint64_t
+sweet_s2mpu_grant(uint64_t sub, uint64_t base, uint64_t size)
+{
+	return hvc5(S2MPU_HVC, sub, base, size, S2MPU_RW);
 }
 
 static int
