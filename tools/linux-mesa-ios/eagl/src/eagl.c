@@ -1235,7 +1235,8 @@ surface_to_texture(struct eagl *e, struct image *image)
 		return;
 	}
 	base = planar ? IOSurfaceGetBaseAddressOfPlane(surface, image->plane) : IOSurfaceGetBaseAddress(surface);
-	bool trace_upload = trace_area && !image->target && !planar && base != NULL &&
+	/* attachImage can mark a sampled glyph as a target; include both kinds. */
+	bool trace_upload = trace_area && !planar && base != NULL &&
 	    image->width == GLYPH_SIZE && image->height == GLYPH_SIZE && row >= GLYPH_SIZE * 4 &&
 	    IOSurfaceGetPixelFormat(surface) == 0 && pixel == 4 && image->type == GL_UNSIGNED_BYTE &&
 	    (image->format == GL_RGBA || image->format == GL_BGRA);

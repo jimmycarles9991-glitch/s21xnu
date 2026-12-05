@@ -870,7 +870,8 @@ Extend the same opt-in trace to count nonzero bytes in each original channel (`s
 in the prepared upload (`upA`), and nonzero level-zero texture alpha at draw time (`texA`). The
 texture read uses a temporary read-only framebuffer binding, restores the read binding and pack
 alignment, is bounded to 90 x 90 and shares the existing sample cap; -1 marks unavailable texture
-readback. Source counts are emitted for nonplanar four-byte format-0 copy uploads when available.
+readback. Source counts are emitted for nonplanar four-byte format-0 copy uploads when available, including
+attachImage surfaces marked as targets before they are sampled.
 Texture storage alpha is measured before sampling and does not include shader/channel swizzles.
 No channel interpretation or rendering behavior was deliberately changed. Host stubs passed
 source channel counts with row padding, zero and positive texture alpha, framebuffer restoration,
