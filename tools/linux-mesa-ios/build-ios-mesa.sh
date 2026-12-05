@@ -309,7 +309,7 @@ if [[ "${S21_AIR:-0}" == 1 ]]; then
    xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" -O1 -fno-objc-arc -DS21 \
       -I"$RWM" -I"$RWM_INC" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc \
       -Wl,-undefined,dynamic_lookup \
-      -o "$OUT_DIR/RedwoodMetal.bundle/RedwoodMetal" "$RWM/redwoodmetal.m" "$RWM/redwooddrawable.m" \
+      -o "$WORK_DIR/RedwoodMetal" "$RWM/redwoodmetal.m" "$RWM/redwooddrawable.m" \
       > "$WORK_DIR/rwm.log" 2>&1
    rwm_rc=$?
    set -e
@@ -317,8 +317,11 @@ if [[ "${S21_AIR:-0}" == 1 ]]; then
    grep -E "error:|warning: .*undeclared|fatal" "$WORK_DIR/rwm.log" | head -120 || true
    grep -c "error:" "$WORK_DIR/rwm.log" | sed 's/^/RedwoodMetal errors: /' || true
    if [[ $rwm_rc == 0 ]]; then
+      # signed on its own, outside the bundle: no _CodeSignature/ directory to carry (the drop
+      # writes one level of bundle directory and nothing deeper)
+      codesign -f -s - "$WORK_DIR/RedwoodMetal"
+      cp "$WORK_DIR/RedwoodMetal" "$OUT_DIR/RedwoodMetal.bundle/RedwoodMetal"
       cp "$RWM/Info.plist" "$OUT_DIR/RedwoodMetal.bundle/Info.plist"
-      codesign -f -s - "$OUT_DIR/RedwoodMetal.bundle/RedwoodMetal"
       echo "dynamic lookups left for load time:"
       nm -u "$OUT_DIR/RedwoodMetal.bundle/RedwoodMetal" | grep -E "OBJC_CLASS|OBJC_METACLASS|_rw|_s21" | head -40 || true
    else
