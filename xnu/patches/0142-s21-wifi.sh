@@ -640,16 +640,7 @@ fw_read(const char *path, const char *name, uint64_t *size)
 	return data;
 }
 
-/* forward declarations: fw_embedded() and the embedded arrays are defined below (the arrays are
- * generated from the blob files further down this heredoc) */
-unsigned char fw_bcm4375_sta_bin[];
-unsigned char fw_bcm4375_clm_blob[];
-unsigned char fw_bcm4375_nvram_txt[];
-unsigned char fw_bcm4375_b1_hcd[];
-unsigned int fw_bcm4375_sta_bin_len;
-unsigned int fw_bcm4375_clm_blob_len;
-unsigned int fw_bcm4375_nvram_txt_len;
-unsigned int fw_bcm4375_b1_hcd_len;
+/* fw_embedded() is defined below, after the embedded arrays it indexes */
 static const uint8_t *fw_embedded(const char *name, uint64_t *size);
 
 static const uint8_t *
@@ -678,39 +669,6 @@ fw_file(const char *name, uint64_t *size)
 		wlog("no firmware %s (embedded /fw or /usr/local/etc/wifi)", name);
 	}
 	return data;
-}
-
-/* ---- embedded firmware (built in, no /fw filesystem needed) ----------- */
-
-struct fw_embed {
-	const char *name;
-	const uint8_t *data;
-	uint64_t    size;
-};
-
-static const struct fw_embed fw_embed[] = {
-	{ "bcm4375-sta.bin",     fw_bcm4375_sta_bin,     fw_bcm4375_sta_bin_len },
-	{ "bcmdhd_sta.bin",      fw_bcm4375_sta_bin,     fw_bcm4375_sta_bin_len },
-	{ "bcmdhd_sta.bin_b1",   fw_bcm4375_sta_bin,     fw_bcm4375_sta_bin_len },
-	{ "bcm4375-clm.blob",    fw_bcm4375_clm_blob,    fw_bcm4375_clm_blob_len },
-	{ "bcmdhd_clm.blob",     fw_bcm4375_clm_blob,    fw_bcm4375_clm_blob_len },
-	{ "bcm4375-nvram-semco.txt", fw_bcm4375_nvram_txt, fw_bcm4375_nvram_txt_len },
-	{ "bcmdhd_nvram.txt",    fw_bcm4375_nvram_txt,   fw_bcm4375_nvram_txt_len },
-	{ "nvram.txt",           fw_bcm4375_nvram_txt,   fw_bcm4375_nvram_txt_len },
-	{ "bcm4375B1-semco.hcd", fw_bcm4375_b1_hcd,      fw_bcm4375_b1_hcd_len },
-};
-
-static const uint8_t *
-fw_embedded(const char *name, uint64_t *size)
-{
-	for (unsigned i = 0; i < sizeof(fw_embed) / sizeof(fw_embed[0]); i++) {
-		if (strcmp(fw_embed[i].name, name) == 0) {
-			*size = fw_embed[i].size;
-			wlog("embedded %s %llu bytes", name, (unsigned long long)fw_embed[i].size);
-			return fw_embed[i].data;
-		}
-	}
-	return NULL;
 }
 
 unsigned char fw_bcm4375_clm_blob[] = {
@@ -3134,7 +3092,7 @@ unsigned char fw_bcm4375_clm_blob[] = {
   0x0c, 0x00, 0x01, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x52, 0x00, 0x00, 0x00,
   0x34, 0x02, 0x00, 0x00, 0xf4, 0x12, 0x00, 0x00, 0x75, 0x43, 0x00, 0x00
 };
-unsigned int fw_bcm4375_clm_blob_len = 29028;
+const unsigned int fw_bcm4375_clm_blob_len = 29028;
 unsigned char fw_bcm4375_sta_bin[] = {
   0x86, 0xf1, 0xdc, 0xbb, 0x86, 0xf1, 0x04, 0xbc, 0x86, 0xf1, 0x0f, 0xbc,
   0x86, 0xf1, 0x1d, 0xbc, 0x86, 0xf1, 0x2b, 0xbc, 0x86, 0xf1, 0x39, 0xbc,
@@ -111224,7 +111182,7 @@ unsigned char fw_bcm4375_sta_bin[] = {
   0x57, 0x49, 0x44, 0x3d, 0x30, 0x31, 0x2d, 0x31, 0x62, 0x34, 0x37, 0x37,
   0x32, 0x66, 0x64, 0x0a
 };
-unsigned int fw_bcm4375_sta_bin_len = 1297036;
+const unsigned int fw_bcm4375_sta_bin_len = 1297036;
 unsigned char fw_bcm4375_nvram_txt[] = {
   0x23, 0x42, 0x43, 0x4d, 0x34, 0x33, 0x37, 0x35, 0x42, 0x31, 0x20, 0x53,
   0x57, 0x42, 0x2d, 0x45, 0x34, 0x33, 0x20, 0x52, 0x30, 0x33, 0x20, 0x53,
@@ -112364,7 +112322,7 @@ unsigned char fw_bcm4375_nvram_txt[] = {
   0x66, 0x63, 0x63, 0x70, 0x77, 0x72, 0x63, 0x68, 0x31, 0x33, 0x3d, 0x33,
   0x32, 0x0a
 };
-unsigned int fw_bcm4375_nvram_txt_len = 13634;
+const unsigned int fw_bcm4375_nvram_txt_len = 13634;
 unsigned char fw_bcm4375_b1_hcd[] = {
   0x4c, 0xfc, 0x46, 0x00, 0x00, 0x24, 0x00, 0x42, 0x52, 0x43, 0x4d, 0x63,
   0x66, 0x67, 0x53, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x01,
@@ -127097,7 +127055,41 @@ unsigned char fw_bcm4375_b1_hcd[] = {
   0x84, 0x00, 0x36, 0x00, 0x1c, 0x00, 0x36, 0x00, 0xec, 0xeb, 0x22, 0x00,
   0x4e, 0xfc, 0x04, 0xff, 0xff, 0xff, 0xff
 };
-unsigned int fw_bcm4375_b1_hcd_len = 176755;
+const unsigned int fw_bcm4375_b1_hcd_len = 176755;
+
+/* ---- embedded firmware (built in, no /fw filesystem needed) ----------- */
+
+struct fw_embed {
+	const char *name;
+	const uint8_t *data;
+	uint64_t    size;
+};
+
+static const struct fw_embed fw_embed[] = {
+	{ "bcm4375-sta.bin",     fw_bcm4375_sta_bin,     fw_bcm4375_sta_bin_len },
+	{ "bcmdhd_sta.bin",      fw_bcm4375_sta_bin,     fw_bcm4375_sta_bin_len },
+	{ "bcmdhd_sta.bin_b1",   fw_bcm4375_sta_bin,     fw_bcm4375_sta_bin_len },
+	{ "bcm4375-clm.blob",    fw_bcm4375_clm_blob,    fw_bcm4375_clm_blob_len },
+	{ "bcmdhd_clm.blob",     fw_bcm4375_clm_blob,    fw_bcm4375_clm_blob_len },
+	{ "bcm4375-nvram-semco.txt", fw_bcm4375_nvram_txt, fw_bcm4375_nvram_txt_len },
+	{ "bcmdhd_nvram.txt",    fw_bcm4375_nvram_txt,   fw_bcm4375_nvram_txt_len },
+	{ "nvram.txt",           fw_bcm4375_nvram_txt,   fw_bcm4375_nvram_txt_len },
+	{ "bcm4375B1-semco.hcd", fw_bcm4375_b1_hcd,      fw_bcm4375_b1_hcd_len },
+};
+
+static const uint8_t *
+fw_embedded(const char *name, uint64_t *size)
+{
+	for (unsigned i = 0; i < sizeof(fw_embed) / sizeof(fw_embed[0]); i++) {
+		if (strcmp(fw_embed[i].name, name) == 0) {
+			*size = fw_embed[i].size;
+			wlog("embedded %s %llu bytes", name, (unsigned long long)fw_embed[i].size);
+			return fw_embed[i].data;
+		}
+	}
+	return NULL;
+}
+
 
 
 const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);

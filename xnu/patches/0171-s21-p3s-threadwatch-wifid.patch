@@ -1,15 +1,3 @@
-diff --git a/osfmk/conf/files b/osfmk/conf/files
-index 9d98c50..cb06c5a 100644
---- a/osfmk/conf/files
-+++ b/osfmk/conf/files
-@@ -70,6 +70,7 @@ osfmk/UserNotification/KUNCUserNotifications.c	standard
-
- osfmk/kdp/kdp.c			optional config_kdp_interactive_debugging
- osfmk/kern/kern_stackshot.c	standard
-+osfmk/kern/sweet_threadwatch.c	standard
- osfmk/kdp/kdp_common.c		standard
- osfmk/kdp/kdp_udp.c		optional mach_kdp
- osfmk/kdp/kdp_core.c		optional mach_kdp
 diff --git a/osfmk/kern/sweet_threadwatch.c b/osfmk/kern/sweet_threadwatch.c
 new file mode 100644
 index 0000000..b4a93a3
