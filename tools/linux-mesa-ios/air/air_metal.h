@@ -156,6 +156,12 @@ struct rwa_texture_shape {
 struct rwa_texture *rwa_texture_create(struct rwa_device *device,
 				       const struct rwa_texture_shape *shape,
 				       char *why, size_t why_size);
+#ifdef S21_AIR
+/* A Mesa-owned linear render texture for CPU readback, independent of IOSurface import. */
+struct rwa_texture *rwa_texture_create_linear(struct rwa_device *device,
+                                              const struct rwa_texture_shape *shape,
+                                              char *why, size_t why_size);
+#endif
 void rwa_texture_destroy(struct rwa_texture *texture);
 
 /*

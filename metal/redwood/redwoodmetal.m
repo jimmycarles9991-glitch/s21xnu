@@ -496,6 +496,8 @@ static struct {
 	void (*compute_destroy)(struct rwa_compute *);
 	struct rwa_texture *(*texture_create)(struct rwa_device *,
 					      const struct rwa_texture_shape *, char *, size_t);
+	struct rwa_texture *(*texture_create_linear)(struct rwa_device *,
+					      const struct rwa_texture_shape *, char *, size_t);
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			     const unsigned[3], const void *, size_t, char *, size_t);
 	int (*texture_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -599,6 +601,7 @@ mesa_available(void)
 	*(void **)&mesa.compute_create = dlsym(mesa.handle, "rwa_compute_create");
 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
+	*(void **)&mesa.texture_create_linear = dlsym(mesa.handle, "rwa_texture_create_linear");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
@@ -4426,12 +4429,19 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	if (texture == NULL && took.surface != 0 && (took.rowBytes % 64 != 0 || force_copy) &&
 	    mesa.texture_create != NULL && mesa.texture_write != NULL) {
 		char why2[256];
-		struct rwa_texture *own = mesa.texture_create(_mesa, &shape, why2, sizeof(why2));
+		BOOL linear = prefer_copy && force_copy && mesa.texture_create_linear != NULL;
+		struct rwa_texture *own = linear
+		    ? mesa.texture_create_linear(_mesa, &shape, why2, sizeof(why2))
+		    : mesa.texture_create(_mesa, &shape, why2, sizeof(why2));
 
 		if (own == NULL) {
 			RW_AGAIN('E', "SURF", "no drawable: surface %u (%u bytes a row) could not be copied: %s\n",
 			    took.surface, took.rowBytes, why2);
 			return nil;
+		}
+		if (linear) {
+			RW_AGAIN('W', "SURF", "S21LINEAR76 id=%u %ux%u\n",
+			    took.surface, shape.width, shape.height);
 		}
 		if (prefer_copy && force_copy) {
 			RW_AGAIN('W', "SURF", "S21COPY74 backing id=%u size=%ux%u pitch=%u\n",

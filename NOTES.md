@@ -1,5 +1,9 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Kit76 / log81 (2026-12-06)
+- Kit75 is active on hardware (S21HEAP75, 32 MiB). Aegir writes colored BGRA IOSurfaces 489, 492 and 494, each 6/25 RGB and alpha. User reports black. The pool still reaches 512/512. First observed failure is a 16 KiB map in ctx 3; subsequent 2.25 MiB and ~10.66 MiB maps fail, then failures extend to ctx 0 and 2. These sizes alone do not prove the purpose of individual BOs. PosterBoard still aborts at kCARendererMetalCommandQueue=nil.
+- Kit76 requests DRM_FORMAT_MOD_LINEAR on the Mesa-owned BGRA backing only at the Aegir copy-back call. The original IOSurface lock, transfer and seed publication remain. Exports an optional separate AIR entry point. S21LINEAR76 confirms the selected backing was allocated; compare S21COPY74, pool failures, and visible result. This targets staging pressure as a hypothesis, not a demonstrated root cause.
+
 ## Kit75 (2026-12-06)
 - Reduce eager JM tiler heap from 128 to 32 MiB at the Panfrost BO allocation for AegirPoster under S21_IOS. Mesa sees the real size. Preserve Kit74 RedwoodMetal copy-back and normal heaps for other processes. S21HEAP75 marks selection in kernel log. Expect ~48 fewer 2 MiB leaf tables per fully mapped heap, depending on alignment. Validate device init, pool exhaustion, tiler overflow and visible wallpaper/thumbnail before claiming a fix.
 

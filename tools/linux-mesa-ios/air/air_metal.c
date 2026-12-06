@@ -1442,7 +1442,7 @@ struct rwa_surface_import {
 
 static struct rwa_texture *
 texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
-                 const struct rwa_surface_import *import, char *why, size_t why_size)
+                 const struct rwa_surface_import *import, bool linear, char *why, size_t why_size)
 {
    if (!shape) {
       say(why, why_size, "a texture with no descriptor");
@@ -1907,7 +1907,19 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       return texture;
    }
 
-   texture->res = device->screen->resource_create(device->screen, &templ);
+   if (linear) {
+      const uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+      if (!device->screen->resource_create_with_modifiers) {
+         say(why, why_size, "this GPU cannot explicitly create a linear texture");
+         free(texture);
+         return NULL;
+      }
+      templ.bind |= PIPE_BIND_LINEAR;
+      texture->res = device->screen->resource_create_with_modifiers(device->screen, &templ,
+                                                                     &modifier, 1);
+   } else {
+      texture->res = device->screen->resource_create(device->screen, &templ);
+   }
    if (!texture->res) {
       say(why, why_size, "the GPU driver would not allocate a %ux%ux%u %s of %s. After a few "
                          "dozen allocations in one boot this driver starts refusing outright "
@@ -1924,8 +1936,18 @@ rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *sh
                    char *why, size_t why_size)
 {
    RWA_GUARD();
-   return texture_of_shape(device, shape, NULL, why, why_size);
+   return texture_of_shape(device, shape, NULL, false, why, why_size);
 }
+
+#ifdef S21_AIR
+struct rwa_texture *
+rwa_texture_create_linear(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                          char *why, size_t why_size)
+{
+   RWA_GUARD();
+   return texture_of_shape(device, shape, NULL, true, why, why_size);
+}
+#endif
 
 
 #ifdef S21_AIR
@@ -2034,7 +2056,7 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
    const struct rwa_surface_import import = {
       .id = surface_id, .offset = offset, .row_bytes = row_bytes };
 
-   return texture_of_shape(device, shape, &import, why, why_size);
+   return texture_of_shape(device, shape, &import, false, why, why_size);
 }
 
 struct rwa_texture *
@@ -2057,7 +2079,7 @@ rwa_texture_from_surface_planes(struct rwa_device *device, const struct rwa_text
       .id = surface_id, .offset = offset, .row_bytes = row_bytes,
       .chroma_offset = chroma_offset, .chroma_row_bytes = chroma_row_bytes };
 
-   return texture_of_shape(device, shape, &import, why, why_size);
+   return texture_of_shape(device, shape, &import, false, why, why_size);
 }
 
 /*
@@ -2101,7 +2123,7 @@ rwa_texture_from_buffer(struct rwa_buffer *buffer, const struct rwa_texture_shap
       .id = (int)out.handle, .offset = (unsigned)offset, .row_bytes = (unsigned)row_bytes,
       .kind = "buffer" };
 
-   return texture_of_shape(device, shape, &import, why, why_size);
+   return texture_of_shape(device, shape, &import, false, why, why_size);
 }
 
 /* Metal's view casts, from Apple's table for -newTextureViewWithPixelFormat:textureType:
