@@ -1,0 +1,35 @@
+name: kit69-metal-pipeline
+on:
+  push:
+    branches: [codex/ci-kit69]
+    paths: [metal/redwood/**, tools/linux-mesa-ios/ciguard/**, .github/workflows/kit69-metal.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify format policy and rebuild two isolated components
+        run: |
+          set -euo pipefail
+          mkdir -p out/kit69/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc"
+          xcrun -sdk macosx clang -std=c11 -Wall -Wextra -Werror metal/test_sdr.c -o /tmp/test_sdr
+          /tmp/test_sdr
+          xcrun -sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal metal/test_sdr_descriptor.m -o /tmp/test_sdr_descriptor
+          /tmp/test_sdr_descriptor
+          ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o out/kit69/RedwoodMetal.bundle/RedwoodMetal metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
+          cp metal/redwood/Info.plist out/kit69/RedwoodMetal.bundle/Info.plist
+          codesign -f -s - out/kit69/RedwoodMetal.bundle/RedwoodMetal
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror -dynamiclib tools/linux-mesa-ios/ciguard/ci_guard.c -install_name /usr/bin/libs21ci.dylib -framework IOKit -lobjc -Wl,-undefined,error -o out/kit69/libs21ci.dylib
+          codesign -f -s - out/kit69/libs21ci.dylib
+          for f in out/kit69/libs21ci.dylib out/kit69/RedwoodMetal.bundle/RedwoodMetal; do codesign --verify --strict "$f"; file "$f"; done
+          strings out/kit69/libs21ci.dylib | grep S21DIAG69
+          strings out/kit69/RedwoodMetal.bundle/RedwoodMetal | grep S21RWM69
+          (cd out/kit69 && shasum -a 256 libs21ci.dylib RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit69-metal-pipeline
+          path: out/kit69/

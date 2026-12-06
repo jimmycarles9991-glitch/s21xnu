@@ -26,6 +26,13 @@
 #include <sys/ioctl.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#ifdef S21
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include "../s21poster_sdr.h"
+#endif
 
 #define M2M_DEVICE              "/dev/m2m"
 #define M2M_RECORD_MAX          1024
@@ -43,6 +50,40 @@ m2m_open_once(void)
 {
 	m2m_fd = open(M2M_DEVICE, O_WRONLY | O_CLOEXEC);   /* S21: absent here, see m2m_vlog */
 }
+
+#ifdef S21
+/* libredwoodair can be dlopen'ed local, so RTLD_DEFAULT may not find its log
+ * symbol. For Aegir only, send useful diagnostic records directly to SweetMali.
+ * Keep the connection for the process lifetime; never open it in a fatal handler. */
+static pthread_once_t m2m_s21_once = PTHREAD_ONCE_INIT;
+static io_connect_t m2m_s21_conn;
+static atomic_uint m2m_s21_errors, m2m_s21_info;
+static void m2m_s21_open(void)
+{
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("SweetMali"));
+    if (!svc) return;
+    if (IOServiceOpen(svc, mach_task_self(), 0, &m2m_s21_conn) != KERN_SUCCESS)
+        m2m_s21_conn = IO_OBJECT_NULL;
+    IOObjectRelease(svc);
+}
+static bool m2m_s21_record(char sev, const char *cat, const char *rec)
+{
+    if (!s21_poster_sdr_process(getprogname()) || sev == 'F') return false;
+    if (sev == 'E' || sev == 'W') {
+        if (atomic_fetch_add(&m2m_s21_errors, 1) >= 20) return true;
+    } else {
+        if (strcmp(cat,"DEV") && strcmp(cat,"PSO") && strcmp(cat,"SURF") && strcmp(cat,"RES") &&
+            strcmp(cat,"DRAW") && strcmp(cat,"SUM")) return true;
+        if (atomic_fetch_add(&m2m_s21_info, 1) >= 14) return true;
+    }
+    pthread_once(&m2m_s21_once, m2m_s21_open);
+    if (!m2m_s21_conn) return false;
+    char line[150];
+    snprintf(line, sizeof(line), "S21RWM69[%d]: %.118s", getpid(), rec);
+    return IOConnectCallMethod(m2m_s21_conn, 5, NULL, 0, line, strlen(line),
+                              NULL, NULL, NULL, NULL) == KERN_SUCCESS;
+}
+#endif
 
 static inline void
 m2m_vlog(char sev, const char *cat, const char *fmt, va_list ap)
@@ -75,6 +116,9 @@ m2m_vlog(char sev, const char *cat, const char *fmt, va_list ap)
 			*nl = ' ';
 		}
 	}
+	#ifdef S21
+	if (m2m_s21_record(sev, cat, rec)) return;
+	#endif
 	if (m2m_fd >= 0) {
 		(void)write(m2m_fd, rec, (size_t)n);
 	} else {

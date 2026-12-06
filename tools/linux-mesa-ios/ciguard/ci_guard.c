@@ -26,6 +26,11 @@
 #include <string.h>
 #ifndef S21CI_HOST
 #include <IOKit/IOKitLib.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <execinfo.h>
+#include <dlfcn.h>
 #endif
 
 #define S21_LOG 5               /* SweetMali's log selector (shim/s21_iokit.h) */
@@ -95,8 +100,107 @@ swap(const char *when)
 	}
 }
 
+#ifndef S21CI_HOST
+/* Diagnostic only: preserve the actual exception, do not fabricate a nil object. */
+static atomic_uint poster_nil_reports;
+static id (*poster_dict_orig)(id, SEL, const id *, const id *, uintptr_t);
+static void (*poster_array_orig)(id, SEL, id, uintptr_t);
+
+static bool poster_diag_enabled(void)
+{
+    const char *name = getprogname();
+    return name && (!strcmp(name, "AegirPoster") || !strcmp(name, "PosterBoard"));
+}
+
+static bool poster_diag_report(const char *kind, uintptr_t index, uintptr_t count)
+{
+    if (atomic_fetch_add(&poster_nil_reports, 1) >= 2) return false;
+    say("S21DIAG69: %s[%d] %s nil index=%lu count=%lu", getprogname(), getpid(), kind,
+        (unsigned long)index, (unsigned long)count);
+    void *stack[14];
+    int n = backtrace(stack, (int)(sizeof(stack)/sizeof(stack[0])));
+    for (int i = 2; i < n; i++) {
+        Dl_info info = {0};
+        if (dladdr(stack[i], &info) && info.dli_fname && info.dli_fbase) {
+            const char *name = strrchr(info.dli_fname, '/');
+            say("S21DIAG69: %s[%d] frame %d %.48s+0x%lx %.38s", getprogname(), getpid(),
+                i, name ? name+1 : info.dli_fname,
+                (unsigned long)((uintptr_t)stack[i] - (uintptr_t)info.dli_fbase),
+                info.dli_sname ? info.dli_sname : "-");
+        }
+    }
+    return true;
+}
+
+static id poster_dict(id self, SEL cmd, const id *objects, const id *keys, uintptr_t n)
+{
+    if (objects && keys && n <= 64) {
+        for (uintptr_t i = 0; i < n; i++) {
+            if (!objects[i] || !keys[i]) {
+                if (poster_diag_report(!objects[i] ? "dictionary value" : "dictionary key", i, n)
+                    && keys[i]) {
+                    say("S21DIAG69: %s key class %.60s", getprogname(), object_getClassName(keys[i]));
+                }
+                break;
+            }
+        }
+    }
+    return poster_dict_orig(self, cmd, objects, keys, n);
+}
+
+static void poster_array(id self, SEL cmd, id object, uintptr_t index)
+{
+    if (!object) (void)poster_diag_report("array insert", index, 0);
+    poster_array_orig(self, cmd, object, index);
+}
+
+static bool poster_method_type(Method m, char result, unsigned nargs, const char *args)
+{
+    char enc[32];
+    if (!m || method_getNumberOfArguments(m) != nargs) return false;
+    method_getReturnType(m, enc, sizeof(enc));
+    if (enc[0] != result) return false;
+    for (unsigned i = 2; i < nargs; i++) {
+        method_getArgumentType(m, i, enc, sizeof(enc));
+        const char *p = enc;
+        while (*p && strchr("rnNoORV", *p)) p++;
+        if (*p != args[i-2]) return false;
+    }
+    return true;
+}
+static void poster_replace(Class c, Method m, IMP replacement)
+{
+    if (!class_addMethod(c, method_getName(m), replacement, method_getTypeEncoding(m)))
+        method_setImplementation(m, replacement);
+}
+static void poster_diag_install(void)
+{
+    if (!poster_diag_enabled()) return;
+    (void)dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_NOW | RTLD_LOCAL);
+    Class d = objc_getClass("__NSPlaceholderDictionary");
+    Class a = objc_getClass("__NSArrayM");
+    Method dm = d ? class_getInstanceMethod(d, sel_registerName("initWithObjects:forKeys:count:")) : NULL;
+    Method am = a ? class_getInstanceMethod(a, sel_registerName("insertObject:atIndex:")) : NULL;
+    bool dict = poster_method_type(dm, '@', 5, "^^Q");
+    bool array = poster_method_type(am, 'v', 4, "@Q");
+    if (dict) {
+        poster_dict_orig = (id (*)(id, SEL, const id *, const id *, uintptr_t))method_getImplementation(dm);
+        poster_replace(d, dm, (IMP)poster_dict);
+    }
+    if (array) {
+        poster_array_orig = (void (*)(id, SEL, id, uintptr_t))method_getImplementation(am);
+        poster_replace(a, am, (IMP)poster_array);
+    }
+    say("S21DIAG69: %s[%d] dictionary=%d array=%d", getprogname(), getpid(), dict, array);
+}
+#endif
+
 static void __attribute__((constructor))
 install(void)
 {
 	swap("at start");
+#ifndef S21CI_HOST
+	poster_diag_install();
+#endif
 }
+

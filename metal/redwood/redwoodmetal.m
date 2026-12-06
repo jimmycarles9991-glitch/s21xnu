@@ -104,6 +104,7 @@
 
 #include "redwood_drawable.h"
 #include "m2m.h"
+#include "../s21poster_sdr.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3141,6 +3142,21 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	if (descriptor == nil) {
 		return [self fail:error with:@"no render pipeline descriptor"];
 	}
+	/* Kit69: keep the pipeline attachment format consistent with Kit68's SDR
+	 * CAMetalLayer. Do not mutate the caller's descriptor or claim native XR. */
+	if (s21_poster_sdr_process(getprogname())) {
+		MTLRenderPipelineDescriptor *mapped = nil;
+		for (unsigned i = 0; i < 8; i++) {
+			MTLPixelFormat f = [[[descriptor colorAttachments] objectAtIndexedSubscript:i] pixelFormat];
+			MTLPixelFormat effective = (MTLPixelFormat)s21_poster_sdr_format(f);
+			if (f != effective) {
+				if (mapped == nil) mapped = [[descriptor copy] autorelease];
+				[[[mapped colorAttachments] objectAtIndexedSubscript:i] setPixelFormat:effective];
+				m2m_log('I', "PSO", "SDR color[%u] %lu -> %lu", i, (unsigned long)f, (unsigned long)effective);
+			}
+		}
+		if (mapped != nil) descriptor = mapped;
+	}
 	if (_mesa == NULL) {
 		return [self fail:error with:@"there is no GPU compiler here: either the Adreno "
 					     @"was not started (gpu=1) or libredwoodair.dylib is "
@@ -3663,6 +3679,16 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
 	char why[256] = { 0 };
+	/* Only newly allocated render targets; never reinterpret imported IOSurface/buffer bits. */
+	if (s21_poster_sdr_process(getprogname()) && ([descriptor usage] & MTLTextureUsageRenderTarget)) {
+		MTLPixelFormat f = [descriptor pixelFormat];
+		MTLPixelFormat effective = (MTLPixelFormat)s21_poster_sdr_format(f);
+		if (f != effective) {
+			descriptor = [[descriptor copy] autorelease];
+			[descriptor setPixelFormat:effective];
+			m2m_log('I', "RES", "SDR render target %lu -> %lu", (unsigned long)f, (unsigned long)effective);
+		}
+	}
 
 	if (_mesa == NULL) {
 		m2m_log('E', "RES", "a texture needs the compiler library\n");
@@ -4139,6 +4165,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 
 - (id)fail:(NSError **)error with:(NSString *)reason
 {
+	if (s21_poster_sdr_process(getprogname())) m2m_log('E', "FAIL", "%s", [reason UTF8String]);
 	if (error != NULL) {
 		*error = [NSError errorWithDomain:@"RedwoodMetal" code:1
 					 userInfo:@{ NSLocalizedDescriptionKey: reason }];
