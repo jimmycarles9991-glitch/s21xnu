@@ -1,0 +1,7 @@
+# Kit 65 / log 69 (2026-12-06)
+
+Kit64 hardware observations: Apple logo and call glyph are visible again; wallpaper and astronomy previews still missing. Log69: 14,700 flips, zero late; PosterBoard nil dictionary object and AegirPoster nil array object. No retained Metal success marker. The early stage markers use inherited 1080x2400 geometry, not evidence of RAM failure.
+
+0212: compile-time SWEET_EARLY_VERBOSE opt-in for routine early stage markers (including assembly stage zero); panic and fault diagnostics unchanged. Keep 10-second full gauge/thermal/low-guard cadence; 1-second CHGIN/status read only and 1-second IOPMPowerSource refresh. Raw current polarity corrected according to log69; sweetfginvert=1 restores former sign should hardware results contradict. Raw cycle register is not published as physical cycles. Charge writes remain disabled with sweetchg=0. Keep 0210 mode 1; mode 2 adds only AegirPoster for a controlled Metal trial. PosterBoard and mediaserverd still excluded. No proven thumbnail fix yet.
+
+Host tests: 0211 low guard/time tests and 0212 sign/status transitions/read failures passed. Full kernel CI and device boot pending. Test Kit65 on the validated Kit64 GPU drop and retain stock recovery. Check current sign/capacity trend both with and without cable, CHGIN change latency, boot stripes, and Metal pipeline/device logs. Do not infer charging solely from status icon.
