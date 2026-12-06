@@ -603,10 +603,8 @@ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
 /*
  * The import call of the compiler library, if it has one.
  *
- * It is looked up rather than linked for the same reason src/redwoodmetal.m dlopens the
- * library at all, and with RTLD_NOLOAD so that this file never loads a second copy: dyld
- * uniques images by install_name, so a handle asked for this way is the one the driver
- * already has, or nothing when the driver never got one.
+ * It is resolved against the exact loaded handle used by redwoodmetal.m; the handle
+ * remains open for the device lifetime. This never loads another copy or assumes a path.
  *
  * The signature is tools/mesa/air/air_metal.h's, field for field: the shape the caller wants,
  * the surface by its ID (which is where freedreno's import takes it --
@@ -622,43 +620,36 @@ typedef struct rwa_texture *(*rwd_import_call)(struct rwa_device *device,
 
 typedef struct rwa_texture *(*rwd_import_planes_call)(struct rwa_device *, const struct rwd_texture_shape *,
     int, unsigned, unsigned, unsigned, unsigned, char *, size_t);
-static rwd_import_planes_call rwd_import_planes;
+/* Resolve from the exact same AIR handle as the device, even when installed
+ * outside /redwood/lib. No second dlopen or permanently cached failed lookup. */
 static rwd_import_call
-rwd_import(void)
+rwd_import(void *library, rwd_import_planes_call *planes)
 {
-	static rwd_import_call import;
-	static int looked;
-
-	if (!looked) {
-		void *library = dlopen("/redwood/lib/libredwoodair.dylib", RTLD_NOW | RTLD_NOLOAD);
-
-		looked = 1;
-		if (library != NULL) {
-			*(void **)&import = dlsym(library, "rwa_texture_from_surface");
-			*(void **)&rwd_import_planes = dlsym(library, "rwa_texture_from_surface_planes");
-		}
-		m2m_log(import != NULL ? 'I' : 'E', "SURF", "drawable: the compiler library %s, and %s "
-		        "rwa_texture_from_surface",
-		    library != NULL ? "is loaded in this process" : "is not loaded here",
-		    import != NULL ? "has" : "has NOT");
+	rwd_import_call import = NULL;
+	*planes = NULL;
+	if (library != NULL) {
+		*(void **)&import = dlsym(library, "rwa_texture_from_surface");
+		*(void **)&*planes = dlsym(library, "rwa_texture_from_surface_planes");
 	}
 	return import;
 }
 
 int
-rwd_import_available(void)
+rwd_import_available(void *library)
 {
-	return rwd_import() != NULL;
+	rwd_import_planes_call planes;
+	return rwd_import(library, &planes) != NULL;
 }
 
 struct rwa_texture *
-rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigned long plane,
+rwd_texture_for_surface(void *library, struct rwa_device *mesa_device, void *iosurface, unsigned long plane,
 			const struct rwd_texture_shape *want, struct rwd_surface *took,
 			char *why, size_t why_size)
 {
 	struct rwd_surface surface;
 	io_connect_t connection;
 	rwd_import_call import;
+	rwd_import_planes_call rwd_import_planes;
 	struct rwa_texture *texture;
 	unsigned bytes_per_pixel = 0;
 	uint32_t fourcc = 0, id;
@@ -739,7 +730,7 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 		    surface.planeRowBytes[plane] < pw * bpp) {
 			return NULL;   /* the caller's copy path serves an unaligned plane */
 		}
-		import = rwd_import();
+		import = rwd_import(library, &rwd_import_planes);
 		if (import == NULL) {
 			rwd_say(why, why_size, "the compiler library has no rwa_texture_from_surface");
 			return NULL;
@@ -793,7 +784,7 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	 * not exist, and it is refused here with the whole of what was learned, because this
 	 * sentence is what the next boot will have to go on.
 	 */
-	import = rwd_import();
+	import = rwd_import(library, &rwd_import_planes);
 	if (import == NULL) {
 		rwd_say(why, why_size, "surface %u fits (%ux%u '%c%c%c%c', %u bytes a row, "
 		    "%llu bytes from offset %u) and the kernel would hand its memory over as a "

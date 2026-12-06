@@ -176,7 +176,7 @@ int rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc,
  * -texture is nil and the application finds out three frames later, as a Metal assertion
  * about a nil colour attachment.
  */
-struct rwa_texture *rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface,
+struct rwa_texture *rwd_texture_for_surface(void *library, struct rwa_device *mesa_device, void *iosurface,
 					    unsigned long plane,
 					    const struct rwd_texture_shape *want,
 					    struct rwd_surface *took,
@@ -193,7 +193,7 @@ struct rwa_texture *rwd_texture_for_surface(struct rwa_device *mesa_device, void
 
 /* Whether the compiler library has the import call at all, which is the one thing that
  * decides whether a drawable can exist in this boot. Said once, by the first caller. */
-int rwd_import_available(void);
+int rwd_import_available(void *library);
 
 #ifdef __cplusplus
 }

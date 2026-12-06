@@ -4367,7 +4367,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
-	texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
+	texture = rwd_texture_for_surface(mesa.handle, _mesa, s, p, (const struct rwd_texture_shape *)&shape,
 					  &took, why, sizeof(why));
 	/* a surface the GPU cannot import in place, only because of its row length: a texture of
 	 * our own, filled from the surface and kept up to date with it (-redwoodRefreshCopy) */
@@ -4440,6 +4440,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 										texture:texture
 										  shape:&shape];
 	[made redwoodSetIOSurface:s plane:p];
+	RW_AGAIN('I', "SURF", "S21SURF72 imported surface %u format %u %ux%u pitch %u\n", took.surface, shape.pixel_format, shape.width, shape.height, took.rowBytes);
 	return made;
 }
 - (id)newBufferWithIOSurface:(void *)surface        { (void)surface; return nil; }
