@@ -1,5 +1,10 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Kit70 / log74 (2026-12-06)
+- Log74: 13 Aegir instances report no RedwoodGPU/RedwoodMali plus no panfrost device; 12 nil-array insertions traced to NanoUniverse; no CAMetalLayerInvalid. PosterBoard separately aborts three times on nil dictionary values (PBFHomeScreenPreviewViewBuilder / reload descriptors). NanoUniverse default.metallib is found. The actual libredwoodair Mach-O imports drmOpenWithType from libs21drm, but S21's implementation was an unconditional failure stub.
+- Kit70 (codex/ci-kit70, bc18b14cca70e467489deb7c900fe62733ed3007) allows only panfrost render node/no bus ID in drmOpenWithType, forwarding to existing s21_drm_open (SweetMali synthetic fd); preserves failure for other names/nodes. S21 RedwoodMetal goes through Mesa only, leaves legacy raw ioctl client null (never send G77/Adreno selectors to SweetMali); uses real Mesa renderer name. Same kernel/boot/Metal scope/SDR/CI guard as Kit69. No attempt to swallow PosterBoard errors.
+- CI 47658300951 success, artifact 15991391408, host regression + SDR tests + signed ARM64 builds. 72 original shim exports preserved. libs21drm sha 64ef339eb658cb381398bb3c43733854a8ae09d14133f3b979bce73a3b3d104d; Redwood sha 3e542f05bfdc3d9404306f694546771f339b402c846cc1497aa4f65f107f47cb. Package kit70-s21.zip sha bcf5a8ec030e95e4514e66b724750758b6e135935099dad1efc011149e5fd39f; 17 writer tests + offline rollback passed. Boot unchanged e513dbbcd269d976802d30e383029775837d799d615c4833ec21a5821e63bcac. Not yet booted. Next look for S21 Metal uses SweetMali and compiler library renderer name, then pipeline failures and previews; separate PosterBoard crash still uncorrected.
+
 ## S21 Ultra (p3s) port in this fork (2026-11-26)
 
 Source of truth: rguisantos/S21-baremetal `lab/s21xnu-p3s/` (docs/xnu-s21xnu-p3s.md).
