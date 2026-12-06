@@ -1,0 +1,211 @@
+0215: opt-in scoped Metal registry responses for wallpaper extensions.
+Mode sweetmetal=3 avoids reliance on dyld interposing cache callers.
+No global Metal plugin, no ACL change, no storage change.
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3657,6 +3657,101 @@
+ }
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void sweet_mali_log_str(const char *);
++static unsigned sweet_metal_property_lines;
++
++/* Only named wallpaper extensions, and only the synthetic accelerator.
++ * Keep the actual registry and the generic MAC checks unchanged. */
++static bool
++sweet_metal_poster_client(IORegistryEntry *entry, char who[32])
++{
++	if (!entry->metaCast("IOAcceleratorES")) {
++		return false;
++	}
++	int mode = 0;
++	if (!PE_parse_boot_argn("sweetmetal", &mode, sizeof(mode)) || mode != 3) {
++		return false;
++	}
++	proc_selfname(who, 32);
++	return !strcmp(who, "AegirPoster") ||
++	       !strcmp(who, "GradientPosterEx") || !strcmp(who, "GradientPosterExtension") ||
++	       !strcmp(who, "PhotosPosterProv") || !strcmp(who, "PhotosPosterProvider") ||
++	       !strcmp(who, "EmojiPosterExten") || !strcmp(who, "EmojiPosterExtension");
++}
++
++static const char *
++sweet_metal_plugin_value(const char *key)
++{
++	if (!strcmp(key, "MetalPluginName")) {
++		return "../../../../usr/bin/RedwoodMetal";
++	}
++	if (!strcmp(key, "MetalPluginClassName")) {
++		return "RedwoodMetalDevice";
++	}
++	return NULL;
++}
++
++static void
++sweet_metal_property_log(const char *who, const char *key)
++{
++	if (__atomic_fetch_add(&sweet_metal_property_lines, 1, __ATOMIC_RELAXED) < 32) {
++		char line[128];
++		snprintf(line, sizeof(line), "S21POSTER: %s kernel Metal property %s", who, key);
++		sweet_mali_log_str(line);
++	}
++}
++
++static OSObject *
++sweet_metal_copy_property(IORegistryEntry *entry, const char *key)
++{
++	char who[32] = {};
++	const char *value = sweet_metal_plugin_value(key);
++	if (!value || !sweet_metal_poster_client(entry, who)) {
++		return NULL;
++	}
++	OSString *obj = OSString::withCString(value);
++	if (obj) {
++		sweet_metal_property_log(who, key);
++	}
++	return obj;
++}
++
++static bool
++sweet_metal_serialize_poster(IORegistryEntry *entry, OSSerialize *s, const char *who)
++{
++	OSDictionary *dict = entry->dictionaryWithProperties();
++	if (!dict) {
++		return false;
++	}
++	bool ok = true;
++	const char *keys[] = { "MetalPluginName", "MetalPluginClassName" };
++	for (unsigned i = 0; i < 2; ++i) {
++#if CONFIG_MACF
++		if (mac_iokit_check_get_property(kauth_cred_get(), entry, keys[i])) {
++			continue;
++		}
++#endif
++		if (!dict->getObject(keys[i])) {
++			OSString *value = OSString::withCString(sweet_metal_plugin_value(keys[i]));
++			if (!value) {
++				ok = false;
++				break;
++			}
++			ok = dict->setObject(keys[i], value);
++			value->release();
++			if (!ok) {
++				break;
++			}
++			sweet_metal_property_log(who, keys[i]);
++		}
++	}
++	ok = ok && dict->serialize(s);
++	dict->release();
++	return ok;
++}
++#endif
++
+ static OSObject *
+ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ {
+@@ -3669,6 +3764,12 @@
+ 		return obj;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	obj = sweet_metal_copy_property(regEntry, name);
++	if (obj) {
++		return obj;
++	}
++#endif
+ 	compatProperties = regEntry->copyProperty(gIOUserServicePropertiesKey);
+ 	if (!compatProperties
+ 	    && IOTaskRegistryCompatibility(current_task())) {
+@@ -3831,6 +3932,11 @@
+ 
+ 	obj = entry->copyProperty( property_name,
+ 	    IORegistryEntry::getPlane( plane ), options );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (!obj) {
++		obj = sweet_metal_copy_property(entry, property_name);
++	}
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -3955,8 +4061,18 @@
+ 			dict->release();
+ 		}
+ 		compatProperties->release();
+-	} else if (!entry->serializeProperties(s)) {
+-		err = kIOReturnUnsupported;
++	} else {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		char who[32] = {};
++		if (sweet_metal_poster_client(entry, who)) {
++			if (!sweet_metal_serialize_poster(entry, s, who)) {
++				err = kIOReturnUnsupported;
++			}
++		} else
++#endif
++		if (!entry->serializeProperties(s)) {
++			err = kIOReturnUnsupported;
++		}
+ 	}
+ 
+ 	if (kIOReturnSuccess == err) {
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -1225,14 +1225,14 @@
+ 				/* 0210: sweetmetal=2 publishes the accelerator without a plugin: only the processes
+ 				 * the kernel gives libs21metalon (s21_eagl.c, s21metal=1) are told of a driver
+ 				 * (/usr/bin/RedwoodMetal.bundle), every other Metal client finds none, as before */
+-				if (metal != 2) {
++				if (metal != 2 && metal != 3) {
+ 					acc->setProperty("MetalPluginName", "SweetMetal");
+ 					acc->setProperty("MetalPluginClassName", "SweetMTLDevice");
+ 				}
+ 				acc->setProperty(kIOUserClientClassKey, "SweetMaliUserClient");
+ 				if (acc->attach(this)) {
+ 					acc->registerService();
+-					sweet_mali_log_str(metal == 2 ? "service: IOAcceleratorES published, no plugin (per process, 0210)"
++					sweet_mali_log_str(metal == 3 ? "S21POSTER: scoped kernel Metal properties mode 3" : metal == 2 ? "service: IOAcceleratorES published, no plugin (per process, 0210)"
+ 					    : "service: IOAcceleratorES (SweetMetal) published");
+ 				}
+ 			}
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -101,6 +101,7 @@
+ extern void sweet_mali_log_str(const char *);
+ static unsigned s21_poster_files;
+ static unsigned s21_poster_metal_files;
++static unsigned s21_poster_aegir_files;
+ static void
+ s21_poster_lookup_trace(proc_t p, const char *path, int error)
+ {
+@@ -113,7 +114,11 @@
+ 	}
+ 	/* Only system resources, never user wallpaper/photo paths. */
+ 	bool metal = !strncmp(path, "/usr/bin/RedwoodMetal.bundle", 28);
+-	if (!metal && (error == 0 || strncmp(path, "/System/Library/", 16) ||
++	bool aegir = !strcmp(p->p_comm, "AegirPoster");
++	/* Common probes flood the shared budget but do not identify poster assets. */
++	if (!metal && (!strcmp(path, "/System/Library/CoreServices/SystemVersion.bundle") ||
++	    strncmp(path, "/System/Library/", 16) ||
++	    (error == 0 && !aegir) ||
+ 	    (!strnstr(path, ".metallib", MAXPATHLEN) &&
+ 	    !strnstr(path, ".car", MAXPATHLEN) &&
+ 	    !strnstr(path, ".bundle", MAXPATHLEN) &&
+@@ -124,8 +129,9 @@
+ 	if (!PE_parse_boot_argn("s21postertrace", &enabled, sizeof(enabled)) || !enabled) {
+ 		return;
+ 	}
+-	unsigned *count = metal ? &s21_poster_metal_files : &s21_poster_files;
+-	if (os_atomic_inc_orig(count, relaxed) >= (metal ? 16U : 32U)) {
++	unsigned *count = metal ? &s21_poster_metal_files :
++	    aegir ? &s21_poster_aegir_files : &s21_poster_files;
++	if (os_atomic_inc_orig(count, relaxed) >= (metal ? 16U : aegir ? 32U : 16U)) {
+ 		return;
+ 	}
+ 	char line[160];
