@@ -180,7 +180,7 @@ struct rwa_texture *rwd_texture_for_surface(void *library, struct rwa_device *me
 					    unsigned long plane,
 					    const struct rwd_texture_shape *want,
 					    struct rwd_surface *took,
-					    char *why, size_t why_size);
+					    char *why, size_t why_size, int prefer_copy);
 
 /*
  * There is deliberately NO release call here. The buffer a surface's memory becomes belongs

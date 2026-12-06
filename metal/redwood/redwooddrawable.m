@@ -644,7 +644,7 @@ rwd_import_available(void *library)
 struct rwa_texture *
 rwd_texture_for_surface(void *library, struct rwa_device *mesa_device, void *iosurface, unsigned long plane,
 			const struct rwd_texture_shape *want, struct rwd_surface *took,
-			char *why, size_t why_size)
+			char *why, size_t why_size, int prefer_copy)
 {
 	struct rwd_surface surface;
 	io_connect_t connection;
@@ -777,6 +777,12 @@ rwd_texture_for_surface(void *library, struct rwa_device *mesa_device, void *ios
 		    surface.rowBytes >= (uint64_t)surface.width * bytes_per_pixel) {
 			*took = surface;
 		}
+		return NULL;
+	}
+	/* Aegir's SDR color target can use the existing copy-back path after validation.
+	 * Leave the R8 mask, other imports and all other processes on direct import. */
+	if (prefer_copy && took != NULL && surface.planes == 0 && surface.offset == 0) {
+		*took = surface;
 		return NULL;
 	}
 	/*

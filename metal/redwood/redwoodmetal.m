@@ -4367,8 +4367,19 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
+	BOOL prefer_copy = NO;
+#ifdef S21
+	prefer_copy = s21_poster_sdr_process(getprogname()) && p == 0 &&
+	    (shape.pixel_format == MTLPixelFormatBGRA8Unorm ||
+	     shape.pixel_format == MTLPixelFormatBGRA8Unorm_sRGB) &&
+	    shape.type == MTLTextureType2D && shape.sample_count == 1 &&
+	    shape.mip_levels == 1 && shape.array_length == 1 &&
+	    (shape.usage & MTLTextureUsageRenderTarget) &&
+	    mesa.texture_create != NULL && mesa.texture_write != NULL &&
+	    mesa.texture_read != NULL && mesa.finish != NULL;
+#endif
 	texture = rwd_texture_for_surface(mesa.handle, _mesa, s, p, (const struct rwd_texture_shape *)&shape,
-					  &took, why, sizeof(why));
+					  &took, why, sizeof(why), prefer_copy);
 	/* a surface the GPU cannot import in place, only because of its row length: a texture of
 	 * our own, filled from the surface and kept up to date with it (-redwoodRefreshCopy) */
 	/* (x1slte: also a plane of a two-plane surface, e.g. a video frame's luma or chroma: rwd_texture_for_surface
@@ -4394,7 +4405,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	/* a surface over the process's own memory (IOSurface made with an address): the kernel cannot
 	 * hand those pages to the GPU, so it is served as a copy like an unaligned one (PhotoImaging's
 	 * tiles in "Use as Wallpaper"); written back after the GPU when it is a target */
-	BOOL force_copy = NO;
+	BOOL force_copy = prefer_copy && took.surface != 0 && took.planes == 0;
 	if (texture == NULL && took.surface == 0 && s != NULL && strstr(why, "memory of the process's own") != NULL) {
 		static size_t (*row1)(void *), (*w1)(void *), (*h1)(void *);
 		static uint32_t (*sid1)(void *);
@@ -4422,8 +4433,11 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 			    took.surface, took.rowBytes, why2);
 			return nil;
 		}
-		RW_AGAIN('W', "SURF", "surface %u is %ux%u at %u bytes a row, which the GPU cannot import in "
-		    "place; it is served as a copy, refreshed when the surface changes\n",
+		if (prefer_copy && force_copy) {
+			RW_AGAIN('W', "SURF", "S21COPY74 backing id=%u size=%ux%u pitch=%u\n",
+			    took.surface, shape.width, shape.height, took.rowBytes);
+		}
+		RW_AGAIN('W', "SURF", "surface %u is %ux%u at %u bytes a row; using a copy refreshed on seed changes\n",
 		    took.surface, took.width, took.height, took.rowBytes);
 		RedwoodMetalTexture *copy = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
 										texture:own
@@ -5156,6 +5170,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	    base_of == NULL || row_of == NULL || mesa.texture_read == NULL) {
 		return;
 	}
+	uint32_t before_seed = get_seed != NULL ? get_seed(_iosurface) : 0;
 	if (lock(_iosurface, 0, NULL) != 0) {
 		RW_AGAIN('E', "SURF", "a copied surface could not be locked to write the GPU's result back\n");
 		return;
@@ -5167,13 +5182,45 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	const unsigned origin[3] = { 0, 0, 0 };
 	const unsigned size[3] = { _shape.width, _shape.height, 1 };
 
-	if (base != NULL && mesa.texture_read(_texture, 0, 0, origin, size, base, row, why,
-	    sizeof(why)) != 0) {
-		RW_AGAIN('E', "SURF", "a copied surface's GPU result could not be read back: %s\n", why);
+	BOOL read_ok = base != NULL &&
+	    mesa.texture_read(_texture, 0, 0, origin, size, base, row, why, sizeof(why)) == 0;
+	if (!read_ok) {
+		RW_AGAIN('E', "SURF", "a copied surface's GPU result could not be read back: %s\n",
+		    base == NULL ? "missing base address" : why);
 	}
-	unlock(_iosurface, 0, NULL);
-	if (get_seed != NULL) {
+	unsigned rgb = 0, alpha = 0;
+	BOOL sample = NO;
+#ifdef S21
+	static unsigned sampled;
+	if (read_ok && s21_poster_sdr_process(getprogname()) &&
+	    (_shape.pixel_format == MTLPixelFormatBGRA8Unorm ||
+	     _shape.pixel_format == MTLPixelFormatBGRA8Unorm_sRGB) &&
+	    _shape.width > 0 && _shape.height > 0 && row >= (size_t)_shape.width * 4 &&
+	    __atomic_load_n(&sampled, __ATOMIC_RELAXED) < 3 &&
+	    __atomic_fetch_add(&sampled, 1, __ATOMIC_RELAXED) < 3) {
+		sample = YES;
+		for (unsigned y = 1; y <= 5; ++y) {
+			for (unsigned x = 1; x <= 5; ++x) {
+				const uint8_t *pixel = (const uint8_t *)base +
+				    (size_t)((uint64_t)_shape.height * y / 6) * row +
+				    (size_t)((uint64_t)_shape.width * x / 6) * 4;
+				rgb += (pixel[0] | pixel[1] | pixel[2]) != 0;
+				alpha += pixel[3] != 0;
+			}
+		}
+	}
+#endif
+	int unlock_status = unlock(_iosurface, 0, NULL);
+	if (read_ok && unlock_status == 0 && get_seed != NULL) {
 		_copySeed = get_seed(_iosurface);
+	}
+	if (sample) {
+		uint32_t (*id_of)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+		m2m_log('W', "SURF", "S21COPY74 id=%u rgb=%u/25 a=%u/25 seed=%u>%u unlock=%d\n",
+		    id_of ? id_of(_iosurface) : 0, rgb, alpha, before_seed, _copySeed, unlock_status);
+	}
+	if (unlock_status != 0) {
+		RW_AGAIN('E', "SURF", "a copied surface could not be unlocked after write-back (%d)\n", unlock_status);
 	}
 }
 
