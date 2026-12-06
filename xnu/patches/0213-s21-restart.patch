@@ -1,0 +1,130 @@
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -9,6 +9,8 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <kern/clock.h>
++#include <kern/thread_call.h>
+ 
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+@@ -30,6 +32,76 @@ extern "C" char *debug_buf_base;
+ extern "C" char *debug_buf_ptr;
+ static volatile uint32_t *sweet_pmu;
+ 
++/*
++ * 0213: Restart (kPERestartCPU) and Shut Down (kPEHaltCPU; kPEUPSDelayHaltCPU arrives as
++ * kPEHaltCPU in the base) reach this haltRestart, which so far only handled the panic types: a
++ * plain reboot found the PE_halt_restart pointer NULL and spun, and the 30 s shutdown timer then
++ * panicked "Halt/Restart Timed Out" into the recovery reset. The stock kernel marks the boot
++ * reason for S-Boot first (sec_reboot.c via p3s 0213, FlopKernel dc17ad0): INFORM2
++ * (0x808) bits 23..16 = magic-inform, 0x4E normal boot / 0x70 LPM power off; INFORM3 (0x80c) =
++ * panic-inform, 0x12345600 unknown on a normal reboot (0x12345604 recovery stays the panic
++ * path above). The reset itself is the PMU software reset (the exynos-reboot node of
++ * exynos2100.dts: reboot-offset 0x3c00, trigger 2; shutdown-offset 0x30c, trigger 0x100 =
++ * PS_HOLD_EN; reboot-cmd-offset 0x810 = SYSIP_DAT0). Shut Down clears PS_HOLD_EN so the rails
++ * drop, and falls back to the reset after ~2 s (sec_power_off falls back after 3 s).
++ * sweetrestart=1 wires Restart/Shut Down; sweetreboottest=<seconds> restarts on its own after
++ * that long (on sweet that boots Android, iOS being fastboot-only). No locks/allocs in handlers.
++ */
++static bool sweet_restart_en;
++
++static void
++sweet_pmu_swrst(volatile uint32_t *r)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	r[0x3c00 / 4] = 0x2U;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (;;) {
++	}
++}
++
++static void
++sweet_do_restart(void)
++{
++	volatile uint32_t *r = sweet_pmu;
++
++	sweet_mali_log_str("restart: kPERestartCPU: PMU software reset into the normal boot");
++	IOLog("SWEET: restart: PMU software reset into the normal boot\n");
++	r[0x808 / 4] = (r[0x808 / 4] & ~0x00FF0000U) | 0x004E0000U;
++	r[0x80c / 4] = 0x12345600U;
++	r[0x810 / 4] = 0x0U;
++	sweet_pmu_swrst(r);
++}
++
++static void
++sweet_do_poweroff(void)
++{
++	volatile uint32_t *r = sweet_pmu;
++	volatile uint32_t n;
++
++	sweet_mali_log_str("poweroff: kPEHaltCPU: PS_HOLD low, reset fallback in ~2 s");
++	IOLog("SWEET: power off: PS_HOLD low, reset fallback in ~2 s\n");
++	r[0x808 / 4] = (r[0x808 / 4] & ~0x00FF0000U) | 0x00700000U;
++	r[0x80c / 4] = 0x12345600U;
++	r[0x30c / 4] &= ~0x100U;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (n = 0; n < 0x40000000U; n++) {
++	}
++	r[0x3c00 / 4] = 0x2U;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (;;) {
++	}
++}
++
++static void
++sweet_reboottest_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	if (sweet_restart_en && sweet_pmu != NULL) {
++		sweet_mali_log_str("restart: sweetreboottest timer");
++		IOLog("SWEET: sweetreboottest timer: restart now\n");
++		sweet_do_restart();
++	}
++}
++
+ /*
+  * A panic must not leave the phone on the panic screen (needs a person to reboot it): reboot into the
+  * recovery like the SM-G991N kernel does (inform 0x808/0x80c/0x810, then SWRESET 0x3c00 = 2). The panic log
+@@ -71,6 +143,14 @@ SweetPlatformExpert::haltRestart(unsigned int type)
+ 		for (;;) {
+ 		}
+ 	}
++	if (sweet_restart_en && sweet_pmu != NULL) {
++		if (type == kPERestartCPU) {
++			sweet_do_restart();
++		}
++		if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
++			sweet_do_poweroff();
++		}
++	}
+ 	return IODTPlatformExpert::haltRestart(type);
+ }
+ 
+@@ -78,6 +158,25 @@ bool
+ SweetPlatformExpert::start(IOService *provider)
+ {
+ 	sweet_pmu = (volatile uint32_t *)ml_io_map(0x15860000U, 0x4000);
++	{
++		uint32_t en = 0, secs = 0;
++
++		(void)PE_parse_boot_argn("sweetrestart", &en, sizeof(en));
++		(void)PE_parse_boot_argn("sweetreboottest", &secs, sizeof(secs));
++		if (en || secs != 0) {
++			sweet_restart_en = true;
++			IOLog("SWEET: Restart/Shut Down wired to the PMU software reset (sweetrestart)\n");
++			if (secs != 0) {
++				thread_call_t tc = thread_call_allocate(sweet_reboottest_fire, NULL);
++				uint64_t deadline = 0;
++
++				clock_interval_to_deadline(secs, NSEC_PER_SEC, &deadline);
++				if (tc != NULL) {
++					thread_call_enter_delayed(tc, deadline);
++				}
++			}
++		}
++	}
+ 	IOLog("SWEET: starting device-tree platform expert\n");
+ 	if (!IODTPlatformExpert::start(provider)) {
+ 		return false;
