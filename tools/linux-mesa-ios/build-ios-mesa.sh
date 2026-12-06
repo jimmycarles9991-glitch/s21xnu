@@ -332,7 +332,7 @@ if [[ "${S21_AIR:-0}" == 1 ]]; then
    # libs21metalon: the per-process switch (metal/s21metalon.c), inserted by the kernel (s21metal=1)
    xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" -O2 -Wall -Werror -dynamiclib \
       "$ROOT/metal/s21metalon.c" -install_name /usr/bin/libs21metalon.dylib \
-      -framework CoreFoundation -framework IOKit -Wl,-undefined,error -o "$OUT_DIR/libs21metalon.dylib" &&
+      -framework CoreFoundation -framework IOKit -lobjc -Wl,-undefined,error -o "$OUT_DIR/libs21metalon.dylib" &&
       codesign -f -s - "$OUT_DIR/libs21metalon.dylib" ||
       echo "libs21metalon: build failed"
 fi
