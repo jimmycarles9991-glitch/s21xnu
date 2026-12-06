@@ -6680,6 +6680,38 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 			}
 		}
 	}
+#ifdef S21
+	/* One sample per Aegir process. Wait only for that diagnostic frame. */
+	static unsigned sampled_surface;
+	RedwoodMetalTexture *surface_target = nil;
+	uint8_t surface_before[4], surface_after[4];
+	unsigned surface_x = 0, surface_y = 0;
+	uint32_t seed_before = 0;
+	uint32_t (*surface_seed)(void *) = NULL;
+	uint32_t (*surface_id)(void *) = NULL;
+	if (mesa.finish != NULL && s21_poster_sdr_process(getprogname()) &&
+	    !__atomic_load_n(&sampled_surface, __ATOMIC_RELAXED)) {
+		for (RedwoodMetalWork *w in [_work reverseObjectEnumerator]) {
+			id t = w->colorCount > 0 ? w->color[0] : nil;
+			if (w->render == nil || ![t isKindOfClass:[RedwoodMetalTexture class]] ||
+			    [t iosurface] == nil || [t redwoodIsCopy] ||
+			    [self probeTarget:w x:&surface_x y:&surface_y] == nil) {
+				continue;
+			}
+			if (!__atomic_exchange_n(&sampled_surface, 1, __ATOMIC_RELAXED)) {
+				*(void **)&surface_seed = dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
+				*(void **)&surface_id = dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+				if (surface_seed != NULL) seed_before = surface_seed([t iosurface]);
+				if ([self probe:t x:surface_x y:surface_y into:surface_before]) {
+					surface_target = t;
+				} else {
+					m2m_log('W', "SURF", "S21PIX73 initial read failed\n");
+				}
+			}
+			break;
+		}
+	}
+#endif
 	for (RedwoodMetalWork *work in _work) {
 		uint8_t before[16], after[16];
 		unsigned px = 0, py = 0;
@@ -6825,7 +6857,11 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	 * while the GPU draws this one (until 25 October -commit waited for the GPU every time: 3-9 ms
 	 * of each commit, the processor and the GPU taking turns). RWM_SYNC=1: the old way.
 	 */
-	if (queued && writeBacks == nil && mesa.submit != NULL && mesa.fence_wait != NULL && !_tracing &&
+	if (queued && writeBacks == nil
+#ifdef S21
+	    && surface_target == nil
+#endif
+	    && mesa.submit != NULL && mesa.fence_wait != NULL && !_tracing &&
 	    !rw_sync_commits()) {
 		void *fence = mesa.submit([[_queue device] mesaDevice]);
 		uint64_t t_end = rw_now_ns();
@@ -6850,6 +6886,22 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 
 		rw_commit_report(draws, t_end - t_start, t_end - t_wait, top, topn, ntop);
 	}
+#ifdef S21
+	if (queued && surface_target != nil && _status != RW_CB_ERROR) {
+		if ([self probe:surface_target x:surface_x y:surface_y into:surface_after]) {
+			void *surface = [surface_target iosurface];
+			m2m_log('W', "SURF", "S21PIX73 id=%u %u,%u %08x>%08x seed=%u>%u\n",
+			    surface_id ? surface_id(surface) : 0, surface_x, surface_y,
+			    (unsigned)surface_before[0] << 24 | (unsigned)surface_before[1] << 16 |
+			        (unsigned)surface_before[2] << 8 | surface_before[3],
+			    (unsigned)surface_after[0] << 24 | (unsigned)surface_after[1] << 16 |
+			        (unsigned)surface_after[2] << 8 | surface_after[3],
+			    seed_before, surface_seed ? surface_seed(surface) : 0);
+		} else {
+			m2m_log('W', "SURF", "S21PIX73 final read failed\n");
+		}
+	}
+#endif
 	if (_status != RW_CB_ERROR) {
 		for (RedwoodMetalTexture *t in writeBacks) {
 			[t redwoodWriteBackCopy];
@@ -7664,9 +7716,19 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 
 @end
 
+/* Bindings must survive until recordWork: takes its own references. */
+static void
+rw_replace_render_binding(id *slot, id value)
+{
+	if (*slot != value) {
+		id old = *slot;
+		*slot = [value retain];
+		[old release];
+	}
+}
+
 @implementation RedwoodMetalRenderEncoder {
 	RedwoodMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
-	NSMutableArray *_owned;     /* the buffers -set*Bytes: made, alive as long as the encoder */
 	RedwoodMetalRenderPipeline *_pipeline;
 	id _color[8];
 	unsigned _colorCount;
@@ -7722,7 +7784,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		if (texture == nil) {
 			continue;
 		}
-		_color[i] = texture;
+		_color[i] = [texture retain];
 		_colorCount = i + 1;
 		_level[i] = (unsigned)[attachment level];
 		_slice[i] = (unsigned)([attachment slice] + [attachment depthPlane]);
@@ -7745,7 +7807,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		if ((store == MTLStoreActionMultisampleResolve ||
 		     store == MTLStoreActionStoreAndMultisampleResolve) &&
 		    [attachment resolveTexture] != nil) {
-			_resolve[i] = [attachment resolveTexture];   /* resolved at -endEncoding */
+			_resolve[i] = [[attachment resolveTexture] retain];   /* resolved at -endEncoding */
 		}
 		/* EVERY attachment's own load action: CoreAnimation's passes clear one
 		 * attachment and load another (a layer group in attachment 1 over the screen in
@@ -7793,7 +7855,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		         "different textures; one texture carries both aspects here, so this "
 		         "pass is encoded with neither\n");
 	} else {
-		_depth = ztex != nil ? ztex : stex;
+		_depth = [(ztex != nil ? ztex : stex) retain];
 		{
 			MTLRenderPassAttachmentDescriptor *d = ztex != nil ? (id)za : (id)sa;
 
@@ -7814,7 +7876,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 
 - (id)device { return [_commandBuffer device]; }
 
-- (void)setRenderPipelineState:(id)state { _pipeline = state; }
+- (void)setRenderPipelineState:(id)state { rw_replace_render_binding((id *)&_pipeline, state); }
 
 /*
  * One table, two meanings, and the offset is no longer thrown away.
@@ -7835,7 +7897,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		_complained = YES;
 		return;
 	}
-	_vertexBuffers[index] = buffer;
+	rw_replace_render_binding(&_vertexBuffers[index], buffer);
 	_vertexBufferOffsets[index] = offset;
 	if (index + 1 > _vertexBufferCount) {
 		_vertexBufferCount = (unsigned)index + 1;
@@ -7862,46 +7924,48 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		_complained = YES;
 		return;
 	}
-	_fragmentBuffers[index] = buffer;
+	rw_replace_render_binding(&_fragmentBuffers[index], buffer);
 	_fragmentBufferOffsets[index] = offset;
 	if (index + 1 > _fragmentBufferCount) {
 		_fragmentBufferCount = (unsigned)index + 1;
 	}
 }
 
-- (id)ownBuffer:(id)buffer
-{
-	if (buffer != nil) {
-		if (_owned == nil) {
-			_owned = [[NSMutableArray alloc] init];
-		}
-		[_owned addObject:buffer];
-		[buffer release];
-	}
-	return buffer;
-}
-
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [self ownBuffer:[[self device] newBufferWithBytes:bytes length:length options:0]];
+	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
 
 	if (buffer != nil) {
 		[self setVertexBuffer:buffer offset:0 atIndex:index];
+		[buffer release];
 	}
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [self ownBuffer:[[self device] newBufferWithBytes:bytes length:length options:0]];
+	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
 
 	if (buffer != nil) {
 		[self setFragmentBuffer:buffer offset:0 atIndex:index];
+		[buffer release];
 	}
 }
 
 - (void)dealloc
 {
-	[_owned release];   /* (each draw that used one retains it itself) */
+	[_pipeline release];
+	[_depth release];
+	[_depthStencilState release];
+	for (unsigned i = 0; i < 8; ++i) {
+		[_color[i] release];
+		[_resolve[i] release];
+	}
+	for (unsigned i = 0; i < RW_MAX_BUFFERS; ++i) {
+		[_vertexBuffers[i] release];
+		[_fragmentBuffers[i] release];
+		[_fragmentTextures[i] release];
+		[_fragmentSamplers[i] release];
+	}
 	[super dealloc];
 }
 
@@ -7910,7 +7974,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 	if (index >= RW_MAX_BUFFERS) {
 		return;
 	}
-	_fragmentTextures[index] = texture;
+	rw_replace_render_binding(&_fragmentTextures[index], texture);
 	if (index + 1 > _fragmentTextureCount) {
 		_fragmentTextureCount = (unsigned)index + 1;
 	}
@@ -7921,7 +7985,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 	if (index >= RW_MAX_BUFFERS) {
 		return;
 	}
-	_fragmentSamplers[index] = sampler;
+	rw_replace_render_binding(&_fragmentSamplers[index], sampler);
 	if (index + 1 > _fragmentSamplerCount) {
 		_fragmentSamplerCount = (unsigned)index + 1;
 	}
@@ -8017,7 +8081,7 @@ rw_hex(char *out, size_t size, const void *bytes, size_t n)
 		         class_getName(object_getClass(state)));
 		state = nil;
 	}
-	_depthStencilState = state;
+	rw_replace_render_binding(&_depthStencilState, state);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {

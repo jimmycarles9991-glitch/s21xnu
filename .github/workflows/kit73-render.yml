@@ -1,0 +1,33 @@
+name: kit73-render-lifetime
+on:
+  push:
+    branches: [codex/ci-kit73]
+    paths: [metal/redwood/**, metal/test_render_lifetime.py, .github/workflows/kit73-render.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the exact handle resolver
+        run: python3 metal/test_surface_loader.py
+      - name: Test render bindings under manual reference counting
+        run: python3 metal/test_render_lifetime.py
+      - name: Build RedwoodMetal for iOS
+        run: |
+          set -euo pipefail
+          mkdir -p out/kit73/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc"
+          ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o out/kit73/RedwoodMetal.bundle/RedwoodMetal metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
+          cp metal/redwood/Info.plist out/kit73/RedwoodMetal.bundle/Info.plist
+          codesign -f -s - out/kit73/RedwoodMetal.bundle/RedwoodMetal
+          codesign --verify --strict out/kit73/RedwoodMetal.bundle/RedwoodMetal
+          file out/kit73/RedwoodMetal.bundle/RedwoodMetal
+          strings out/kit73/RedwoodMetal.bundle/RedwoodMetal | grep S21PIX73
+          (cd out/kit73 && shasum -a 256 RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit73-render-lifetime
+          path: out/kit73/
