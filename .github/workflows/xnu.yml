@@ -16,7 +16,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66]
+    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66, codex/ci-kit67]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -50,6 +50,9 @@ jobs:
       - name: ALS host regression tests
         if: github.ref_name == 'codex/ci-kit66'
         run: python3 tools/test_als_0212.py
+
+      - name: Poster Metal registry regression
+        run: python3 tools/test_poster_0215.py
 
       - name: Fetch build script
         run: |
