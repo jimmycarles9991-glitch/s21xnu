@@ -1,0 +1,215 @@
+S21 Ultra (p3s): an ambient light sensor service for iOS, synthetic readings first. iOS expects an ALS among the HID
+services: at window-server start the brightness controller waits five seconds for it (backboardd's
+-[BLControl waitForALSArrival]; HackiOS's inject.c, written against the iOS 16.5 userland, hooks the wait away because
+"there is none and none will come" on their hardware) and then runs auto-brightness off the sensor's events
+(kIOHIDEventTypeAmbientLightSensor; the event type, its factory IOHIDEvent::ambientLightSensorEvent and its fields
+level/ch0-ch3 are part of the IOHIDFamily-1915 sources compiled here since 0058). The S21 Ultra's real light sensor
+sits behind Samsung's sensor hub (the SSP hub, drivers/sensorhub/brcm in the p3s kernel, an MCU on SPI with its own
+firmware; the LOS tree's DTS has no sensor nodes at all, so the hub's bus, GPIOs and regulator come from the phone's
+own DTB - next patch). 0213 is the consumer side and the ABI probe: a SweetHIDALS IOHIDEventService (usage
+Sensor/AmbientLight, product id 3) that publishes ALS events from a fixed level (boot-arg sweetals=1, level
+sweetalslux, default 5000, re-published every 10 s) or from a synthetic ramp (boot-arg sweetalstest=N: 0 up to
+150000 and back in 40 samples over N seconds, four cycles, then stops) - the same way sweethidtest presses Home with no
+keys wired. Without a boot-arg nothing changes: no service, and BLControl keeps its five-second wait. The kernel logs
+who opens the service ("SWEET HID: ALS ... open by ..."), every ramp step, and every tenth fixed publish; the screen
+shows what backboardd does with the numbers (with Auto-Brightness on, iOS follows them). The C entry point
+sweet_hid_als(level, ch0..ch3) is what the sensor hub driver will call later.
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -7,14 +7,17 @@
+  * compiled here from IOHIDFamily-1915.140.3, the version the iOS 16.7
+  * userland ships) and reads serialized IOHIDEvents from the user client's
+  * shared queue. This file has the minimal IOHIDEventService base class and
+- * two services:
++ * three services:
+  *
+  *   SweetHIDButtons  consumer-control keys (power, volume, home)
+  *   SweetHIDTouch    the built-in touch screen (digitizer collections)
++ *   SweetHIDALS      the ambient light sensor (0213; synthetic readings
++ *                    until the S21's sensor hub is driven)
+  *
+- * Hardware drivers feed them through the C entry points sweet_hid_key()
+- * and sweet_hid_touch(). Boot-arg sweethidtest=N (seconds) presses Home
+- * every N seconds, to test the event path without input hardware.
++ * Hardware drivers feed them through the C entry points sweet_hid_key(),
++ * sweet_hid_touch() and sweet_hid_als(). Boot-arg sweethidtest=N (seconds)
++ * presses Home every N seconds, to test the event path without input
++ * hardware; sweetalstest=N sweeps the ambient light level instead (0213).
+  */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+@@ -537,3 +540,157 @@ sweet_hid_touch(int finger, int down, int x, int y)
+ 		gSweetTouch->touch(finger, down != 0, x, y);
+ 	}
+ }
++
++/*
++ * The ambient light sensor. iOS expects one among the HID services: at window-server start the
++ * brightness controller waits five seconds for it (backboardd's -[BLControl waitForALSArrival];
++ * HackiOS's inject.c, against the iOS 16.5 userland, hooks the wait away because "there is none
++ * and none will come" on their hardware) and then runs auto-brightness off the sensor's events,
++ * kIOHIDEventTypeAmbientLightSensor (the type, its factory IOHIDEvent::ambientLightSensorEvent and
++ * its fields level/ch0-ch3 are part of the IOHIDFamily-1915 sources compiled here since 0058).
++ *
++ * The S21 Ultra's real light sensor sits behind Samsung's sensor hub (the SSP hub,
++ * drivers/sensorhub/brcm in the p3s kernel, an MCU on SPI with its own firmware) - not driven
++ * under XNU yet. Until it is, this service publishes a fixed level, or, with sweetalstest=N, a
++ * synthetic ramp, the same way sweethidtest presses Home with no keys wired. The point is the
++ * ABI: whether backboardd opens the service (the "open by" line), what it reads, and what the
++ * screen does, all in the log and on the panel.
++ *
++ * Boot-args: sweetals=1 registers the service with the fixed level sweetalslux (default 5000,
++ * re-published every 10 s); sweetalstest=N (a full cycle every N seconds, 0 = off) sweeps 0 up
++ * to 150000 and back in 40 steps, four cycles, then stops. With Auto-Brightness on (Settings >
++ * Accessibility > Display & Text Size), iOS follows these numbers.
++ */
++class SweetHIDALS : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDALS);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void publish(UInt32 level, UInt32 ch0, UInt32 ch1, UInt32 ch2, UInt32 ch3);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Sensor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Snsr_Light_AmbientLight; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 3; }
++private:
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	IOTimerEventSource *fTimer;
++	UInt32 fFixedLevel, fTestSecs, fTestStep, fPubCount;
++};
++OSDefineMetaClassAndStructors(SweetHIDALS, IOHIDEventService);
++
++#define SWEET_ALS_DEFAULT_LEVEL 5000
++#define SWEET_ALS_RAMP_MAX      150000
++#define SWEET_ALS_RAMP_STEPS    20
++#define SWEET_ALS_MAX_PERIOD_S  3600
++
++static UInt32
++sweet_als_ramp_level(UInt32 step)
++{
++	const UInt32 s = step % (SWEET_ALS_RAMP_STEPS * 2);
++	const UInt32 up = s < SWEET_ALS_RAMP_STEPS ? s : (2 * SWEET_ALS_RAMP_STEPS - 1 - s);
++	return (up * SWEET_ALS_RAMP_MAX) / (SWEET_ALS_RAMP_STEPS - 1);
++}
++
++static SweetHIDALS *gSweetALS;
++
++bool
++SweetHIDALS::start(IOService *provider)
++{
++	fFixedLevel = SWEET_ALS_DEFAULT_LEVEL;
++	PE_parse_boot_argn("sweetalslux", &fFixedLevel, sizeof(fFixedLevel));
++	fTestSecs = 0;
++	fTestStep = 0;
++	fPubCount = 0;
++	PE_parse_boot_argn("sweetalstest", &fTestSecs, sizeof(fTestSecs));
++	if (fTestSecs > SWEET_ALS_MAX_PERIOD_S) {
++		IOLog("SWEET HID: ALS invalid test period %u s (max %u)\n", fTestSecs, SWEET_ALS_MAX_PERIOD_S);
++		return false;
++	}
++	if (fTestSecs == 0) {
++		unsigned enable = 0;
++		PE_parse_boot_argn("sweetals", &enable, sizeof(enable));
++		if (!enable) {
++			IOLog("SWEET HID: ALS not enabled (boot-arg sweetals=1 or sweetalstest=N registers it)\n");
++			return false;
++		}
++	}
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	fTimer = IOTimerEventSource::timerEventSource(this, &SweetHIDALS::timerFired);
++	if (!fTimer || _hidWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fTimer);
++		IOLog("SWEET HID: ALS timer setup failed\n");
++		return false;
++	}
++	gSweetALS = this;
++	registerService();
++	/* Start promptly; steady fixed samples keep the existing 10 s period. */
++	fTimer->setTimeoutMS(fTestSecs ? fTestSecs * 1000 / (SWEET_ALS_RAMP_STEPS * 2) : 1000);
++	IOLog("SWEET HID: ALS registered (fixed level %u, test period %u s)\n", fFixedLevel, fTestSecs);
++	return true;
++}
++
++void
++SweetHIDALS::stop(IOService *provider)
++{
++	if (gSweetALS == this) {
++		gSweetALS = NULL;
++	}
++	if (fTimer) {
++		fTimer->cancelTimeout();
++		_hidWorkLoop->removeEventSource(fTimer);
++		OSSafeReleaseNULL(fTimer);
++	}
++	IOHIDEventService::stop(provider);
++}
++
++void
++SweetHIDALS::publish(UInt32 level, UInt32 ch0, UInt32 ch1, UInt32 ch2, UInt32 ch3)
++{
++	IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), level,
++	    ch0, ch1, ch2, ch3);
++
++	if (event) {
++		dispatchEvent(event);
++		event->release();
++	}
++}
++
++void
++SweetHIDALS::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetHIDALS *self = (SweetHIDALS *)owner;
++
++	if (self->fTestSecs) {
++		/* Total step counts all cycles; the triangle itself repeats each cycle. */
++		UInt32 s = self->fTestStep;
++		UInt32 level = sweet_als_ramp_level(s);
++
++		self->publish(level, level, 0, 0, 0);
++		IOLog("SWEET HID: ALS ramp step %u level %u\n", s, level);
++		if (++self->fTestStep >= SWEET_ALS_RAMP_STEPS * 2 * 4) {
++			IOLog("SWEET HID: ALS ramp done (four cycles)\n");
++			return;   /* the timer is not rescheduled; the service keeps its last level */
++		}
++	} else {
++		self->publish(self->fFixedLevel, self->fFixedLevel, 0, 0, 0);
++		self->fPubCount++;
++		if (self->fPubCount % 10 == 1) {
++			IOLog("SWEET HID: ALS level %u (x %u)\n", self->fFixedLevel, self->fPubCount);
++		}
++	}
++	sender->setTimeoutMS(self->fTestSecs
++	    ? self->fTestSecs * 1000 / (SWEET_ALS_RAMP_STEPS * 2)
++	    : 10000);
++}
++
++/* The sensor hub driver calls this with the real reading once it exists (level = lux, ch0..ch3
++ * = the sensor's raw channels; 0 = unknown). */
++extern "C" void
++sweet_hid_als(unsigned level, unsigned ch0, unsigned ch1, unsigned ch2, unsigned ch3)
++{
++	if (gSweetALS) {
++		gSweetALS->publish((UInt32)level, (UInt32)ch0, (UInt32)ch1, (UInt32)ch2, (UInt32)ch3);
++	}
++}
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -83,6 +83,11 @@
+     "     'IOMatchCategory' = SweetHIDTouch;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetHIDALS;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDALS;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetMali;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetMali;"
