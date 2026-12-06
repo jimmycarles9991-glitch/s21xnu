@@ -1,0 +1,37 @@
+--- a/xnu/bsd/dev/sweet_mali.c
++++ b/xnu/bsd/dev/sweet_mali.c
+@@ -22,6 +22,7 @@
+ #include <vm/vm_kern.h>
+ #include <libkern/libkern.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ #include <stdarg.h>
+ #include <kern/thread_call.h>
+ #include <kern/timer_call.h>
+@@ -1395,7 +1396,25 @@
+ 	}
+ 	PE_parse_boot_argn("mali_pages", &pages, sizeof(pages));
+ 	if (pages > 512) {
+-		pages = 512;                       /* the 2 MiB window */
++		DTEntry chosen;
++		const void *value;
++		unsigned int length;
++		uint64_t region[2];                 /* physical start and bytes */
++		if (kSuccess != SecureDTLookupEntry(0, "/chosen", &chosen) ||
++		    kSuccess != SecureDTGetProperty(chosen, "s21-mali-pool", &value, &length) ||
++		    length != sizeof(region)) {
++			mali_log("S21POOL77: extended pool missing ADT reservation");
++			return;
++		}
++		memcpy(region, value, sizeof(region));
++		if (region[0] != scratch || (scratch & 0x3fff) ||
++		    region[1] != 0x400000 || scratch > UINT64_MAX - region[1] ||
++		    pages > sizeof(pool_free_idx) / sizeof(pool_free_idx[0]) ||
++		    ((uint64_t)pages << 12) > region[1]) {
++			mali_log("S21POOL77: invalid extended pool reservation");
++			return;
++		}
++		mali_log("S21POOL77: reserved %llu bytes at %llx", region[1], scratch);
+ 	}
+ 	mali.reg = ml_io_map(MALI_PHYS, MALI_SIZE);
+ 	mali.pool_pa = scratch;

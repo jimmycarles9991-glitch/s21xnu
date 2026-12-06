@@ -1,8 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Kit77 / log82 (2026-12-06)
+- The device still showed black wallpaper and thumbnails with Kit76. S21LINEAR76 confirms the linear backing. S21COPY74 reports color and alpha data published, and EAGL imports the IOSurfaces. Later the Mali pool reaches 512/512 and BO maps for ctx 3 start failing. Independently, PosterBoard aborts earlier with kCARendererMetalCommandQueue=nil.
+- Candidate kernel accepts a larger pool only with a matching explicit ADT reservation. The candidate boot moves the panic and GPU boundaries down by 2 MiB, keeping the GPU carveout end fixed. Kit76 userspace is required to isolate the kernel change. No device result yet. Check S21POOL77, map failures, and wallpaper output individually.
+
 ## Kit76 / log81 (2026-12-06)
 - Kit75 is active on hardware (S21HEAP75, 32 MiB). Aegir writes colored BGRA IOSurfaces 489, 492 and 494, each 6/25 RGB and alpha. User reports black. The pool still reaches 512/512. First observed failure is a 16 KiB map in ctx 3; subsequent 2.25 MiB and ~10.66 MiB maps fail, then failures extend to ctx 0 and 2. These sizes alone do not prove the purpose of individual BOs. PosterBoard still aborts at kCARendererMetalCommandQueue=nil.
 - Kit76 requests DRM_FORMAT_MOD_LINEAR on the Mesa-owned BGRA backing only at the Aegir copy-back call. The original IOSurface lock, transfer and seed publication remain. Exports an optional separate AIR entry point. S21LINEAR76 confirms the selected backing was allocated; compare S21COPY74, pool failures, and visible result. This targets staging pressure as a hypothesis, not a demonstrated root cause.
+
+- CI 47702462173 succeeded (job 146249375881, artifact 16010670661). Validated signed ARM64 binaries, new AIR export, heap and copy markers, all 17 writer tests, and offline rollback. Boot and all other Mesa assets are byte-identical to Kit75. Kit76 ZIP SHA256 bf104011826aa09c392828a81f0595d445768e4fa877dfb937102ed65c464721, 17010250 bytes. AIR SHA256 c0faecce36f6b96928d3a1147804540ecb7f61f6dcdeb98b8f6554f253681388, RedwoodMetal SHA256 c876e13f2d0576af48ec4562cfda92614519fe3a6a32d5940521f16cbb881b3d. Device validation pending.
 
 ## Kit75 (2026-12-06)
 - Reduce eager JM tiler heap from 128 to 32 MiB at the Panfrost BO allocation for AegirPoster under S21_IOS. Mesa sees the real size. Preserve Kit74 RedwoodMetal copy-back and normal heaps for other processes. S21HEAP75 marks selection in kernel log. Expect ~48 fewer 2 MiB leaf tables per fully mapped heap, depending on alignment. Validate device init, pool exhaustion, tiler overflow and visible wallpaper/thumbnail before claiming a fix.
