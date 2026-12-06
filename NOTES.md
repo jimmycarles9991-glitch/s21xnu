@@ -1,5 +1,10 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Kit74 / log79 (2026-12-06)
+- The pmsg export is 131060 bytes and starts in a partial BO mapping line. No retained S21COPY74/S21PIX73 records. Do not infer whether write-back executed or produced color.
+- The retained excerpt has 578 BO map failures in context 0 and nine sampled pool-exhausted messages at 512/512. EAGL reports IOSurface IDs 480–482 failing to import (stride 4608, height 2436). Aegir opened and one submit returned 0. PosterBoard still aborts with dictionary nil. Compositor import failure independently prevents the intended shared surface from reaching composition.
+- Keep the Kit74 result inconclusive. Next hardware capture should return via recovery immediately after a single viewing of the applied lock screen, before repeated map failures overwrite the useful startup/per-frame lines. Kernel sources have an explicit 512-page cap for the current 2 MiB region. Address pool demand and consider rate-limiting detailed repeat-map logs before changing address layout.
+
 ## Kit74 / log78 (2026-12-06)
 - Kit73 on device: user confirms Earth Details wallpaper and its thumbnail black. No Aegir SIGSEGV in log78. Aegir draws all five stages and the compositor samples IOSurface 466. S21PIX73 reports two first-frame center samples unchanged at zero (IDs 466 and 479, seed 0). Separately, GPU MMU pool exhausted 512/512 and PID 290 failed Panfrost screen creation, then aborted on a nil array entry. PosterBoard nil queue still reproduces.
 - Kit74 tests a separate Mesa-owned texture only for validated, nonplanar, BGRA8 render targets in AegirPoster. Copy back after the queued GPU work finishes, via the existing IOSurface lock/read/unlock path. Log S21COPY74 shows the backing selection and nonzero RGB/alpha counts across 25 positions, seed and unlock status. Keep direct import for the R8 mask and other clients. One full color readback per rendered target may cost frame time. Pool exhaustion and PosterBoard are still unresolved.
