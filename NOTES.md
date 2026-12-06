@@ -889,3 +889,5 @@ addresses had been sent to the IOKit unmap path despite belonging to IOSurface.
 Keep those addresses until handle destruction, including across map/unmap cycles.
 Validate dialer pixels, wallpaper picker stability and Metal output on device.
 Boot logo visibility remains open; first framebuffer words do not sample the center.
+
+**0211 battery integration candidate:** PR #7 head 8dc46df, host regression 11 low guards + 9 time estimates passed. CI branch extends the tested graphics build ba8a0dc, preserving 0201–0210, and adds 0211. Kernel build and on-device validation pending; no merge. The low guard sync is best-effort, cycle scaling still to verify, temperature unknown is omitted. No thermal or charger policy changes.

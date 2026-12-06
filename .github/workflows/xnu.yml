@@ -16,7 +16,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main]
+    branches: [main, codex/ci-battery-0211]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -41,6 +41,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      - name: Battery 0211 host regression tests
+        run: python3 tools/test_battery_0211.py
 
       - name: Fetch build script
         run: |
@@ -94,6 +97,12 @@ jobs:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: bash build.sh
+
+      - name: Verify battery 0211 and Metal 0210 patches applied
+        run: |
+          grep -q 'mx_low_guard' dxb/xnu/bsd/dev/sweet_max77705.c
+          grep -q 's21_time_remaining' dxb/xnu/iokit/Kernel/arm/S21Battery.cpp
+          grep -q 'per process, 0210' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
 
       - name: Verify early panic frame hook
         run: |
