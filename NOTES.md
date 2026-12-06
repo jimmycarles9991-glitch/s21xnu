@@ -1,5 +1,8 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Kit75 (2026-12-06)
+- Reduce eager JM tiler heap from 128 to 32 MiB at the Panfrost BO allocation for AegirPoster under S21_IOS. Mesa sees the real size. Preserve Kit74 RedwoodMetal copy-back and normal heaps for other processes. S21HEAP75 marks selection in kernel log. Expect ~48 fewer 2 MiB leaf tables per fully mapped heap, depending on alignment. Validate device init, pool exhaustion, tiler overflow and visible wallpaper/thumbnail before claiming a fix.
+
 ## Kit74 / log80 (2026-12-06)
 - Short capture confirms the Kit74 copy-back path ran. Aegir PID 243 produced 3 BGRA surfaces (11, 13, 15) with RGB and alpha nonzero at 6/25 sampled positions each; seed 0->1 and unlock=0. EAGL then imported these IDs and used them for draws with seed changes, later reaching seed 12 on ID 11. This establishes producer-to-compositor transfer, not visible correctness or continuous stability.
 - Later PIDs 270, 271 and 277 abort after Panfrost screen creation fails and NanoUniverse receives nil resources. The first observed failure is at pool 512/512 during chunk 5/9 of a 0x8000000-byte allocation in GPU context 3. The DRM host test identifies this split size as Panfrost's 128 MiB tiler heap. Earlier PIDs 261 and 264 initialized the renderer but exited with SIGKILL, with cause unresolved in this capture.

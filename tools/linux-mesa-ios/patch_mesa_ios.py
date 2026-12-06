@@ -13,6 +13,7 @@ Patches:
   * create the Panfrost screen directly (Darwin has no libdrm pipe loader)
   * route BO mmap/munmap through the cached SweetMali mappings in the shim
   * survive a failed staging-resource allocation instead of dereferencing NULL
+  * limit the eager Aegir tiler heap to 32 MiB
 """
 import argparse
 import pathlib
@@ -186,6 +187,35 @@ s21_pipe_loader_release(struct pipe_loader_device **dev)
    host_addr =
       os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
 #endif
+'''),
+    ])
+
+    edit(MESA / "src/gallium/drivers/panfrost/pan_device.c", [
+        ('#include <xf86drm.h>\n',
+         '''#include <xf86drm.h>
+#ifdef S21_IOS
+#include <stdlib.h>
+#include <string.h>
+#include "s21_iokit.h"
+#endif
+'''),
+        ('''   if (dev->arch < 10) {
+      dev->tiler_heap = panfrost_bo_create(
+         dev, 128 * 1024 * 1024, PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
+''',
+         '''   if (dev->arch < 10) {
+      size_t tiler_heap_bytes = 128 * 1024 * 1024;
+#ifdef S21_IOS
+      /* The S21 shim maps the heap eagerly. Keep a smaller complete BO for
+       * Aegir so concurrent wallpaper startup needs fewer MMU tables. */
+      const char *process = getprogname();
+      if (process != NULL && strcmp(process, "AegirPoster") == 0) {
+         tiler_heap_bytes = 32 * 1024 * 1024;
+         s21_iokit_log("S21HEAP75 Aegir tiler heap 32 MiB");
+      }
+#endif
+      dev->tiler_heap = panfrost_bo_create(
+         dev, tiler_heap_bytes, PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
 '''),
     ])
 
