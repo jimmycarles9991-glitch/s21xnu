@@ -1,5 +1,10 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Kit74 / log80 (2026-12-06)
+- Short capture confirms the Kit74 copy-back path ran. Aegir PID 243 produced 3 BGRA surfaces (11, 13, 15) with RGB and alpha nonzero at 6/25 sampled positions each; seed 0->1 and unlock=0. EAGL then imported these IDs and used them for draws with seed changes, later reaching seed 12 on ID 11. This establishes producer-to-compositor transfer, not visible correctness or continuous stability.
+- Later PIDs 270, 271 and 277 abort after Panfrost screen creation fails and NanoUniverse receives nil resources. The first observed failure is at pool 512/512 during chunk 5/9 of a 0x8000000-byte allocation in GPU context 3. The DRM host test identifies this split size as Panfrost's 128 MiB tiler heap. Earlier PIDs 261 and 264 initialized the renderer but exited with SIGKILL, with cause unresolved in this capture.
+- SpringBoard completed two scaler stages to 94x203, but those logs do not establish that the thumbnail contained the Earth. User-visible status of the Kit74 short capture is still pending. Keep the working copy-back path as a baseline and measure tiler-heap demand during concurrent Panfrost startup.
+
 ## Kit74 / log79 (2026-12-06)
 - The pmsg export is 131060 bytes and starts in a partial BO mapping line. No retained S21COPY74/S21PIX73 records. Do not infer whether write-back executed or produced color.
 - The retained excerpt has 578 BO map failures in context 0 and nine sampled pool-exhausted messages at 512/512. EAGL reports IOSurface IDs 480–482 failing to import (stride 4608, height 2436). Aegir opened and one submit returned 0. PosterBoard still aborts with dictionary nil. Compositor import failure independently prevents the intended shared surface from reaching composition.
