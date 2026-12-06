@@ -2985,6 +2985,12 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	/* The gpu this driver would actually drive. Not fatal if it is absent: the port
 	 * starts the Adreno only with the boot argument gpu=1, and a device object that
 	 * cannot allocate is still the thing under test until the resource layer exists. */
+	#ifdef S21
+	/* SweetMali does not speak Redwood's ioctl selectors. libredwoodair opens
+	 * the S21 shim's synthetic render fd, and owns every GPU allocation. */
+	_gpu = IO_OBJECT_NULL;
+	m2m_log('I', "DEV", "S21 Metal uses SweetMali via Mesa (no legacy raw ioctl)\n");
+	#else
 	io_service_t gpu = IOServiceGetMatchingService(0, IOServiceMatching("RedwoodGPU"));
 	const char *service = "RedwoodGPU";
 
@@ -3009,13 +3015,15 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		IOObjectRelease(gpu);
 	}
 
+	#endif
+
 	/* And the compiler, if it is there. Its absence is not fatal: the device still has to
 	 * exist and answer, it just cannot make a pipeline (and says so when asked). */
 	if (mesa_available()) {
 		char why[256] = { 0 };
 
 		_mesa = mesa.device_open(why, sizeof(why));
-		m2m_log('I', "DEV", "the compiler library %s\n",
+		m2m_log(_mesa != NULL ? 'I' : 'E', "DEV", "the compiler library %s\n",
 		         _mesa != NULL ? mesa.device_name(_mesa) : why);
 	}
 
@@ -4524,6 +4532,13 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
  * Nothing in Metal's registration reads this; a person reading a log does. */
 - (NSString *)name
 {
+#ifdef S21
+	if (_mesa != NULL) {
+		const char *name = mesa.device_name(_mesa);
+		if (name != NULL) return [NSString stringWithUTF8String:name];
+	}
+	return @"S21 Mali (not started)";
+#else
 	uint64_t chip = 0;
 
 	if (gpu_is_mali && gpu_param(_gpu, 0x03, &chip)) {
@@ -4535,6 +4550,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 				 (unsigned)(chip & 0xffffffffu)];
 	}
 	return @"Redwood GPU (not started)";
+#endif
 }
 
 /*

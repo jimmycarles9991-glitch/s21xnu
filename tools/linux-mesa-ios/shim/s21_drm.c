@@ -823,8 +823,20 @@ drmOpen(const char *name, const char *busid)
 int
 drmOpenWithType(const char *name, const char *busid, int type)
 {
-   (void)name; (void)busid; (void)type;
-   return -1;
+   /* libredwoodair asks for the Panfrost render node. The S21 has no
+    * /dev/dri: give it the SAME synthetic fd as the EGL path. Other names,
+    * bus IDs and node types are still unsupported. Never open a real fd. */
+   if (!name || strcmp(name, "panfrost") != 0 || busid != NULL ||
+       type != DRM_NODE_RENDER) {
+      errno = ENODEV;
+      return -1;
+   }
+   int fd = s21_drm_open();
+   if (fd < 0) {
+      errno = -fd;
+      return -1;
+   }
+   return fd;
 }
 
 int

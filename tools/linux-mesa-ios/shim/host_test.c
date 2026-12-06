@@ -474,8 +474,17 @@ int
 main(void)
 {
    s21_host_reset();
-   int fd = s21_drm_open();
+   assert(drmOpenWithType("msm", NULL, DRM_NODE_RENDER) == -1);
+   assert(drmOpenWithType(NULL, NULL, DRM_NODE_RENDER) == -1);
+   assert(drmOpenWithType("panfrost", NULL, DRM_NODE_PRIMARY) == -1);
+   assert(drmOpenWithType("panfrost", "bus", DRM_NODE_RENDER) == -1);
+   assert(s21_host_opens() == 0);
+
+   int fd = drmOpenWithType("panfrost", NULL, DRM_NODE_RENDER);
    assert(fd > 0);
+   assert(s21_host_opens() == 1);
+   assert(s21_drm_open() == fd);
+   assert(drmOpenWithType("panfrost", NULL, DRM_NODE_RENDER) == fd);
    assert(s21_host_opens() == 1);
 
    test_params(fd);

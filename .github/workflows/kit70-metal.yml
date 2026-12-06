@@ -1,0 +1,39 @@
+name: kit70-metal-transport
+on:
+  push:
+    branches: [codex/ci-kit70]
+    paths: [metal/redwood/**, tools/linux-mesa-ios/shim/**, .github/workflows/kit70-metal.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host transport regression and iOS components
+        run: |
+          set -euo pipefail
+          mkdir -p out/kit70/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc" "$RUNNER_TEMP/mesa"
+          curl -fL --retry 3 https://archive.mesa3d.org/mesa-26.2.4.tar.xz -o "$RUNNER_TEMP/mesa.tar.xz"
+          echo "bce5f7fbebb934373b86c999a064d52fb5065878dc57f287f95346648ec832e9  $RUNNER_TEMP/mesa.tar.xz" | shasum -a 256 -c
+          tar xf "$RUNNER_TEMP/mesa.tar.xz" -C "$RUNNER_TEMP/mesa" --strip-components=1
+          MESA_DIR="$RUNNER_TEMP/mesa" BUILD="$RUNNER_TEMP/hosttest" bash tools/linux-mesa-ios/shim/build-host-test.sh
+          xcrun -sdk macosx clang -std=c11 -Wall -Wextra -Werror metal/test_sdr.c -o /tmp/test_sdr
+          /tmp/test_sdr
+          xcrun -sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal metal/test_sdr_descriptor.m -o /tmp/test_sdr_descriptor
+          /tmp/test_sdr_descriptor
+          H=tools/linux-mesa-ios
+          ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -fPIC -dynamiclib -I"$H/shim" -I"$H/include" -I"$RUNNER_TEMP/mesa/include" "$H/shim/s21_drm.c" "$H/shim/s21_iokit_darwin.c" -framework CoreFoundation -framework IOKit -Wl,-install_name,@rpath/libs21drm.dylib -o out/kit70/libs21drm.dylib
+          install_name_tool -add_rpath /usr/bin out/kit70/libs21drm.dylib
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o out/kit70/RedwoodMetal.bundle/RedwoodMetal metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
+          cp metal/redwood/Info.plist out/kit70/RedwoodMetal.bundle/Info.plist
+          for f in out/kit70/libs21drm.dylib out/kit70/RedwoodMetal.bundle/RedwoodMetal; do codesign -f -s - "$f"; codesign --verify --strict "$f"; file "$f"; done
+          nm -gU out/kit70/libs21drm.dylib | grep -E '(_drmOpenWithType|_s21_drm_open)$'
+          strings out/kit70/RedwoodMetal.bundle/RedwoodMetal | grep 'S21 Metal uses SweetMali'
+          (cd out/kit70 && shasum -a 256 libs21drm.dylib RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit70-metal-transport
+          path: out/kit70/
