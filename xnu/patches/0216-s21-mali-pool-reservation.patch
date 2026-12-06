@@ -1,5 +1,8 @@
---- a/xnu/bsd/dev/sweet_mali.c
-+++ b/xnu/bsd/dev/sweet_mali.c
+0216: require an ADT reservation for an enlarged Mali page-table pool.
+
+diff --git a/bsd/dev/sweet_mali.c b/bsd/dev/sweet_mali.c
+--- a/bsd/dev/sweet_mali.c
++++ b/bsd/dev/sweet_mali.c
 @@ -22,6 +22,7 @@
  #include <vm/vm_kern.h>
  #include <libkern/libkern.h>
