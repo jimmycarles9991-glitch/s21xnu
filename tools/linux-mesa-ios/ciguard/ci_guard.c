@@ -140,6 +140,16 @@ static id poster_dict(id self, SEL cmd, const id *objects, const id *keys, uintp
                 if (poster_diag_report(!objects[i] ? "dictionary value" : "dictionary key", i, n)
                     && keys[i]) {
                     say("S21DIAG69: %s key class %.60s", getprogname(), object_getClassName(keys[i]));
+                    /* Only literal dictionary keys, never user strings or values. */
+                    for (uintptr_t k = 0; k < n && k < 8; k++) {
+                        if (!keys[k] || strcmp(object_getClassName(keys[k]), "__NSCFConstantString"))
+                            continue;
+                        SEL sel = sel_registerName("UTF8String");
+                        IMP imp = class_getMethodImplementation(object_getClass(keys[k]), sel);
+                        const char *key = imp ? ((const char *(*)(id, SEL))imp)(keys[k], sel) : NULL;
+                        if (key) say("S21DIAG71: %s key[%lu]=%.64s value=%s",
+                            getprogname(), (unsigned long)k, key, objects[k] ? "present" : "nil");
+                    }
                 }
                 break;
             }

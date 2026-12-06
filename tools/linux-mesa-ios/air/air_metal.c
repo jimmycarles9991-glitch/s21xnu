@@ -777,7 +777,13 @@ rwa_device_open(char *why, size_t why_size)
       if (!options_parsed) {
          driParseOptionInfo(&info, panfrost_options, ARRAY_SIZE(panfrost_options));
          #ifdef S21_AIR
-         driParseConfigFiles(&cache, &info, &(driConfigFileParseParams){ 0 });   /* S21_AIR: Mesa 26 */
+         /* Mesa 26's static driconf parser requires a real driver name.
+          * Log75 faults in driParseConfigFiles with a NULL address. */
+         const driConfigFileParseParams params = {
+            .driverName = "panfrost",
+            .kernelDriverName = "panfrost",
+         };
+         driParseConfigFiles(&cache, &info, &params);
 #else
          driParseConfigFiles(&cache, &info, 0, "panfrost", NULL, NULL, NULL, 0, NULL, 0);
 #endif
