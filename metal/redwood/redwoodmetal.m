@@ -107,6 +107,7 @@
 #include "../s21poster_sdr.h"
 #ifdef S21
 #include "../../tools/linux-mesa-ios/s21_surface_probe.h"
+#include "s21_aegir_flat.h"
 #endif
 #include <stdarg.h>
 #include <stdio.h>
@@ -2130,6 +2131,9 @@ struct gem_close { uint32_t handle, pad; };
 	struct rwa_render *_render;
 	struct rwa_render_info _info;
 @public
+#ifdef S21
+	struct rwa_render *_aegirFlat, *_aegirQuad;
+#endif
 	/* the first draw of a pipeline is where Panfrost compiles the variant and makes the
 	 * surfaces it needs: if the slow draws are those, warming them is the fix, and if they
 	 * are spread over a pipeline's life they are hazard flushes instead */
@@ -3201,32 +3205,6 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	NSData *vertex_air = vertex != nil ?
 	    ((NSData *(*)(id, SEL))objc_msgSend)(vertex, bitcode) : nil;
 
-#ifdef S21
-	/* One private diagnostic export of the exact vertex function behind log86.
-	 * Keep each chunk below the kernel's user-log line limit. */
-	static unsigned exported_aegir_air;
-	if (vertex_air != nil && [vertex_air length] > 0 && [vertex_air length] <= 8192 &&
-	    s21_poster_sdr_process(getprogname()) &&
-	    [[vertex name] isEqualToString:@"aegir_pass_vsh"] &&
-	    [[fragment name] isEqualToString:@"aegir_starfield_fsh"] &&
-	    !__atomic_exchange_n(&exported_aegir_air, 1, __ATOMIC_RELAXED)) {
-		NSData *compressed = [vertex_air compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:NULL];
-		NSString *encoded = [compressed base64EncodedStringWithOptions:0];
-		const NSUInteger chunk = 76, length = [encoded length];
-		if (length == 0 || length > 159 * chunk) {
-			m2m_log('W', "AIR81", "S21AIR81 compression-failed\n");
-		} else {
-			unsigned count = (unsigned)((length + chunk - 1) / chunk);
-			m2m_log('W', "AIR81", "S21AIR81 bytes=%lu chunks=%u\n",
-			    (unsigned long)[vertex_air length], count);
-			for (unsigned q = 0; q < count; q++) {
-				NSUInteger off = (NSUInteger)q * chunk;
-				NSString *part = [encoded substringWithRange:NSMakeRange(off, MIN(chunk, length - off))];
-				m2m_log('W', "AIR81", "S21AIR81 %u/%u %s\n", q + 1, count, [part UTF8String]);
-			}
-		}
-	}
-#endif
 
 	if (fragment_air == nil || [fragment_air length] == 0) {
 		return [self fail:error with:@"the fragment function has no bitcode"];
@@ -3520,6 +3498,37 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	}
 	RedwoodMetalRenderPipeline *made = [[RedwoodMetalRenderPipeline alloc]
 	    initWithRedwoodDevice:self render:render info:&info descriptor:descriptor];
+
+#ifdef S21
+	if (made != nil && s21_poster_sdr_process(getprogname()) &&
+	    [[vertex name] isEqualToString:@"aegir_pass_vsh"] &&
+	    [[fragment name] isEqualToString:@"aegir_starfield_fsh"]) {
+		/* Keep the real vertex module, constants and fixed pipeline state. The
+		 * synthetic fragment has no inputs, resources or function constants. */
+		struct rwa_render_shape flat = shape;
+		struct rwa_render_info flatInfo = { 0 };
+		char probeWhy[256] = { 0 };
+		flat.fragment_constants = NULL;
+		flat.fragment_constant_count = 0;
+		made->_aegirFlat = mesa.render_create(_mesa,
+		    [vertex_air bytes], [vertex_air length], [[vertex name] UTF8String],
+		    s21_aegir_flat_air, sizeof(s21_aegir_flat_air), "s21_aegir_flat",
+		    &flat, &flatInfo, probeWhy, sizeof(probeWhy));
+		if (made->_aegirFlat == NULL) {
+			m2m_log('W', "DIAG82", "S21COVER82 flat pipeline failed: %.60s\n", probeWhy);
+		} else {
+			/* Mesa's generated full-screen quad bypasses the original vertex UBO. */
+			flat.vertex_constants = NULL;
+			flat.vertex_constant_count = 0;
+			probeWhy[0] = 0;
+			made->_aegirQuad = mesa.render_create(_mesa, NULL, 0, NULL,
+			    s21_aegir_flat_air, sizeof(s21_aegir_flat_air), "s21_aegir_flat",
+			    &flat, &flatInfo, probeWhy, sizeof(probeWhy));
+			if (made->_aegirQuad == NULL)
+				m2m_log('W', "DIAG82", "S21COVER82 quad pipeline failed: %.60s\n", probeWhy);
+		}
+	}
+#endif
 
 	if (made != nil) {
 		struct rw_vertex_shape vs = { 0 };
@@ -5792,6 +5801,12 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 
 - (void)dealloc
 {
+#ifdef S21
+	if (_aegirQuad != NULL)
+		mesa.render_destroy(_aegirQuad);
+	if (_aegirFlat != NULL)
+		mesa.render_destroy(_aegirFlat);
+#endif
 	if (_render != NULL) {
 		mesa.render_destroy(_render);
 	}
@@ -7165,6 +7180,127 @@ done:
 	[self redwoodDeliverHandlers];
 }
 
+#ifdef S21
+/* Raster samples ordered TL, TR, BL, BR. All channels are either 0 or 255,
+ * so the expected values are identical with or without the sRGB transfer. */
+static void
+rw_aegir_coverage_read(struct rwa_texture *texture, unsigned width, unsigned height,
+    const char *stage, const uint8_t expected[4])
+{
+	const unsigned size[3] = { 1, 1, 1 };
+	uint8_t px[4][4];
+	unsigned mask = 0;
+	char why[256] = { 0 };
+	for (unsigned q = 0; q < 4; q++) {
+		const unsigned origin[3] = { ((q & 1) ? 3 : 1) * width / 4,
+		    ((q & 2) ? 3 : 1) * height / 4, 0 };
+		if (mesa.texture_read(texture, 0, 0, origin, size, px[q], 4, why, sizeof(why)) != 0) {
+			m2m_log('W', "DIAG82", "S21COVER82 %s read failed q=%u: %.51s\n", stage, q, why);
+			return;
+		}
+		if (!memcmp(px[q], expected, sizeof(px[q])))
+			mask |= 1u << q;
+	}
+	m2m_log('W', "DIAG82",
+	    "S21COVER82 %s mask=%x px=%02x%02x%02x%02x/%02x%02x%02x%02x/%02x%02x%02x%02x/%02x%02x%02x%02x\n",
+	    stage, mask, px[0][0], px[0][1], px[0][2], px[0][3],
+	    px[1][0], px[1][1], px[1][2], px[1][3], px[2][0], px[2][1], px[2][2], px[2][3],
+	    px[3][0], px[3][1], px[3][2], px[3][3]);
+}
+
+static void
+rw_aegir_coverage_probe(struct rwa_device *device, RedwoodMetalWork *work, const struct rwa_draw *draw)
+{
+	static unsigned measured;
+	if (work->render->_aegirFlat == NULL ||
+	    __atomic_exchange_n(&measured, 1, __ATOMIC_RELAXED))
+		return;
+
+	/* Reproduce the measured configuration. A different layout would need
+	 * matching scratch depth, resolve, mip or array attachments. */
+	id first = work->color[0], second = work->color[1];
+	unsigned width = (unsigned)[first width], height = (unsigned)[first height];
+	if (mesa.render_clear == NULL || mesa.texture_create_linear == NULL ||
+	    mesa.finish == NULL || mesa.texture_read == NULL ||
+	    !width || !height || draw->color_count != 2 || draw->depth != NULL ||
+	    [first pixelFormat] != MTLPixelFormatBGRA8Unorm_sRGB ||
+	    [second pixelFormat] != MTLPixelFormatR8Unorm ||
+	    [first sampleCount] != 1 || [second sampleCount] != 1 ||
+	    [first width] != [second width] || [first height] != [second height] ||
+	    work->colorLevel[0] || work->colorLevel[1] || work->colorSlice[0] || work->colorSlice[1] ||
+	    draw->primitive != MTLPrimitiveTypeTriangleStrip || draw->index_buffer != NULL ||
+	    draw->vertex_start != 0 || draw->vertex_count != 4) {
+		m2m_log('W', "DIAG82", "S21COVER82 unsupported first draw %ux%u rt=%u depth=%u samples=%u/%u\n",
+		    width, height, draw->color_count, draw->depth != NULL,
+		    (unsigned)[first sampleCount], (unsigned)[second sampleCount]);
+		return;
+	}
+	if (draw->color[0] == NULL || draw->color[1] == NULL) {
+		m2m_log('W', "DIAG82", "S21COVER82 original targets missing\n");
+		return;
+	}
+
+	static const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+	static const uint8_t clearPixel[4] = { 0, 255, 0, 255 };
+	static const uint8_t flatPixel[4] = { 255, 0, 255, 255 };
+	static const uint8_t blackPixel[4] = { 0, 0, 0, 0 };
+	char why[256] = { 0 };
+	if (mesa.finish(device, why, sizeof(why)) == 0)
+		rw_aegir_coverage_read(draw->color[0], width, height, "original-black", blackPixel);
+
+	struct rwa_texture_shape shape = {
+		.pixel_format = MTLPixelFormatBGRA8Unorm_sRGB, .type = MTLTextureType2D,
+		.width = width, .height = height, .depth = 1, .array_length = 1,
+		.mip_levels = 1, .sample_count = 1, .usage = MTLTextureUsageRenderTarget,
+	};
+	struct rwa_texture *scratch[2] = { NULL, NULL };
+	scratch[0] = mesa.texture_create_linear(device, &shape, why, sizeof(why));
+	shape.pixel_format = MTLPixelFormatR8Unorm;
+	if (scratch[0] != NULL)
+		scratch[1] = mesa.texture_create(device, &shape, why, sizeof(why));
+	if (scratch[1] == NULL) {
+		m2m_log('W', "DIAG82", "S21COVER82 scratch allocation failed: %.56s\n", why);
+		goto cleanup;
+	}
+
+	const struct rwa_draw clear = { .color = scratch, .color_count = 2, .clear_color = green };
+	struct rwa_draw replay = *draw;
+	replay.color = scratch;
+	replay.clear_color = NULL;
+	replay.clear_color_mask = 0;
+	replay.clear_colors = NULL;
+	replay.fragment = (struct rwa_bindings){ 0 };
+	replay.fragment_buffer_table = NULL;
+	replay.fragment_buffer_table_count = 0;
+	replay.deferred = false;
+
+	struct rwa_render *variants[] = { work->render->_aegirFlat, work->render->_aegirQuad };
+	const char *names[] = { "aegir-vs", "quad-vs" };
+	for (unsigned i = 0; i < 2 && variants[i] != NULL; i++) {
+		why[0] = 0;
+		if (mesa.render_clear(device, &clear, why, sizeof(why)) != 0) {
+			m2m_log('W', "DIAG82", "S21COVER82 %s clear failed: %.53s\n", names[i], why);
+			break;
+		}
+		rw_aegir_coverage_read(scratch[0], width, height, i == 0 ? "clear-aegir" : "clear-quad", clearPixel);
+		if (i == 1) {
+			replay.vertex = (struct rwa_bindings){ 0 };
+			replay.vertex_buffer_table = NULL;
+			replay.vertex_buffer_table_count = 0;
+		}
+		if (mesa.render_draw(variants[i], &replay, why, sizeof(why)) == 0)
+			rw_aegir_coverage_read(scratch[0], width, height, names[i], flatPixel);
+		else
+			m2m_log('W', "DIAG82", "S21COVER82 %s draw failed: %.54s\n", names[i], why);
+	}
+
+cleanup:
+	for (unsigned i = 0; i < 2; i++)
+		if (scratch[i] != NULL)
+			mesa.texture_destroy(scratch[i]);
+}
+#endif
+
 /* A draw, built out of what the encoder recorded. Separate from the dispatch loop because the
  * two have different bindings -- a draw has them per stage -- and folding them together would
  * mean a struct whose fields mean different things depending on a flag. */
@@ -7350,6 +7486,11 @@ done:
 	t_gallium = rw_now_ns();
 	int draw_rc = mesa.render_draw([work->render render], &draw, why, size);
 	uint64_t gallium_ns = rw_now_ns() - t_gallium;
+
+#ifdef S21
+	if (draw_rc == 0)
+		rw_aegir_coverage_probe([[_queue device] mesaDevice], work, &draw);
+#endif
 
 	uint64_t draw_total = rw_now_ns() - t_draw;
 	static int slow_draw_us = -1;

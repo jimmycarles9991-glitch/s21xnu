@@ -1,5 +1,10 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Kit82 Aegir coverage control
+- Uses the first successful Aegir starfield draw. Read the live target as before, then run a green clear and constant-magenta fragment twice on disposable BGRA8 sRGB and R8 targets. Replay first with the exact Aegir vertex function and buffers, then use Mesa's generated full-screen quad. Keep draw topology, viewport, scissor and compatible fixed pipeline state. The live render still uses its original shaders and attachments.
+- S21COVER82 records the four positions TL/TR/BL/BR. Each mask bit denotes a matching sample. Clear rows expect green; aegir-vs and quad-vs rows expect magenta; original-black detects black samples on the real output. If clear or the generated quad is partial, investigate target/readback or common raster state. If only aegir-vs is partial, investigate vertex binding/execution. If both draw probes cover all four samples and the original remains partial, inspect the original fragment shader and resources. This is a controlled diagnostic; the device outcome remains pending.
+- The fragment AIR is a synthetic module with two constant outputs. Host Mesa air2nir confirmed RT0 (1,0,1,1) and RT1 (1). Kit82 replaces the one-shot private AIR export with the coverage probe. Kit81 remains the rollback baseline.
+
 ## Log87 / Kit81 hardware capture
 - Log87 confirms the Kit77 pool (4 MiB) and corrected RedwoodMetal (SHA prefix a2f2df4d4a609e0c). Aegir PID 244 logs all 64 S21AIR81 chunks, which the extractor validated and reassembled into 4928 bytes. The captured AIR stays private. The first starfield draw still reads nonzero only at the upper-right sample; the same 8×8 mask persists on the EAGL side.
 - CPU reference execution of the captured vertex function with the exact 16 logged bytes and vertex IDs 0–3 produces clip positions (-1,-1,0,1), (1,-1,0,1), (-1,1,0,1) and (1,1,0,1). It reads both components as signed i16 and scales by 1/32767. The position is independent of the 432-byte uniforms in slot 1.

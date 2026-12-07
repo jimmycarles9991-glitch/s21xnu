@@ -69,8 +69,8 @@ static void m2m_s21_open(void)
 static bool m2m_s21_record(char sev, const char *cat, const char *rec)
 {
     if (!s21_poster_sdr_process(getprogname()) || sev == 'F') return false;
-    /* The one-shot AIR81 export caps its own records in redwoodmetal.m. */
-    if (strcmp(cat, "AIR81")) {
+    /* The one-shot Aegir coverage probe has its own bounded records. */
+    if (strcmp(cat, "DIAG82")) {
         if (sev == 'E' || sev == 'W') {
             if (atomic_fetch_add(&m2m_s21_errors, 1) >= 20) return true;
         } else {
