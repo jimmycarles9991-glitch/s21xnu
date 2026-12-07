@@ -1,8 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Log86 / Kit81 AIR capture
+- Log86 shows a four-vertex nonindexed triangle strip. The 16-byte binding contains little-endian signed pairs (-32767,-32767), (32767,-32767), (-32767,32767), (32767,32767). There is no vertex descriptor, so the shader decodes those bytes itself. The viewport/scissor are full-size; the rendered starfield still only has a nonzero top-right sample. Investigate signed normalization and position lowering using the exact Aegir function; a specific conversion bug is not verified yet.
+- Kit81 records one compressed capture of the actual aegir_pass_vsh AIR when building the starfield pipeline, with indexed chunks and declared byte count. Keep actual captured shader bytes private and outside git. Keep previous vertex/coverage instrumentation and Kit77 boot.
+
 ## Log85 / Kit80 vertex trace
 - At the first Aegir starfield draw, 1125x2436 destination and secondary target, full viewport/scissor, early GPU readback samples are 00000000/030609ff/00000000/00000000. The same pattern follows the star and Earth draws. EAGL later reads the same top-right-only mask from IOSurfaces 11 and 13. The quarter is already present in the GPU target before copy-back and not introduced by the compositor. This does not distinguish actual vertex output, fragment coverage or the backend's framebuffer setup.
 - Kit80 logs draw topology, vertex buffer offsets/lengths and the first at most eight decoded positions for attribute 0 when declared as a per-vertex float vector. Does not guess layout for descriptor-less draws. Preserves the existing four-quadrant GPU probes and the Kit77 boot.
+
+- CI 47727382347 at 34010d04b7766ed5c8c5c97a27d5a91e7d499bbd, artifact 16019853282, passed. The final diagnostic includes up to 16 words per small binding, only if position cannot be decoded from the descriptor. It logs these as raw words. Verified signed arm64, markers, ZIP hashes, all 17 writer tests, and offline rollback. Only RedwoodMetal changes; the Kit79 rollback binary is byte-identical to Kit79. Kit80 ZIP SHA256 and bytes: 5183b05d71ef09291253279258c30b9417034972673b4f44178e69e50d21d567 8624443. Device result pending.
 
 ## Log84 / Kit79 pass trace
 - Kit78: Aegir IOSurfaces 11 and 13 seed 1 each show BGRA colour and alpha only in 16 of 64 samples at top right (00000000f0f0f0f0); shared EAGL samples of those same IDs and seeds match both masks and FNV-1a fingerprint. The fault is already present in the published surface. The trace does not distinguish the render passes from GPU readback yet. PosterBoard still gets a nil renderer queue.

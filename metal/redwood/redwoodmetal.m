@@ -3201,6 +3201,33 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	NSData *vertex_air = vertex != nil ?
 	    ((NSData *(*)(id, SEL))objc_msgSend)(vertex, bitcode) : nil;
 
+#ifdef S21
+	/* One private diagnostic export of the exact vertex function behind log86.
+	 * Keep each chunk below the kernel's user-log line limit. */
+	static unsigned exported_aegir_air;
+	if (vertex_air != nil && [vertex_air length] > 0 && [vertex_air length] <= 8192 &&
+	    s21_poster_sdr_process(getprogname()) &&
+	    [[vertex name] isEqualToString:@"aegir_pass_vsh"] &&
+	    [[fragment name] isEqualToString:@"aegir_starfield_fsh"] &&
+	    !__atomic_exchange_n(&exported_aegir_air, 1, __ATOMIC_RELAXED)) {
+		NSData *compressed = [vertex_air compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:NULL];
+		NSString *encoded = [compressed base64EncodedStringWithOptions:0];
+		const NSUInteger chunk = 76, length = [encoded length];
+		if (length == 0) {
+			m2m_log('W', "PSO", "S21AIR81 compression-failed\n");
+		} else {
+			unsigned count = (unsigned)((length + chunk - 1) / chunk);
+			m2m_log('W', "PSO", "S21AIR81 bytes=%lu chunks=%u\n",
+			    (unsigned long)[vertex_air length], count);
+			for (unsigned q = 0; q < count; q++) {
+				NSUInteger off = (NSUInteger)q * chunk;
+				NSString *part = [encoded substringWithRange:NSMakeRange(off, MIN(chunk, length - off))];
+				m2m_log('W', "PSO", "S21AIR81 %u/%u %s\n", q + 1, count, [part UTF8String]);
+			}
+		}
+	}
+#endif
+
 	if (fragment_air == nil || [fragment_air length] == 0) {
 		return [self fail:error with:@"the fragment function has no bitcode"];
 	}
