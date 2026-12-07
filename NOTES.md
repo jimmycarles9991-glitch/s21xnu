@@ -1,5 +1,10 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Log90 / Kit84 hardware result
+- PosterBoard received both scoped Metal registry properties (MetalPluginName and MetalPluginClassName), resolved RedwoodMetal.bundle and its executable, and opened the Mali client twice. No PosterBoard abort or nil kCARendererMetalCommandQueue appears in this capture. PosterBoard is still present in later CPU summaries.
+- There is no captured PosterBoard Mali submit or direct image check for the two saved preview cards. The log proves scoped discovery and client open; visual confirmation of both the lock-screen and home-screen previews remains pending.
+- Astronomy retained full coverage: both Aegir and quad masks are f, and 15 shared IOSurface grid records have all 64 color and alpha samples nonzero. Keep the Kit84 boot and Kit83 graphics drop until the saved preview result is confirmed.
+
 ## Log89 / Kit84 saved wallpaper previews
 - CI 47744773008 at 31661861f991daa61b31d969e358ffe35bc0bfd2 passed, job 146383950953 and kernel artifact 16027979970. Kernel SHA-256 0220cb841bad4760177e3ddb76179070d8b02cbb39f2962c90d50dfee3987eda. Reconstructed the Kit77 SWEETXNU payload byte for byte first. Kit84 BOOT is 64 MiB with the same shim, ADT, physical RAM window, and payload length; the only appended boot argument is s21previewmetal=1 (605 bytes total). Lab signature, bounds and digest verified offline. Kit84 BOOT SHA-256 1891ca56b2c053600c8dc13cfe0653f8ea41c3de9ea0503ddaa072785796d354. Kit84 ZIP 11634905 bytes, SHA-256 1aa12c219960879f8a06385283af0946312e266c02591c4f91d6fde07bee1f4b. Kit83 drop is checked in read-only mode; rollback includes the original Kit77 BOOT. No Kit84 device result yet.
 - Kit83 verified on SM-G998B. The user confirms that Astronomy wallpapers render. Log89 has mask=f on both Aegir and synthetic quad draws; first real starfield pass has nonzero colour and alpha in all four samples. Saved lock-screen and home-screen preview cards in Settings > Wallpaper are still missing.
