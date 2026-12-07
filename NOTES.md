@@ -1,8 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Log84 / Kit79 pass trace
+- Kit78: Aegir IOSurfaces 11 and 13 seed 1 each show BGRA colour and alpha only in 16 of 64 samples at top right (00000000f0f0f0f0); shared EAGL samples of those same IDs and seeds match both masks and FNV-1a fingerprint. The fault is already present in the published surface. The trace does not distinguish the render passes from GPU readback yet. PosterBoard still gets a nil renderer queue.
+- Kit79 instruments the first Aegir command buffer per process with a copy-back target and aegir_post_fsh, logging geometry and four GPU target samples after up to 8 draws. Readback waits in the traced frame, so compare the final published grid with log84 to detect changes in timing. Keeps Kit77 boot and Kit78 EAGL/Kit76 AIR.
+
 ## Kit78 candidate (2026-12-07)
 - User confirmed discoloration covers about one quarter of the screen and the staged boot SHA is exactly Kit77. Log83 lacks the early pool marker; do not infer its size from the 1,024 BO/import slots.
 - Compare matching IOSurface ID, dimensions, pitch and seed on Aegir copy-back and EAGL import. S21GRID78 logs 8x8 RGB and alpha masks plus a fingerprint of 64 raw BGRA pixels. Consumer samples distinguish shared (S) and CPU-uploaded (C) surfaces. CPU samples do not prove GPU sampling or scanout. Keep Kit77 boot and Kit76 AIR.
+
+- CI build 47720216222 (job 146305897385, commit fb7a550c4df3cde823b3319c9617fd86027cc354) passed. Artifact 16017277475 digest verified. Both arm64 diagnostics have S21GRID78 and verified signatures. All 17 writer tests and offline rollback passed. Kit78 ZIP SHA256 dc120f2495dc8bdd1dbccb8d5e06ded6e9613cb557306ea38a11a426c55e3804, 8756022 bytes. Kit77 boot is required and verified in the preparation script. Only libs21eagl and RedwoodMetal are replaced. Device data collection pending.
 
 ## Kit77 device result / log83 (2026-12-06)
 - Photos show Astronomy gallery cards with date/time over black, both Current cards empty, and mostly dark SpringBoard wallpaper with a solid reddish rectangular region. Other gallery cards render. Do not identify the rectangle as Earth or infer a viewport cause from the photo.

@@ -6697,6 +6697,54 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	    commit_ns / 1e6, wait_ns / 1e6, (unsigned long long)draws, line);
 }
 
+#ifdef S21
+/* A bounded readback before the IOSurface write-back. Coordinates are at
+ * the center of each quadrant, even when the draw uses a custom viewport. */
+- (void)logAegirDraw:(RedwoodMetalWork *)work
+{
+	id t = work->colorCount ? work->color[0] : nil;
+	if (t == nil) return;
+
+	char target[64], second[64], source[64], why[256];
+	rw_tex_desc(t, target, sizeof(target));
+	rw_tex_desc(work->colorCount > 1 ? work->color[1] : nil, second, sizeof(second));
+	rw_tex_desc(work->textureCount ? work->textures[0] : nil, source, sizeof(source));
+	const char *label = rw_work_label(work);
+	m2m_log('W', "TRACE", "S21PASS79 %u %s dst=%s second=%s src0=%s L%u/%u\n",
+	    work->pass, label ? label : "?", target, second, source, work->colorLevel[0], work->colorSlice[0]);
+
+	unsigned level = work->colorLevel[0];
+	if (level >= 31) return;
+	unsigned width = (unsigned)[t width] >> level, height = (unsigned)[t height] >> level;
+	if (!width) width = 1;
+	if (!height) height = 1;
+	m2m_log('W', "TRACE", "S21PASS79 %u %ux%u vp=%g,%g,%g,%g sc=%u,%u,%u,%u\n",
+	    work->pass, width, height,
+	    work->hasViewport ? work->viewport[0] : 0.0, work->hasViewport ? work->viewport[1] : 0.0,
+	    work->hasViewport ? work->viewport[2] : (double)width,
+	    work->hasViewport ? work->viewport[3] : (double)height,
+	    work->hasScissor ? work->scissor[0] : 0, work->hasScissor ? work->scissor[1] : 0,
+	    work->hasScissor ? work->scissor[2] : width, work->hasScissor ? work->scissor[3] : height);
+
+	NSUInteger fmt = [t pixelFormat];
+	if (fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatBGRA8Unorm_sRGB &&
+	    fmt != MTLPixelFormatRGBA8Unorm && fmt != MTLPixelFormatRGBA8Unorm_sRGB) return;
+	if ([t mesaTexture] == NULL || mesa.finish([[_queue device] mesaDevice], why, sizeof(why)) != 0) return;
+
+	uint8_t p[4][4];
+	const unsigned size[3] = { 1, 1, 1 };
+	for (unsigned q = 0; q < 4; q++) {
+		const unsigned origin[3] = { (((q & 1) ? 3 : 1) * width) / 4,
+		    (((q & 2) ? 3 : 1) * height) / 4, 0 };
+		if (mesa.texture_read([t mesaTexture], level, work->colorSlice[0], origin, size,
+		    p[q], 4, why, sizeof(why)) != 0) return;
+	}
+	m2m_log('W', "TRACE", "S21PASS79 %u px=%02x%02x%02x%02x/%02x%02x%02x%02x/%02x%02x%02x%02x/%02x%02x%02x%02x\n",
+	    work->pass, p[0][0], p[0][1], p[0][2], p[0][3], p[1][0], p[1][1], p[1][2], p[1][3],
+	    p[2][0], p[2][1], p[2][2], p[2][3], p[3][0], p[3][1], p[3][2], p[3][3]);
+}
+#endif
+
 - (void)commit
 {
 	char why[512] = { 0 };
@@ -6772,6 +6820,20 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	RedwoodMetalTexture *surface_target = nil;
 	uint8_t surface_before[4], surface_after[4];
 	unsigned surface_x = 0, surface_y = 0;
+	static unsigned aegir_probed_frame;
+	unsigned aegir_draws = 0;
+	BOOL probe_aegir_passes = NO;
+	if ([writeBacks count] > 0 && mesa.finish != NULL && mesa.texture_read != NULL &&
+	    s21_poster_sdr_process(getprogname()) &&
+	    !__atomic_load_n(&aegir_probed_frame, __ATOMIC_RELAXED)) {
+		for (RedwoodMetalWork *w in _work) {
+			const char *label = rw_work_label(w);
+			if (label != NULL && strstr(label, "aegir_post_fsh") != NULL) {
+				probe_aegir_passes = !__atomic_exchange_n(&aegir_probed_frame, 1, __ATOMIC_RELAXED);
+				break;
+			}
+		}
+	}
 	uint32_t seed_before = 0;
 	uint32_t (*surface_seed)(void *) = NULL;
 	uint32_t (*surface_id)(void *) = NULL;
@@ -6844,6 +6906,11 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 			BOOL drew = [self runDraw:work why:why size:sizeof(why)];
 
 			queued |= drew;
+#ifdef S21
+			if (drew && probe_aegir_passes && aegir_draws++ < 8) {
+				[self logAegirDraw:work];
+			}
+#endif
 			if (probed != nil && drew) {
 				[self sayProbe:probed x:px y:py before:before];
 			}

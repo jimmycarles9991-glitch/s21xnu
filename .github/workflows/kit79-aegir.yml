@@ -1,0 +1,33 @@
+name: kit79-aegir-pass
+on:
+  push:
+    branches: [codex/ci-kit79]
+    paths:
+      - metal/redwood/**
+      - .github/workflows/kit79-aegir.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and verify RedwoodMetal
+        run: |
+          set -euo pipefail
+          mkdir -p out/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc"
+          ln -sfn "$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          bin=out/RedwoodMetal.bundle/RedwoodMetal
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o "$bin" metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
+          cp metal/redwood/Info.plist out/RedwoodMetal.bundle/
+          codesign -f -s - "$bin"
+          codesign --verify --strict "$bin"
+          file "$bin" | grep -F 'Mach-O 64-bit arm64 bundle'
+          strings "$bin" | grep -E 'S21PASS79|S21GRID78'
+          (cd out && shasum -a 256 RedwoodMetal.bundle/* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit79-aegir-pass
+          path: out/
+          if-no-files-found: error
