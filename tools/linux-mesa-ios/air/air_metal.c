@@ -663,19 +663,15 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
     * every vertex the same texture coordinate (RWA_TEX_* below), and over a constant
     * flat and smooth are the same number.
     */
-   /*
-    * A driver that does the viewport transform in the vertex shader (Panfrost: the Mali's
-    * tiler takes screen-space positions, caps.viewport_transform_lowered) runs
-    * nir_lower_viewport_transform in its own preprocessing -- and that pass rewrites only a
-    * store_deref of gl_Position, so after nir_lower_io below it finds nothing and every
-    * position reaches the tiler as clip space: a full-screen quad covered pixel (0,0) of
-    * its attachment and nothing else (25 October, PAN_MESA_DEBUG=trace). So it is done here,
-    * while the outputs are still variables; the driver's own run then finds nothing to do.
-    */
+#ifndef S21_IOS
+   /* Older backends only lower position while it is a store_deref. */
    if (nir->info.stage == MESA_SHADER_VERTEX && screen->caps.viewport_transform_lowered) {
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, nir_lower_viewport_transform);
    }
+#endif
+   /* S21's Mesa 26.2.4 Panfrost lowers store_output itself. Leave the
+    * position in clip space here so the viewport transform is applied once. */
    NIR_PASS(_, nir, widen_16bit_varyings);
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
