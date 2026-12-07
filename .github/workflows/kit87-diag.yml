@@ -20,22 +20,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc"
-          if [ -d "$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" ]; then
-            ln -sfn "$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
-          else
-            ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
-          fi
-          bin=out/RedwoodMetal.bundle/RedwoodMetal
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o "$bin" metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
-          cp metal/redwood/Info.plist out/RedwoodMetal.bundle/
-          codesign -f -s - "$bin"
-          cp "$bin" "$RUNNER_TEMP/rwm-verify"
-          codesign --verify --strict "$RUNNER_TEMP/rwm-verify"
-          test "$(xcrun lipo "$bin" -archs)" = arm64
-          file "$bin"
+          ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          raw="$RUNNER_TEMP/RedwoodMetal"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o "$raw" metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
+          codesign -f -s - "$raw"
+          codesign --verify --strict "$raw"
+          test "$(xcrun lipo "$raw" -archs)" = arm64
+          file "$raw"
           for m in S21NODRAW87 S21AEG87 S21SHR86 S21DRAW86 S21SURF72 S21COPY74 S21LINEAR76 S21GRID78 S21COVER82; do
-            strings "$bin" | grep -F "$m"
+            strings "$raw" | grep -F "$m"
           done
+          cp "$raw" out/RedwoodMetal.bundle/RedwoodMetal
+          cp metal/redwood/Info.plist out/RedwoodMetal.bundle/Info.plist
           (cd out && shasum -a 256 RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
