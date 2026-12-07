@@ -6700,6 +6700,57 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 #ifdef S21
 /* A bounded readback before the IOSurface write-back. Coordinates are at
  * the center of each quadrant, even when the draw uses a custom viewport. */
+/* Capture positions only for the first starfield draw already selected by
+ * the bounded pass trace. Descriptor-less binding layout is logged without
+ * interpreting arbitrary uniform data as vertex positions. */
+- (void)logAegirVertices:(RedwoodMetalWork *)work
+{
+	NSData *vd = objc_getAssociatedObject(work->render, &rw_vertex_shape_key);
+	const struct rw_vertex_shape *vs = [vd length] == sizeof(*vs) ? [vd bytes] : NULL;
+	m2m_log('W', "TRACE", "S21VERT80 prim=%u start=%u n=%u indexed=%u base=%d stream=%x elements=%u\n",
+	    work->primitive, work->vertexStart, work->vertexCount, work->indexBuffer != nil,
+	    work->baseVertex, [work->render vertexStreamMask], [work->render vertexElementCount]);
+	for (unsigned b = 0; b < work->vertexBufferCount && b < 8; b++) {
+		id<MTLBuffer> buffer = work->vertexBuffers[b];
+		if (buffer != nil)
+			m2m_log('W', "TRACE", "S21VERT80 b=%u len=%lu off=%lu stride=%u step=%u\n", b,
+			    (unsigned long)[buffer length], (unsigned long)work->vertexBufferOffsets[b],
+			    vs ? vs->stride[b] : 0, vs ? vs->step[b] : 0);
+	}
+	if (vs == NULL || vs->format[0] < MTLVertexFormatFloat2 ||
+	    vs->format[0] > MTLVertexFormatFloat4 || vs->buffer[0] >= 8 ||
+	    vs->buffer[0] >= work->vertexBufferCount || vs->step[vs->buffer[0]] != MTLVertexStepFunctionPerVertex) {
+		m2m_log('W', "TRACE", "S21VERT80 position attribute 0 unavailable\n");
+		return;
+	}
+	unsigned b = vs->buffer[0];
+	id<MTLBuffer> buffer = work->vertexBuffers[b], idx = (id<MTLBuffer>)work->indexBuffer;
+	const uint8_t *bytes = [buffer contents], *index_bytes = [idx contents];
+	size_t len = [buffer length], off = work->vertexBufferOffsets[b], stride = vs->stride[b];
+	unsigned components = 2 + vs->format[0] - MTLVertexFormatFloat2;
+	size_t need = components * sizeof(float), attr = vs->offset[0];
+	unsigned isize = work->indexType == MTLIndexTypeUInt16 ? 2 : 4;
+	if (!bytes || !stride || off > len || attr > len - off || need > len - off - attr)
+		return;
+	for (unsigned i = 0; i < work->vertexCount && i < 8; i++) {
+		int64_t v = (int64_t)work->vertexStart + i;
+		if (idx != nil) {
+			size_t io = work->indexBufferOffset, il = [idx length];
+			uint32_t index_value = 0;
+			if (!index_bytes || io > il || (size_t)(i + 1) * isize > il - io)
+				break;
+			memcpy(&index_value, index_bytes + io + (size_t)i * isize, isize);
+			v = (int64_t)index_value + work->baseVertex;
+		}
+		if (v < 0 || (uint64_t)v > (len - off - attr - need) / stride)
+			continue;
+		float p[4] = { 0, 0, 0, 1 };
+		memcpy(p, bytes + off + (size_t)v * stride + attr, need);
+		m2m_log('W', "TRACE", "S21VERT80 v=%lld pos=%g,%g,%g,%g\n",
+		    (long long)v, p[0], p[1], p[2], p[3]);
+	}
+}
+
 - (void)logAegirDraw:(RedwoodMetalWork *)work
 {
 	id t = work->colorCount ? work->color[0] : nil;
@@ -6710,6 +6761,9 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	rw_tex_desc(work->colorCount > 1 ? work->color[1] : nil, second, sizeof(second));
 	rw_tex_desc(work->textureCount ? work->textures[0] : nil, source, sizeof(source));
 	const char *label = rw_work_label(work);
+	if (label != NULL && strstr(label, "aegir_starfield_fsh") != NULL) {
+		[self logAegirVertices:work];
+	}
 	m2m_log('W', "TRACE", "S21PASS79 %u %s dst=%s second=%s src0=%s L%u/%u\n",
 	    work->pass, label ? label : "?", target, second, source, work->colorLevel[0], work->colorSlice[0]);
 

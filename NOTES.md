@@ -1,8 +1,14 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Log85 / Kit80 vertex trace
+- At the first Aegir starfield draw, 1125x2436 destination and secondary target, full viewport/scissor, early GPU readback samples are 00000000/030609ff/00000000/00000000. The same pattern follows the star and Earth draws. EAGL later reads the same top-right-only mask from IOSurfaces 11 and 13. The quarter is already present in the GPU target before copy-back and not introduced by the compositor. This does not distinguish actual vertex output, fragment coverage or the backend's framebuffer setup.
+- Kit80 logs draw topology, vertex buffer offsets/lengths and the first at most eight decoded positions for attribute 0 when declared as a per-vertex float vector. Does not guess layout for descriptor-less draws. Preserves the existing four-quadrant GPU probes and the Kit77 boot.
+
 ## Log84 / Kit79 pass trace
 - Kit78: Aegir IOSurfaces 11 and 13 seed 1 each show BGRA colour and alpha only in 16 of 64 samples at top right (00000000f0f0f0f0); shared EAGL samples of those same IDs and seeds match both masks and FNV-1a fingerprint. The fault is already present in the published surface. The trace does not distinguish the render passes from GPU readback yet. PosterBoard still gets a nil renderer queue.
 - Kit79 instruments the first Aegir command buffer per process with a copy-back target and aegir_post_fsh, logging geometry and four GPU target samples after up to 8 draws. Readback waits in the traced frame, so compare the final published grid with log84 to detect changes in timing. Keeps Kit77 boot and Kit78 EAGL/Kit76 AIR.
+
+- CI 47725176068 (commit b0a84f03679211da762dbfe1fdc002e0c545058f) succeeded after workflow-only verification fixes. Verified artifact 16019012010, signature, arm64, markers, ZIP, 17 drop tests and rollback. Kit79 ZIP SHA256 and bytes: 6b18241f8a4c6a7636f51634a5d001cf3bf0b8735903d428203fd846dc2dfeb0 8621677. Compared Kit78 and Kit79 GPU files byte-for-byte: only RedwoodMetal was changed and the rollback file matches Kit78. Pending device test: compare S21PASS79 output, input attachment geometry and final S21GRID78.
 
 ## Kit78 candidate (2026-12-07)
 - User confirmed discoloration covers about one quarter of the screen and the staged boot SHA is exactly Kit77. Log83 lacks the early pool marker; do not infer its size from the 1,024 BO/import slots.
