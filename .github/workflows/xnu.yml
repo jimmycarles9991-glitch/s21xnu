@@ -16,7 +16,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66, codex/ci-kit67, codex/ci-kit77, codex/ci-kit84]
+    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66, codex/ci-kit67, codex/ci-kit77, codex/ci-kit84, codex/ci-kit85]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -53,6 +53,10 @@ jobs:
 
       - name: Poster Metal registry regression
         run: python3 tools/test_poster_0215.py
+
+      - name: Wallpaper thumbnail sample regression
+        if: github.ref_name == 'codex/ci-kit85'
+        run: python3 tools/test_poster_0217.py
 
       - name: Fetch build script
         run: |
@@ -114,16 +118,22 @@ jobs:
           grep -q 'per process, 0210' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
 
       - name: Verify Kit 77 extended GPU pool
-        if: github.ref_name == 'codex/ci-kit77' || github.ref_name == 'codex/ci-kit84'
+        if: github.ref_name == 'codex/ci-kit77' || github.ref_name == 'codex/ci-kit84' || github.ref_name == 'codex/ci-kit85'
         run: |
           grep -F 's21-mali-pool' dxb/xnu/bsd/dev/sweet_mali.c
           LC_ALL=C grep -aqF 'S21POOL77: reserved' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
 
       - name: Verify the scoped PosterBoard preview candidate
-        if: github.ref_name == 'codex/ci-kit84'
+        if: github.ref_name == 'codex/ci-kit84' || github.ref_name == 'codex/ci-kit85'
         run: |
           grep -F 's21previewmetal' dxb/xnu/iokit/Kernel/IOUserClient.cpp
           LC_ALL=C grep -aqF 's21previewmetal' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+
+      - name: Verify the wallpaper thumbnail sampler
+        if: github.ref_name == 'codex/ci-kit85'
+        run: |
+          grep -F 'sc_thumb_sample' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
+          LC_ALL=C grep -aqF 'S21POSTER: THUMB85' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
 
       - name: Verify early panic frame hook
         run: |

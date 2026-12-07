@@ -1,0 +1,130 @@
+0217: bounded pre/post BGRA scaler masks for wallpaper thumbnails.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -120,8 +120,82 @@
+ 	m->crg = hd ? (full ? 120 : 136) : (full ? 183 : 208);
+ 	m->cbb = hd ? (full ? 475 : 541) : (full ? 454 : 516);
+ }
++/* Sample only pixels the scaler will actually copy. Keep masks and a mismatch
++ * count in the log, with no pixel values or wallpaper paths. */
++static bool
++sc_thumb_wanted(const char *caller, int sk, int dk,
++    const struct sc_plane &src, const struct sc_plane &dst)
++{
++	if (sk != SC_BGRA || dk != SC_BGRA || dst.w < 48 || dst.h < 80 ||
++	    dst.w > 384 || dst.h > 832 || src.w < 2 * dst.w || src.h < 2 * dst.h ||
++	    (strcmp(caller, "SpringBoard") && strcmp(caller, "PosterBoard") &&
++	    strcmp(caller, "Preferences"))) {
++		return false;
++	}
++	int tracing = 0;
++	if (!PE_parse_boot_argn("s21postertrace", &tracing, sizeof(tracing)) || !tracing) {
++		return false;
++	}
++	static unsigned lines;
++	unsigned count = __atomic_load_n(&lines, __ATOMIC_RELAXED);
++	while (count < 24) {
++		if (__atomic_compare_exchange_n(&lines, &count, count + 1, false,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++struct sc_thumb_grid {
++	uint32_t pixels[64];
++	uint64_t rgb, alpha;
++};
++
++static void
++sc_thumb_sample(const struct sc_plane &plane, uint32_t w, uint32_t h,
++    uint32_t xs, uint32_t ys, struct sc_thumb_grid &grid)
++{
++	grid.rgb = 0;
++	grid.alpha = 0;
++	for (unsigned j = 0; j < 8; ++j) {
++		uint32_t y = (uint32_t)((((uint64_t)(2 * j + 1) * h / 16) * ys) >> 16);
++		const uint8_t *row = plane.p + (uint64_t)y * plane.bpr;
++		for (unsigned i = 0; i < 8; ++i) {
++			uint32_t x = (uint32_t)((((uint64_t)(2 * i + 1) * w / 16) * xs) >> 16);
++			unsigned pos = j * 8 + i;
++			uint32_t pixel;
++			memcpy(&pixel, row + (uint64_t)x * 4, sizeof(pixel));
++			grid.pixels[pos] = pixel;
++			if (pixel & 0x00ffffffU) {
++				grid.rgb |= 1ULL << pos;
++			}
++			if (pixel >> 24) {
++				grid.alpha |= 1ULL << pos;
++			}
++		}
++	}
++}
++
++static void
++sc_thumb_report(const char *caller, uint32_t sid, uint32_t did,
++    const struct sc_plane &dst, const struct sc_thumb_grid &src)
++{
++	struct sc_thumb_grid out;
++	sc_thumb_sample(dst, dst.w, dst.h, 1U << 16, 1U << 16, out);
++	unsigned mismatches = 0;
++	for (unsigned i = 0; i < 64; ++i) {
++		mismatches += src.pixels[i] != out.pixels[i];
++	}
++	char line[156];
++	snprintf(line, sizeof(line), "S21POSTER: THUMB85 %s %u->%u %ux%u rgb=%016llx/%016llx a=%016llx/%016llx diff=%u",
++	    caller, sid, did, dst.w, dst.h, (unsigned long long)src.rgb, (unsigned long long)out.rgb,
++	    (unsigned long long)src.alpha, (unsigned long long)out.alpha, mismatches);
++	sweet_mali_log_str(line);
++}
++
+ static int
+-sc_transfer(uint32_t sid, uint32_t did, char *why, size_t whylen)
++sc_transfer(uint32_t sid, uint32_t did, const char *caller, char *why, size_t whylen)
+ {
+ 	SweetSurface *s = sweet_surface_copy(sid), *d = sweet_surface_copy(did);
+ 	int ret = -1;
+@@ -140,6 +214,11 @@
+ 		sc_dcache((uint8_t *)s->kernelAddress() + slo, slen, true);   /* GPU-written sources (snapshots) */
+ 		uint32_t sw = sp[0].w, sh = sp[0].h, dw = dp[0].w, dh = dp[0].h;
+ 		uint32_t xs = (uint32_t)(((uint64_t)sw << 16) / (dw ? dw : 1)), ys = (uint32_t)(((uint64_t)sh << 16) / (dh ? dh : 1));
++		struct sc_thumb_grid thumb;
++		bool probe = sc_thumb_wanted(caller, sk, dk, sp[0], dp[0]);
++		if (probe) {
++			sc_thumb_sample(sp[0], dw, dh, xs, ys, thumb);
++		}
+ 		struct sc_mat m;
+ 		sc_matrix(sk, sh, &m);
+ 		bool dfull = dk == SC_YUV_F;
+@@ -212,6 +291,9 @@
+ 			}
+ 		}
+ 		sc_dcache((uint8_t *)d->kernelAddress() + dlo, dlen, false);
++		if (probe) {
++			sc_thumb_report(caller, sid, did, dp[0], thumb);
++		}
+ 		snprintf(why, whylen, "%c%c%c%c %ux%u -> %c%c%c%c %ux%u",
+ 		    (char)(s->pixelFormat >> 24), (char)(s->pixelFormat >> 16), (char)(s->pixelFormat >> 8), (char)s->pixelFormat, sw, sh,
+ 		    (char)(d->pixelFormat >> 24), (char)(d->pixelFormat >> 16), (char)(d->pixelFormat >> 8), (char)d->pixelFormat, dw, dh);
+@@ -259,15 +341,15 @@
+ 		const uint32_t *w = (const uint32_t *)args->structureInput;
+ 		char why[128];
+ 		uint64_t t0 = mach_absolute_time();
+-		int r = sc_transfer(w[0], w[1], why, sizeof(why));
++		char pn[20] = "?";
++		proc_selfname(pn, sizeof(pn));
++		int r = sc_transfer(w[0], w[1], pn, why, sizeof(why));
+ 		static uint32_t nt, nfail;
+ 		nt++;
+ 		if (r) {
+ 			nfail++;
+ 		}
+ 		/* the first 8 transfers of each calling process (run251: SpringBoard's snapshots used up a global budget) */
+-		char pn[20] = "?";
+-		proc_selfname(pn, sizeof(pn));
+ 		static char pnames[6][20];
+ 		static uint32_t pcount[6];
+ 		int slot = -1;
