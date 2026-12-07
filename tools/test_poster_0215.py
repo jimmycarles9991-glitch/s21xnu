@@ -14,13 +14,19 @@ preamble=r'''
 #include <string>
 #include <map>
 #define CONFIG_MACF 1
-static int mode=3;
+static int mode=3, preview=0;
+static bool preview_present=false;
 static const char *name="AegirPoster";
 static bool deny=false;
 static unsigned logs=0, live=0;
 static unsigned sweet_metal_property_lines;
 static void sweet_mali_log_str(const char *s) { assert(strstr(s,"S21POSTER:")); logs++; }
-static bool PE_parse_boot_argn(const char*,int *v,size_t) {*v=mode; return true;}
+static bool PE_parse_boot_argn(const char *key,int *v,size_t) {
+ if (!strcmp(key,"sweetmetal")) {*v=mode; return true;}
+ assert(!strcmp(key,"s21previewmetal"));
+ if (!preview_present) return false;
+ *v=preview; return true;
+}
 static void proc_selfname(char *p,int n) { snprintf(p,n,"%s",name); }
 struct OSObject { virtual ~OSObject()=default; virtual void release(){delete this;} };
 struct OSString:OSObject { std::string v; OSString(const char *s):v(s){live++;} ~OSString(){live--;} static OSString *withCString(const char *v){return new OSString(v);} };
@@ -50,6 +56,19 @@ int main(){
  for(const char *n: {"mediaserverd","PosterBoard","SpringBoard","AegirPosterX","backboardd"}) {
   name=n; assert(!sweet_metal_poster_client(&e,p));assert(!sweet_metal_copy_property(&e,"MetalPluginName"));
  }
+ name="PosterBoard";
+ preview_present=true;
+ for(int value:{0,2,-1}) {preview=value;assert(!sweet_metal_poster_client(&e,p));}
+ preview=1;assert(sweet_metal_poster_client(&e,p));
+ auto *preview_record=sweet_metal_copy_property(&e,"MetalPluginClassName");
+ assert(preview_record);assert(static_cast<OSString*>(preview_record)->v=="RedwoodMetalDevice");preview_record->release();
+ assert(sweet_metal_serialize_poster(&e,&s,p));assert(s.m.size()==2&&e.m.empty());
+ for(const char *other: {"PosterBoardX","mediaserverd","SpringBoard","backboardd"}) {
+  name=other;assert(!sweet_metal_poster_client(&e,p));
+ }
+ name="PosterBoard";e.accel=false;assert(!sweet_metal_poster_client(&e,p));e.accel=true;
+ for(int incompatible:{0,1,2,4}){mode=incompatible;assert(!sweet_metal_poster_client(&e,p));}
+ preview_present=false;mode=3;assert(!sweet_metal_poster_client(&e,p));
  name="AegirPoster"; for(int n:{0,1,2,4}){mode=n;assert(!sweet_metal_poster_client(&e,p));}
  mode=3;e.accel=false;assert(!sweet_metal_poster_client(&e,p));e.accel=true;
  assert(!sweet_metal_copy_property(&e,"NotAPluginKey"));

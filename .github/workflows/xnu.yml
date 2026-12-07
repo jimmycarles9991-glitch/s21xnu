@@ -16,7 +16,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66, codex/ci-kit67, codex/ci-kit77]
+    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66, codex/ci-kit67, codex/ci-kit77, codex/ci-kit84]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -114,10 +114,16 @@ jobs:
           grep -q 'per process, 0210' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
 
       - name: Verify Kit 77 extended GPU pool
-        if: github.ref_name == 'codex/ci-kit77'
+        if: github.ref_name == 'codex/ci-kit77' || github.ref_name == 'codex/ci-kit84'
         run: |
           grep -F 's21-mali-pool' dxb/xnu/bsd/dev/sweet_mali.c
           LC_ALL=C grep -aqF 'S21POOL77: reserved' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+
+      - name: Verify the scoped PosterBoard preview candidate
+        if: github.ref_name == 'codex/ci-kit84'
+        run: |
+          grep -F 's21previewmetal' dxb/xnu/iokit/Kernel/IOUserClient.cpp
+          LC_ALL=C grep -aqF 's21previewmetal' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
 
       - name: Verify early panic frame hook
         run: |

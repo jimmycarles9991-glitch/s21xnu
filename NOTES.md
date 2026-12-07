@@ -1,5 +1,10 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Log89 / Kit84 saved wallpaper previews
+- Kit83 verified on SM-G998B. The user confirms that Astronomy wallpapers render. Log89 has mask=f on both Aegir and synthetic quad draws; first real starfield pass has nonzero colour and alpha in all four samples. Saved lock-screen and home-screen preview cards in Settings > Wallpaper are still missing.
+- PosterBoard repeatedly aborts with NSInvalidArgumentException when constructing options at PosterBoard+0x71aa8/+0x718d0. The dictionary contains valid kCARendererColorSpace and kCARendererFlags, but kCARendererMetalCommandQueue is nil. Log89 shows the existing scoped kernel properties for Aegir, and the policy excludes PosterBoard. Missing discovery is a candidate explanation for the nil queue; a real queue and the resulting preview images need device validation.
+- The next kernel candidate extends synthetic accelerator property reads to the exact PosterBoard process only with both sweetmetal=3 and s21previewmetal=1. The opt-in stays off by default. Single-property, bulk results and MAC checks use the existing paths. No fake queue or swallowing of the exception. Carry the Kit83 graphics drop for testing both preview cards and Astronomy.
+
 ## Log88 / Kit83 viewport correction
 - Host test used the actual Mesa 26.2.4 NIR lowering both before and after nir_lower_io for the old sequence, and only after for the corrected sequence. The old rectangle predicts the two mask=2 rows and the exact 8×8 mask 00000000f0f0f0f0 from log88. The corrected corners reach [0,1125]×[0,2436].
 - CI 47741798725 at 71c76a0863cfad90943c5a9b60056a7046509c4b built signed arm64 libredwoodair, artifact 16026547230. New dylib SHA-256 ef5e46ea2bd4a867185f7b8f7e276bc57c8f45f12d3dfc6d8d982491bfb947d5. Kit83 ZIP 11105424 bytes, SHA-256 49f6b06e6e8a41463a20356e1e811528d680822badec3e8b2da043939e4cd60c. The 45 rwa exports, dylib load commands and rpaths match Kit82. All 17 writer checks passed using the packaged files. Verified that only libredwoodair changes in the drop and offline rollback reproduces Kit82. Hardware test pending.

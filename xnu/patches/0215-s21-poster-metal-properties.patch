@@ -1,11 +1,12 @@
 0215: opt-in scoped Metal registry responses for wallpaper extensions.
 Mode sweetmetal=3 avoids reliance on dyld interposing cache callers.
+With s21previewmetal=1, extend mode 3 to the saved-preview renderer PosterBoard.
 No global Metal plugin, no ACL change, no storage change.
 
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -3657,6 +3657,101 @@
+@@ -3657,6 +3657,105 @@
  }
  
  
@@ -26,6 +27,10 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +		return false;
 +	}
 +	proc_selfname(who, 32);
++	if (!strcmp(who, "PosterBoard")) {
++		int preview = 0;
++		return PE_parse_boot_argn("s21previewmetal", &preview, sizeof(preview)) && preview == 1;
++	}
 +	return !strcmp(who, "AegirPoster") ||
 +	       !strcmp(who, "GradientPosterEx") || !strcmp(who, "GradientPosterExtension") ||
 +	       !strcmp(who, "PhotosPosterProv") || !strcmp(who, "PhotosPosterProvider") ||
@@ -107,7 +112,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  static OSObject *
  IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
  {
-@@ -3669,6 +3764,12 @@
+@@ -3669,6 +3768,12 @@
  		return obj;
  	}
  
@@ -120,7 +125,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	compatProperties = regEntry->copyProperty(gIOUserServicePropertiesKey);
  	if (!compatProperties
  	    && IOTaskRegistryCompatibility(current_task())) {
-@@ -3831,6 +3932,11 @@
+@@ -3831,6 +3936,11 @@
  
  	obj = entry->copyProperty( property_name,
  	    IORegistryEntry::getPlane( plane ), options );
@@ -132,7 +137,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	if (!obj) {
  		return kIOReturnNotFound;
  	}
-@@ -3955,8 +4061,18 @@
+@@ -3955,8 +4065,18 @@
  			dict->release();
  		}
  		compatProperties->release();
