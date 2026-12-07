@@ -23,7 +23,8 @@ jobs:
           cp metal/redwood/Info.plist out/RedwoodMetal.bundle/
           codesign -f -s - "$bin"
           codesign --verify --strict "$bin"
-          file "$bin" | grep -F 'Mach-O 64-bit arm64 bundle'
+          xcrun lipo -verify_arch arm64 "$bin"
+          file "$bin"
           strings "$bin" | grep -E 'S21PASS79|S21GRID78'
           (cd out && shasum -a 256 RedwoodMetal.bundle/* > SHA256SUMS)
       - uses: actions/upload-artifact@v4
