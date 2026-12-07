@@ -1,6 +1,7 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## Log86 / Kit81 AIR capture
+- The first Kit81 build (run 47729659499, artifact 16020774347) compiled but uses `PSO` warnings for the export. SweetMali's userspace bridge discards ordinary warnings after 20 per process, so it can discard export chunks even before pmsg rotation. The updated export uses its own category, bounded to one header plus 159 chunks, with the same Aegir function pair and 8 KiB source cap. Regular warning and info budgets still apply to their original categories.
 - Log86 shows a four-vertex nonindexed triangle strip. The 16-byte binding contains little-endian signed pairs (-32767,-32767), (32767,-32767), (-32767,32767), (32767,32767). There is no vertex descriptor, so the shader decodes those bytes itself. The viewport/scissor are full-size; the rendered starfield still only has a nonzero top-right sample. Investigate signed normalization and position lowering using the exact Aegir function; a specific conversion bug is not verified yet.
 - Kit81 records one compressed capture of the actual aegir_pass_vsh AIR when building the starfield pipeline, with indexed chunks and declared byte count. Keep actual captured shader bytes private and outside git. Keep previous vertex/coverage instrumentation and Kit77 boot.
 

@@ -69,12 +69,15 @@ static void m2m_s21_open(void)
 static bool m2m_s21_record(char sev, const char *cat, const char *rec)
 {
     if (!s21_poster_sdr_process(getprogname()) || sev == 'F') return false;
-    if (sev == 'E' || sev == 'W') {
-        if (atomic_fetch_add(&m2m_s21_errors, 1) >= 20) return true;
-    } else {
-        if (strcmp(cat,"DEV") && strcmp(cat,"PSO") && strcmp(cat,"SURF") && strcmp(cat,"RES") &&
-            strcmp(cat,"DRAW") && strcmp(cat,"SUM")) return true;
-        if (atomic_fetch_add(&m2m_s21_info, 1) >= 14) return true;
+    /* The one-shot AIR81 export caps its own records in redwoodmetal.m. */
+    if (strcmp(cat, "AIR81")) {
+        if (sev == 'E' || sev == 'W') {
+            if (atomic_fetch_add(&m2m_s21_errors, 1) >= 20) return true;
+        } else {
+            if (strcmp(cat,"DEV") && strcmp(cat,"PSO") && strcmp(cat,"SURF") && strcmp(cat,"RES") &&
+                strcmp(cat,"DRAW") && strcmp(cat,"SUM")) return true;
+            if (atomic_fetch_add(&m2m_s21_info, 1) >= 14) return true;
+        }
     }
     pthread_once(&m2m_s21_once, m2m_s21_open);
     if (!m2m_s21_conn) return false;

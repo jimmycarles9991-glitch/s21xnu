@@ -3213,16 +3213,16 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		NSData *compressed = [vertex_air compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:NULL];
 		NSString *encoded = [compressed base64EncodedStringWithOptions:0];
 		const NSUInteger chunk = 76, length = [encoded length];
-		if (length == 0) {
-			m2m_log('W', "PSO", "S21AIR81 compression-failed\n");
+		if (length == 0 || length > 159 * chunk) {
+			m2m_log('W', "AIR81", "S21AIR81 compression-failed\n");
 		} else {
 			unsigned count = (unsigned)((length + chunk - 1) / chunk);
-			m2m_log('W', "PSO", "S21AIR81 bytes=%lu chunks=%u\n",
+			m2m_log('W', "AIR81", "S21AIR81 bytes=%lu chunks=%u\n",
 			    (unsigned long)[vertex_air length], count);
 			for (unsigned q = 0; q < count; q++) {
 				NSUInteger off = (NSUInteger)q * chunk;
 				NSString *part = [encoded substringWithRange:NSMakeRange(off, MIN(chunk, length - off))];
-				m2m_log('W', "PSO", "S21AIR81 %u/%u %s\n", q + 1, count, [part UTF8String]);
+				m2m_log('W', "AIR81", "S21AIR81 %u/%u %s\n", q + 1, count, [part UTF8String]);
 			}
 		}
 	}
