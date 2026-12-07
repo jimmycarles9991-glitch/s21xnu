@@ -4,6 +4,7 @@ on:
     branches: [codex/ci-kit87]
     paths:
       - metal/redwood/**
+      - metal/s21metalon.c
       - .github/workflows/kit87-diag.yml
   workflow_dispatch:
 
@@ -16,7 +17,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Compile and verify RedwoodMetal (Kit 87 diag)
+      - name: Compile and verify RedwoodMetal and libs21metalon (Kit 87/88 diag)
         run: |
           set -euo pipefail
           mkdir -p out/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc"
@@ -32,7 +33,14 @@ jobs:
           done
           cp "$raw" out/RedwoodMetal.bundle/RedwoodMetal
           cp metal/redwood/Info.plist out/RedwoodMetal.bundle/Info.plist
-          (cd out && shasum -a 256 RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS)
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror -dynamiclib -I "$RUNNER_TEMP/rwm-inc" metal/s21metalon.c -install_name /usr/bin/libs21metalon.dylib -framework CoreFoundation -framework IOKit -lobjc -Wl,-undefined,error -o out/libs21metalon.dylib
+          codesign -f -s - out/libs21metalon.dylib
+          codesign --verify --strict out/libs21metalon.dylib
+          test "$(xcrun lipo out/libs21metalon.dylib -archs)" = arm64
+          for m in S21SDR68 S21AEG88; do
+            strings out/libs21metalon.dylib | grep -F "$m"
+          done
+          (cd out && shasum -a 256 libs21metalon.dylib RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: kit87-redwoodmetal
