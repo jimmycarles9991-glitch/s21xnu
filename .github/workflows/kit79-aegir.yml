@@ -26,7 +26,7 @@ jobs:
           test "$(xcrun lipo "$bin" -archs)" = arm64
           file "$bin"
           strings "$bin" | grep -E 'S21PASS79|S21GRID78'
-          (cd out && shasum -a 256 RedwoodMetal.bundle/* > SHA256SUMS)
+          (cd out && shasum -a 256 RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: kit79-aegir-pass
