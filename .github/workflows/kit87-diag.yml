@@ -1,0 +1,44 @@
+name: kit87-diag-redwoodmetal
+on:
+  push:
+    branches: [codex/ci-kit87]
+    paths:
+      - metal/redwood/**
+      - .github/workflows/kit87-diag.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and verify RedwoodMetal (Kit 87 diag)
+        run: |
+          set -euo pipefail
+          mkdir -p out/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc"
+          if [ -d "$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" ]; then
+            ln -sfn "$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          else
+            ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          fi
+          bin=out/RedwoodMetal.bundle/RedwoodMetal
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o "$bin" metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
+          cp metal/redwood/Info.plist out/RedwoodMetal.bundle/
+          codesign -f -s - "$bin"
+          cp "$bin" "$RUNNER_TEMP/rwm-verify"
+          codesign --verify --strict "$RUNNER_TEMP/rwm-verify"
+          test "$(xcrun lipo "$bin" -archs)" = arm64
+          file "$bin"
+          for m in S21NODRAW87 S21AEG87 S21SHR86 S21DRAW86 S21SURF72 S21COPY74 S21LINEAR76 S21GRID78 S21COVER82; do
+            strings "$bin" | grep -F "$m"
+          done
+          (cd out && shasum -a 256 RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit87-redwoodmetal
+          path: out/
+          if-no-files-found: error

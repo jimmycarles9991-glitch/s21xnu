@@ -3758,6 +3758,18 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	uint64_t t_made = rw_now_ns();
 	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
 
+#ifdef S21
+	if (s21_poster_sdr_process(getprogname())) {
+		static unsigned aeg87_tex;
+		unsigned n = __atomic_fetch_add(&aeg87_tex, 1, __ATOMIC_RELAXED);
+		if (n < 8 || texture == NULL) {
+			m2m_log(texture ? 'I' : 'E', "DIAG87",
+			    "S21AEG87 tex#%u %ux%u fmt=%u t=%u u=%#x -> %s\n",
+			    n + 1, shape.width, shape.height, shape.pixel_format, shape.type, shape.usage,
+			    texture ? "ok" : why);
+		}
+	}
+#endif
 	if (texture == NULL) {
 		m2m_log('E', "RES", "%s\n", why);
 		return nil;
@@ -4468,14 +4480,14 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	/* S21DRAW86: an IOSurface that IOSurfaceGetID answers 0 for (never made shareable).
 	 * Serve it straight from the IOSurface ref through the seed-refreshed copy path
 	 * instead of returning nil to CoreAnimation. */
+	static size_t (*row2)(void *), (*w2)(void *), (*h2)(void *);
+	if (texture == NULL && row2 == NULL) {
+		*(void **)&row2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+		*(void **)&w2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+		*(void **)&h2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+	}
 	BOOL no_id_copy = NO;
 	if (texture == NULL && took.surface == 0 && s != NULL && rwd_surface_id(s) == 0) {
-		static size_t (*row2)(void *), (*w2)(void *), (*h2)(void *);
-		if (row2 == NULL) {
-			*(void **)&row2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
-			*(void **)&w2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
-			*(void **)&h2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
-		}
 		if (row2 && w2 && h2 && w2(s) >= shape.width && h2(s) >= shape.height) {
 			took.width = (unsigned)w2(s);
 			took.height = (unsigned)h2(s);
@@ -4521,7 +4533,14 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		return copy;
 	}
 	if (texture == NULL) {
-		RW_AGAIN('E', "SURF", "no drawable: %s\n", why);
+		size_t sw = (s != NULL && w2 != NULL) ? w2(s) : 0;
+		size_t sh = (s != NULL && h2 != NULL) ? h2(s) : 0;
+		size_t sr = (s != NULL && row2 != NULL) ? row2(s) : 0;
+		RW_AGAIN('E', "DIAG87", "S21NODRAW87 proc=%s[%d] s=%p p=%lu id=%u surf=%zux%zu/%zu want=%ux%u fmt=%u tc=%d tw=%d: %s\n",
+		    getprogname() ? getprogname() : "?", (int)getpid(), s, (unsigned long)p,
+		    s != NULL ? rwd_surface_id(s) : 0, sw, sh, sr,
+		    shape.width, shape.height, shape.pixel_format,
+		    mesa.texture_create != NULL, mesa.texture_write != NULL, why);
 		return nil;
 	}
 	RedwoodMetalTexture *made = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
@@ -6161,6 +6180,15 @@ redwood_clear_semaphore_debt(id commandBuffer)
 
 - (id)commandBuffer
 {
+#ifdef S21
+	if (s21_poster_sdr_process(getprogname())) {
+		static unsigned aeg87_cb;
+		unsigned n = __atomic_fetch_add(&aeg87_cb, 1, __ATOMIC_RELAXED);
+		if (n < 4) {
+			m2m_log('I', "DIAG87", "S21AEG87 cmdbuf#%u\n", n + 1);
+		}
+	}
+#endif
 	return [[[RedwoodMetalCommandBuffer alloc] initWithRedwoodQueue:self] autorelease];
 }
 
