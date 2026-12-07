@@ -23,7 +23,7 @@ jobs:
           cp metal/redwood/Info.plist out/RedwoodMetal.bundle/
           codesign -f -s - "$bin"
           codesign --verify --strict "$bin"
-          xcrun lipo -verify_arch arm64 "$bin"
+          test "$(xcrun lipo "$bin" -archs)" = arm64
           file "$bin"
           strings "$bin" | grep -E 'S21PASS79|S21GRID78'
           (cd out && shasum -a 256 RedwoodMetal.bundle/* > SHA256SUMS)
