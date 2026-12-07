@@ -2,7 +2,7 @@
 
 ## Log90 / Kit84 hardware result
 - PosterBoard received both scoped Metal registry properties (MetalPluginName and MetalPluginClassName), resolved RedwoodMetal.bundle and its executable, and opened the Mali client twice. No PosterBoard abort or nil kCARendererMetalCommandQueue appears in this capture. PosterBoard is still present in later CPU summaries.
-- There is no captured PosterBoard Mali submit or direct image check for the two saved preview cards. The log proves scoped discovery and client open; visual confirmation of both the lock-screen and home-screen previews remains pending.
+- The user confirms the previews are visible while setting Lock Screen and Home Screen. Both saved-pair thumbnails still fail to display in Settings > Wallpaper. Log90 establishes Metal discovery and client open; it contains no saved-card generation or fetch results. The VFS trace is limited to selected system resources and cannot show saved thumbnail reads. Compare one newly saved pair with the existing saved pairs before changing the renderer or invalidating anything.
 - Astronomy retained full coverage: both Aegir and quad masks are f, and 15 shared IOSurface grid records have all 64 color and alpha samples nonzero. Keep the Kit84 boot and Kit83 graphics drop until the saved preview result is confirmed.
 
 ## Log89 / Kit84 saved wallpaper previews
