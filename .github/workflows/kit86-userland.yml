@@ -91,7 +91,10 @@ jobs:
           set -euo pipefail
           test "$(xcrun lipo out/metal/RedwoodMetal.bundle/RedwoodMetal -archs)" = arm64
           strings out/metal/RedwoodMetal.bundle/RedwoodMetal | grep -F 'S21SHR86'
-          codesign --verify --strict out/metal/RedwoodMetal.bundle/RedwoodMetal
+          # the build signs the binary on its own, outside any bundle (no _CodeSignature
+          # to carry): the strict verify asks for a copy outside the bundle directory
+          cp out/metal/RedwoodMetal.bundle/RedwoodMetal "$RUNNER_TEMP/rwm-verify"
+          codesign --verify --strict "$RUNNER_TEMP/rwm-verify"
           test "$(xcrun lipo out/metal/libredwoodair.dylib -archs)" = arm64
           mkdir -p out/kit86-metal/RedwoodMetal.bundle
           cp out/metal/libredwoodair.dylib out/metal/libs21metalon.dylib out/kit86-metal/
