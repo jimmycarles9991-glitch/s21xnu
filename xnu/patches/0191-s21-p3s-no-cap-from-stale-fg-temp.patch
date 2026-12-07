@@ -1,0 +1,51 @@
+S21 Ultra (p3s): no clock cap from a battery temperature that is known to be stale. With the battery's thermistor out
+(0188: GPADC channel 5 outside its table, mx_battadc -1; on this p3s Android reads -20 C too) the battery temperature
+is FG TEMP, which only holds what Android last wrote: 0182 took it as stale after 2 minutes unchanged. Log 32: the phone
+came off the charger warm and booted with FG TEMP 46.0 C, thermal level 3 and the clocks capped low for 130 s (EAGL's
+frames 32-37 ms on average instead of 8-10). Now it is stale from the first poll in that case ("chg: battery temp X C is
+FG TEMP, which Android last wrote (no thermistor): no clock cap from it"): no clock cap and no battery-temperature
+charge cap from it, and no 55 C reset from it. The SoC zones still cap the clocks (0187 steps), the charge current
+(>= 65 C 500 mA, >= 75 C 100 mA) and reset at their limits. With a working thermistor nothing changes.
+
+diff --git a/bsd/dev/sweet_max77705.c b/bsd/dev/sweet_max77705.c
+index a890f08..aca2dab 100644
+--- a/bsd/dev/sweet_max77705.c
++++ b/bsd/dev/sweet_max77705.c
+@@ -463,11 +463,24 @@ mx_poll(void)
+ 				mx_t_same = 0;
+ 				mx_t_last = t10;
+ 			}
+-			int stale = mx_battadc != 2 && mx_fgstale != 0 && mx_t_same >= mx_fgstale;   /* 0187: a thermistor is live */
++			/*
++			 * 0191: with the battery's thermistor out (0188: GPADC ch 5 outside its table, mx_battadc -1, as on this
++			 * p3s, where Android too reads -20 C) FG TEMP is only what Android last wrote: stale from the first poll,
++			 * not after 2 minutes. Log 32: a phone that came off the charger warm booted with FG TEMP 46.0 C, thermal
++			 * level 3 and the clocks capped low for 130 s (32-37 ms a frame). The SoC zones still cap the clocks
++			 * (0187 steps) and the charge current (above).
++			 */
++			int stale = mx_battadc == -1 ||
++			    (mx_battadc != 2 && mx_fgstale != 0 && mx_t_same >= mx_fgstale);   /* 0187: a thermistor is live */
+ 			if (stale != mx_t_stale) {
+-				mx_log(stale ? "chg: battery temp %d.%d C unchanged for %u s (FG TEMP is not live under iOS): no clock cap from it"
+-				    : "chg: battery temp moves again (%d.%d C, after %u s): thermal level from it", t10 / 10,
+-				    (t10 < 0 ? -t10 : t10) % 10, mx_t_same * 10);
++				if (stale && mx_battadc == -1) {
++					mx_log("chg: battery temp %d.%d C is FG TEMP, which Android last wrote (no thermistor): no clock cap "
++					    "from it", t10 / 10, (t10 < 0 ? -t10 : t10) % 10);
++				} else {
++					mx_log(stale ? "chg: battery temp %d.%d C unchanged for %u s (FG TEMP is not live under iOS): no clock "
++					    "cap from it" : "chg: battery temp moves again (%d.%d C, after %u s): thermal level from it", t10 / 10,
++					    (t10 < 0 ? -t10 : t10) % 10, mx_t_same * 10);
++				}
+ 				mx_t_stale = stale;
+ 			}
+ 		}
+@@ -493,7 +506,7 @@ mx_poll(void)
+ 				mx_therm_cc = mx_soc_cc;   /* 0182: only the SoC temperature caps the charge current */
+ 			}
+ 			sweet_thermal_src(1, lv >= 3 && !mx_t_stale);
+-			mx_thot = t10 >= 550 ? mx_thot + 1 : 0;
++			mx_thot = t10 >= 550 && !(mx_t_stale && mx_battadc == -1) ? mx_thot + 1 : 0;   /* (0191: not from a stale value) */
+ 			if (mx_thot >= 2) {
+ 				mx_log("chg: battery %d.%d C twice: reset into the recovery", t10 / 10, t10 % 10);
+ 				sweet_reboot_recovery_ext("battery over 55 C");

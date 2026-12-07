@@ -1,0 +1,54 @@
+name: kit83-viewport
+
+on:
+  push:
+    branches: [codex/ci-kit83]
+    paths:
+      - tools/linux-mesa-ios/**
+      - .github/workflows/kit83-viewport.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build tools
+        run: |
+          set -euo pipefail
+          brew install llvm meson ninja spirv-llvm-translator spirv-tools bison
+          python3 -m pip install --break-system-packages --user mako packaging pyyaml
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Mesa 26.2.4 and the AIR renderer
+        run: |
+          set -euo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/out/mesa-ios" \
+          WORK_DIR="$RUNNER_TEMP/s21-ios-mesa" \
+          S21_AIR=1 bash tools/linux-mesa-ios/build-ios-mesa.sh
+
+      - name: Verify and stage the AIR dylib
+        run: |
+          set -euo pipefail
+          mkdir -p out/kit83
+          dylib=out/mesa-ios/libredwoodair.dylib
+          test -s "$dylib"
+          test "$(xcrun lipo "$dylib" -archs)" = arm64
+          codesign --verify --strict "$dylib"
+          strings "$dylib" | grep -F 'S21HEAP75'
+          nm -gU "$dylib" | awk '$3 ~ /^_rwa_/ {print $3}' | LC_ALL=C sort > out/kit83/exports.txt
+          grep -Fx '_rwa_texture_create_linear' out/kit83/exports.txt
+          grep -Fx '_rwa_render_draw' out/kit83/exports.txt
+          cp "$dylib" out/kit83/
+          (cd out/kit83 && shasum -a 256 libredwoodair.dylib exports.txt > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit83-viewport
+          path: out/kit83/
+          if-no-files-found: error

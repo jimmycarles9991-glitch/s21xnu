@@ -1,0 +1,130 @@
+S21 Ultra (p3s): crash backtraces that survive. Log 48 (kit 51): the Home Screen came with Bold Text on (libs21ci,
+0197), then backboardd crashed twice while the Lock Screen was edited (a widget added; the clock styles sliding up):
+"crash: backboardd[313] #2 sig 11 exc 1" at 246.6 s with no backtrace (only a name's first crash got one), and #1, with
+its backtrace, had left the 128 KiB ring (it held only the last ~80 s) and the kept-lines buffer (full of wifi/dvfs lines
+by 49 s). Now: (1) kern_exit.c: the first 3 crashes of each name get the reason text and backtrace; (2) sweet_mali.c:
+"crash:" lines get their own 16 KiB kept buffer, replayed last before a recovery reboot; (3) "fb scaler open by <name>"
+(~400 lines from CollectionsPoster in the Lock Screen editor) is logged for the first 8 opens, then every 256th with the
+count.
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index edd4a83..36d8aaa 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2067,18 +2067,21 @@ sweet_crash_messages(proc_t p)
+  * name by a crash signal (not SIGKILL), whose backtrace is logged: before, only a name's first death of any kind
+  * got one, so a crash after a kill (an app closed from the app switcher, a jetsam kill) had none (log 28: Settings
+  * killed from the switcher, then its SIGSEGV on Notifications logged as #2 without a backtrace).
++ * 0198: the first 3 crashes of each name get a backtrace, not only the first (log 48: backboardd's crash #2, on
++ * the Lock Screen editor's clock styles, had none, and #1 had left the 128 KiB ring).
+  */
++#define SWEET_EXIT_BACKTRACES 3
+ static int
+ sweet_exit_should_log(const char *name, bool crash, bool *first_crash)
+ {
+-	static struct { char n[17]; uint32_t c; bool crashed; } seen[96];
++	static struct { char n[17]; uint32_t c; uint8_t crashes; } seen[96];
+ 	static uint32_t nseen;
+ 	*first_crash = false;
+ 	for (uint32_t i = 0; i < nseen; i++) {
+ 		if (!strncmp(seen[i].n, name, 16)) {
+ 			uint32_t c = ++seen[i].c;
+-			if (crash && !seen[i].crashed) {
+-				seen[i].crashed = true;
++			if (crash && seen[i].crashes < SWEET_EXIT_BACKTRACES) {
++				seen[i].crashes++;
+ 				*first_crash = true;
+ 			}
+ 			return c <= 2 || (c % 25) == 0 || *first_crash ? (int)c : 0;
+@@ -2087,7 +2090,7 @@ sweet_exit_should_log(const char *name, bool crash, bool *first_crash)
+ 	if (nseen < 96) {
+ 		strlcpy(seen[nseen].n, name, sizeof(seen[nseen].n));
+ 		seen[nseen].c = 1;
+-		seen[nseen].crashed = crash;
++		seen[nseen].crashes = crash ? 1 : 0;
+ 		nseen++;
+ 	}
+ 	*first_crash = crash;
+@@ -2136,7 +2139,7 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 			    PROC_HAS_EXITREASON(p) ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL,
+ 			    (proc_getcsflags(p) & CS_KILLED) ? " CS_KILLED" : "", desc != NULL ? desc : "");
+ 			sweet_mali_log_str(sl);
+-			/* the reason text and backtrace, for the first crash of each name (we are on the dying thread) */
++			/* the reason text and backtrace, for the first 3 crashes of each name (we are on the dying thread) */
+ 			if (first_crash && p == current_proc()) {
+ 				sweet_crash_messages(p);
+ 			}
+diff --git a/bsd/dev/sweet_mali.c b/bsd/dev/sweet_mali.c
+index 8a6cea9..92f8bf9 100644
+--- a/bsd/dev/sweet_mali.c
++++ b/bsd/dev/sweet_mali.c
+@@ -104,6 +104,14 @@ static char mali_keep[24576];
+ static uint32_t mali_keep_len;
+ static char mali_keep_fb[16384];          /* display lines ("fb "): own room, the main buffer is full of dvfs/wifi by the time video plays */
+ static uint32_t mali_keep_fb_len;
++/*
++ * 0198: exits and crash backtraces ("crash:") get their own room, replayed last. Log 48: the main buffer was full of
++ * wifi/dvfs lines by 49 s and the 128 KiB ring held only the last ~80 s, so backboardd's first crash (the first freeze,
++ * putting a widget on the Lock Screen) and its backtrace were in neither.
++ */
++static char mali_keep_crash[16384];
++static uint32_t mali_keep_crash_len;
++static uint32_t mali_scaler_opens;
+ static void mali_log(const char *fmt, ...) __printflike(1, 2);
+ static void
+ mali_log(const char *fmt, ...)
+@@ -113,13 +121,32 @@ mali_log(const char *fmt, ...)
+ 	va_start(ap, fmt);
+ 	vsnprintf(line, sizeof(line), fmt, ap);
+ 	va_end(ap);
++	/* 0198: "fb scaler open by CollectionsPoster type 0" came ~400 times in log 48 (Lock Screen editor), filling the
++	 * display keep and much of the ring: the first 8 opens, then every 256th with the count */
++	if (!strncmp(line, "fb scaler open by ", 18)) {
++		uint32_t k = (uint32_t)OSIncrementAtomic((volatile SInt32 *)&mali_scaler_opens) + 1;
++		if (k > 8) {
++			if (k % 256 != 0) {
++				return;
++			}
++			size_t l = strlen(line);
++			snprintf(line + l, sizeof(line) - l, " (%u opens)", k);
++		}
++	}
+ 	printf("sweet_mali: %s\n", line);
+ 	s21_plog(line);
+ 	/* job failures/timeouts are also kept for the replay before a recovery reboot (sweet_mali_keep_dump) */
+ 	/* ... and the clock settings and present-copy timings, which the 128 KiB ring loses by the end of a run (run164) */
+-	if (!strncmp(line, "job ", 4) || !strncmp(line, "fault", 5) || !strncmp(line, "recover", 7) ||
++	if (!strncmp(line, "crash:", 6)) {
++		uint32_t n = (uint32_t)strlen(line);
++		uint32_t at = (uint32_t)OSAddAtomic((SInt32)(n + 1), (volatile SInt32 *)&mali_keep_crash_len);
++		if (at + n + 1 <= sizeof(mali_keep_crash)) {
++			memcpy(mali_keep_crash + at, line, n);
++			mali_keep_crash[at + n] = '\n';
++		}
++	} else if (!strncmp(line, "job ", 4) || !strncmp(line, "fault", 5) || !strncmp(line, "recover", 7) ||
+ 	    !strncmp(line, "dvfs", 4) || !strncmp(line, "gpucomp:", 8) || !strncmp(line, "chg:", 4) || !strncmp(line, "keys:", 5) ||
+-	    !strncmp(line, "crash:", 6) || !strncmp(line, "wifi", 4)) {
++	    !strncmp(line, "wifi", 4)) {
+ 		/* several threads log (governor, charger, keys, exits): reserve the space atomically */
+ 		uint32_t n = (uint32_t)strlen(line);
+ 		uint32_t at = (uint32_t)OSAddAtomic((SInt32)(n + 1), (volatile SInt32 *)&mali_keep_len);
+@@ -165,6 +192,19 @@ sweet_mali_keep_dump(void)
+ 			s21_plog(ln);
+ 		}
+ 	}
++	/* 0198: the exits and crash backtraces last, so the ring ends with them */
++	for (uint32_t k = 0, ce = mali_keep_crash_len < sizeof(mali_keep_crash) ? mali_keep_crash_len :
++	    (uint32_t)sizeof(mali_keep_crash); k < ce;) {
++		uint32_t n = 0;
++		while (k < ce && mali_keep_crash[k] != '\n' && n < sizeof(ln) - 4) {
++			ln[n++] = mali_keep_crash[k++];
++		}
++		ln[n] = 0;
++		k++;
++		if (n) {
++			s21_plog(ln);
++		}
++	}
+ }
+ 
+ static inline uint32_t

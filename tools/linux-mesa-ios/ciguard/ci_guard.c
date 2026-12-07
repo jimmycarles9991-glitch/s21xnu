@@ -1,0 +1,216 @@
+/*
+ * libs21ci (S21 Ultra p3s): CoreImage's OpenGL ES fallback answers "no context" instead of crashing.
+ *
+ * iOS 16's CoreImage makes a Metal context when there is a Metal device. Without one, -[CIContext initWithOptions:]
+ * calls +[CIContext internalGLContextWithOptions:], which builds CI::GLContext on an EAGL context. Outside backboardd
+ * (where libs21eagl answers) there is no OpenGL ES on this phone, so CI::GLContext::init() calls glDisable(GL_DEPTH_TEST)
+ * through a zeroed dispatch table: pc 0. Logs 45 and 47: SpringBoard at pc 0x0, lr CoreImage+0x19c58c, from CoreUI's
+ * styled images, after Bold Text was turned on; SpringBoard then died at every start and the Home Screen never came.
+ *
+ * The fault and the idea of the fix (that method answering nil: -initWithOptions: then returns nil and CoreUI's styled
+ * image stays blank) are described by OneiOS (akshaynexus/oneios, MIT, docs/gpu.md 5.2, iOS 16.5, as a text fixup of the
+ * shared cache). Nothing is copied from it: here it is an Objective-C method swap inside each app.
+ *
+ * The kernel (patch 0197) adds DYLD_INSERT_LIBRARIES=/usr/bin/libs21ci.dylib to apps and app extensions, never to
+ * backboardd. They all link UIKit, so CoreImage is loaded and its classes known to objc before this constructor runs.
+ * A CoreImage dlopen()ed later is not covered: dyld's add-image callbacks come before objc knows the new classes (CI run
+ * 47251223005, host_test's later-load order), and objc's own load-image callbacks hold the lock method_setImplementation()
+ * takes. Lines go to the kernel log through the GPU driver's log call ("user: S21CI: ..."); a sandboxed app that
+ * may not open it just stays quiet.
+ */
+#include <objc/runtime.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef S21CI_HOST
+#include <IOKit/IOKitLib.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <execinfo.h>
+#include <dlfcn.h>
+#endif
+
+#define S21_LOG 5               /* SweetMali's log selector (shim/s21_iokit.h) */
+
+static atomic_int swapped;
+static atomic_int answered;
+
+static void
+say(const char *format, ...)
+{
+	char line[150];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	fprintf(stderr, "%s\n", line);
+#ifndef S21CI_HOST              /* the host test (build-ios-mesa.sh) links no IOKit, so nothing else is loaded with it */
+	io_service_t svc;
+	io_connect_t conn = IO_OBJECT_NULL;
+
+	svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("SweetMali"));
+	if (svc == IO_OBJECT_NULL) {
+		return;
+	}
+	if (IOServiceOpen(svc, mach_task_self(), 0, &conn) == KERN_SUCCESS) {
+		IOConnectCallMethod(conn, S21_LOG, NULL, 0, line, strlen(line), NULL, NULL, NULL, NULL);
+		IOServiceClose(conn);
+	}
+	IOObjectRelease(svc);
+#endif
+}
+
+/* +[CIContext internalGLContextWithOptions:] from now on */
+static id
+no_gl_context(id self, SEL cmd, id options)
+{
+	(void)self;
+	(void)cmd;
+	(void)options;
+	if (atomic_fetch_add(&answered, 1) == 0) {
+		say("S21CI: %s: CoreImage asked for its OpenGL ES fallback (no Metal): answered nil, no crash", getprogname());
+	}
+	return nil;
+}
+
+static void
+swap(const char *when)
+{
+	Class c;
+	Method m;
+
+	if (atomic_load(&swapped) != 0 || (c = objc_getClass("CIContext")) == Nil) {
+		return;
+	}
+	if (atomic_exchange(&swapped, 1) != 0) {
+		return;
+	}
+	m = class_getClassMethod(c, sel_registerName("internalGLContextWithOptions:"));
+	if (m == NULL) {
+		say("S21CI: %s: CoreImage has no +internalGLContextWithOptions: (%s): nothing changed", getprogname(), when);
+		return;
+	}
+	method_setImplementation(m, (IMP)no_gl_context);
+	if (strcmp(getprogname(), "SpringBoard") == 0 || getenv("S21CI_SAY") != NULL) {
+		say("S21CI: %s: CoreImage's OpenGL ES fallback answers nil (%s)", getprogname(), when);
+	}
+}
+
+#ifndef S21CI_HOST
+/* Diagnostic only: preserve the actual exception, do not fabricate a nil object. */
+static atomic_uint poster_nil_reports;
+static id (*poster_dict_orig)(id, SEL, const id *, const id *, uintptr_t);
+static void (*poster_array_orig)(id, SEL, id, uintptr_t);
+
+static bool poster_diag_enabled(void)
+{
+    const char *name = getprogname();
+    return name && (!strcmp(name, "AegirPoster") || !strcmp(name, "PosterBoard"));
+}
+
+static bool poster_diag_report(const char *kind, uintptr_t index, uintptr_t count)
+{
+    if (atomic_fetch_add(&poster_nil_reports, 1) >= 2) return false;
+    say("S21DIAG69: %s[%d] %s nil index=%lu count=%lu", getprogname(), getpid(), kind,
+        (unsigned long)index, (unsigned long)count);
+    void *stack[14];
+    int n = backtrace(stack, (int)(sizeof(stack)/sizeof(stack[0])));
+    for (int i = 2; i < n; i++) {
+        Dl_info info = {0};
+        if (dladdr(stack[i], &info) && info.dli_fname && info.dli_fbase) {
+            const char *name = strrchr(info.dli_fname, '/');
+            say("S21DIAG69: %s[%d] frame %d %.48s+0x%lx %.38s", getprogname(), getpid(),
+                i, name ? name+1 : info.dli_fname,
+                (unsigned long)((uintptr_t)stack[i] - (uintptr_t)info.dli_fbase),
+                info.dli_sname ? info.dli_sname : "-");
+        }
+    }
+    return true;
+}
+
+static id poster_dict(id self, SEL cmd, const id *objects, const id *keys, uintptr_t n)
+{
+    if (objects && keys && n <= 64) {
+        for (uintptr_t i = 0; i < n; i++) {
+            if (!objects[i] || !keys[i]) {
+                if (poster_diag_report(!objects[i] ? "dictionary value" : "dictionary key", i, n)
+                    && keys[i]) {
+                    say("S21DIAG69: %s key class %.60s", getprogname(), object_getClassName(keys[i]));
+                    /* Only literal dictionary keys, never user strings or values. */
+                    for (uintptr_t k = 0; k < n && k < 8; k++) {
+                        if (!keys[k] || strcmp(object_getClassName(keys[k]), "__NSCFConstantString"))
+                            continue;
+                        SEL sel = sel_registerName("UTF8String");
+                        IMP imp = class_getMethodImplementation(object_getClass(keys[k]), sel);
+                        const char *key = imp ? ((const char *(*)(id, SEL))imp)(keys[k], sel) : NULL;
+                        if (key) say("S21DIAG71: %s key[%lu]=%.64s value=%s",
+                            getprogname(), (unsigned long)k, key, objects[k] ? "present" : "nil");
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return poster_dict_orig(self, cmd, objects, keys, n);
+}
+
+static void poster_array(id self, SEL cmd, id object, uintptr_t index)
+{
+    if (!object) (void)poster_diag_report("array insert", index, 0);
+    poster_array_orig(self, cmd, object, index);
+}
+
+static bool poster_method_type(Method m, char result, unsigned nargs, const char *args)
+{
+    char enc[32];
+    if (!m || method_getNumberOfArguments(m) != nargs) return false;
+    method_getReturnType(m, enc, sizeof(enc));
+    if (enc[0] != result) return false;
+    for (unsigned i = 2; i < nargs; i++) {
+        method_getArgumentType(m, i, enc, sizeof(enc));
+        const char *p = enc;
+        while (*p && strchr("rnNoORV", *p)) p++;
+        if (*p != args[i-2]) return false;
+    }
+    return true;
+}
+static void poster_replace(Class c, Method m, IMP replacement)
+{
+    if (!class_addMethod(c, method_getName(m), replacement, method_getTypeEncoding(m)))
+        method_setImplementation(m, replacement);
+}
+static void poster_diag_install(void)
+{
+    if (!poster_diag_enabled()) return;
+    (void)dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_NOW | RTLD_LOCAL);
+    Class d = objc_getClass("__NSPlaceholderDictionary");
+    Class a = objc_getClass("__NSArrayM");
+    Method dm = d ? class_getInstanceMethod(d, sel_registerName("initWithObjects:forKeys:count:")) : NULL;
+    Method am = a ? class_getInstanceMethod(a, sel_registerName("insertObject:atIndex:")) : NULL;
+    bool dict = poster_method_type(dm, '@', 5, "^^Q");
+    bool array = poster_method_type(am, 'v', 4, "@Q");
+    if (dict) {
+        poster_dict_orig = (id (*)(id, SEL, const id *, const id *, uintptr_t))method_getImplementation(dm);
+        poster_replace(d, dm, (IMP)poster_dict);
+    }
+    if (array) {
+        poster_array_orig = (void (*)(id, SEL, id, uintptr_t))method_getImplementation(am);
+        poster_replace(a, am, (IMP)poster_array);
+    }
+    say("S21DIAG69: %s[%d] dictionary=%d array=%d", getprogname(), getpid(), dict, array);
+}
+#endif
+
+static void __attribute__((constructor))
+install(void)
+{
+	swap("at start");
+#ifndef S21CI_HOST
+	poster_diag_install();
+#endif
+}
+

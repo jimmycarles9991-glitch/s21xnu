@@ -1,0 +1,280 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index ac2fede..73533b6 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -271,6 +271,13 @@ struct ring {
+ static const struct redwood_bcm_bus *bus;
+ static volatile uint8_t *regs, *tcm, *cfg;
+ static uint32_t tcm_size;               /* how much of BAR2 is mapped */
++/*
++ * 0154: dhdpcie_bus_chkandshift_bpoffset() (bcmdhd): BAR2 (bcmdhd's BAR1) is a tcm_size window onto the backplane,
++ * moved by config register 0x84 (PCI_BAR1_WIN). The BCM4389's RAM (0x200000 + 0x2a0000) ends past BAR2's 4 MB.
++ */
++static uint32_t tcm_win;                /* the backplane address BAR2 starts at now */
++static bool tcm_switch;                 /* the RAM ends past BAR2: the window moves (under tcm_lock) */
++static bool tcm_at_ram;                 /* the window can start at rambase: all of the RAM through one window */
+ static uint32_t win = ~0U;
+ static struct core cores[48];
+ static unsigned ncores;
+@@ -313,6 +320,7 @@ static LCK_MTX_DECLARE(ioctl_lock, &bcm_lck_grp);      /* one ioctl at a time */
+ static LCK_MTX_DECLARE(poll_lock, &bcm_lck_grp);       /* one thread at a time at the completion rings */
+ static LCK_MTX_DECLARE(scan_lock, &bcm_lck_grp);       /* one escan at a time (the boot's and wifid's) */
+ static LCK_SPIN_DECLARE(state_lock, &bcm_lck_grp);     /* sta_state, for state() (which may not sleep) */
++static LCK_SPIN_DECLARE(tcm_lock, &bcm_lck_grp);       /* 0154: BAR2's window and the access through it */
+ 
+ /* the indices of the H2D rings (the flow ring's follow the two common ones) */
+ static uint32_t h2d_w_base, h2d_r_base, idx_step;
+@@ -450,24 +458,132 @@ pcie2_write(uint32_t off, uint32_t value)
+ 	bp_write(pcie2->base + off, value);
+ }
+ 
+-/* the chip's memory through BAR2, from its address 0 (the TCM: RAM from RAMBASE_4375) */
++/* 0154: dhdpcie_setbar1win(): BAR2 from backplane address base */
++static void
++tcm_setwin(uint32_t base)
++{
++	w32(cfg, 0x84, base);
++	if (r32(cfg, 0x84) != base) {
++		w32(cfg, 0x84, base);
++	}
++	tcm_win = base;
++}
++
++/* 0154: where [addr, addr + len) is in BAR2, the window moved if it must be (tcm_lock held) */
++static uint32_t
++tcm_off(uint32_t addr, uint32_t len)
++{
++	uint32_t base;
++
++	if (addr >= tcm_win && addr + len <= tcm_win + tcm_size) {
++		return addr - tcm_win;
++	}
++	base = tcm_at_ram && addr >= rambase ? rambase : addr & ~(tcm_size - 1);
++	tcm_setwin(base);
++	return addr - base;
++}
++
++/* the chip's memory through BAR2, from its address 0 (the TCM: RAM from RAMBASE_4375); 0154: or a window on it */
+ static inline uint32_t
+ tcm_r32(uint32_t addr)
+ {
+-	return r32(tcm, addr);
++	uint32_t value;
++
++	if (!tcm_switch) {
++		return r32(tcm, addr);
++	}
++	lck_spin_lock(&tcm_lock);
++	value = r32(tcm, tcm_off(addr, 4));
++	lck_spin_unlock(&tcm_lock);
++	return value;
+ }
+ 
+ static inline void
+ tcm_w32(uint32_t addr, uint32_t value)
+ {
+-	w32(tcm, addr, value);
++	if (!tcm_switch) {
++		w32(tcm, addr, value);
++		return;
++	}
++	lck_spin_lock(&tcm_lock);
++	w32(tcm, tcm_off(addr, 4), value);
++	lck_spin_unlock(&tcm_lock);
++}
++
++static inline uint16_t
++tcm_r16(uint32_t addr)
++{
++	uint16_t value;
++
++	if (!tcm_switch) {
++		return r16(tcm, addr);
++	}
++	lck_spin_lock(&tcm_lock);
++	value = r16(tcm, tcm_off(addr, 2));
++	lck_spin_unlock(&tcm_lock);
++	return value;
++}
++
++static inline void
++tcm_w16(uint32_t addr, uint16_t value)
++{
++	if (!tcm_switch) {
++		w16(tcm, addr, value);
++		return;
++	}
++	lck_spin_lock(&tcm_lock);
++	w16(tcm, tcm_off(addr, 2), value);
++	lck_spin_unlock(&tcm_lock);
++}
++
++static inline uint8_t
++tcm_r8(uint32_t addr)
++{
++	uint8_t value;
++
++	if (!tcm_switch) {
++		return tcm[addr];
++	}
++	lck_spin_lock(&tcm_lock);
++	value = tcm[tcm_off(addr, 1)];
++	lck_spin_unlock(&tcm_lock);
++	return value;
++}
++
++/*
++ * 0154: with the ARM halted, can BAR2 start at rambase (2 MB, not a multiple of its 4 MB)? A word written through
++ * the window at 0 must read back through the window at rambase, and the other way. If not, the windows sit at
++ * multiples of BAR2's size, as bcmdhd does (0 and 0x400000 for this RAM).
++ */
++static void
++tcm_probe(void)
++{
++	uint32_t at = rambase + 0x1000, a = 0x5354a001U, b = 0x5354b002U, got_a, got_b = 0, reg;
++
++	lck_spin_lock(&tcm_lock);
++	tcm_setwin(0);
++	w32(tcm, at, a);
++	tcm_setwin(rambase);
++	reg = r32(cfg, 0x84);
++	got_a = r32(tcm, at - rambase);
++	if (got_a == a && reg == rambase) {
++		w32(tcm, at - rambase, b);
++		tcm_setwin(0);
++		got_b = r32(tcm, at);
++	}
++	tcm_setwin(0);
++	tcm_at_ram = got_a == a && got_b == b && reg == rambase;
++	lck_spin_unlock(&tcm_lock);
++	blog("BAR2 window at %#x: register reads %#x, %#x read %#x (want %#x) and %#x (want %#x): %s", rambase, reg, at,
++	    got_a, a, got_b, b, tcm_at_ram ? "all of the RAM in one window" : "windows at multiples of BAR2's size");
+ }
+ 
+ /* an address in the chip's RAM, within what is mapped of BAR2 (anything else would fault the kernel) */
+ static bool
+ in_ram(uint32_t addr, uint32_t len)
+ {
+-	return addr >= rambase && addr + len >= addr && addr + len <= rambase + ramsize && addr + len <= tcm_size;
++	return addr >= rambase && addr + len >= addr && addr + len <= rambase + ramsize &&
++	       (tcm_switch || addr + len <= tcm_size);
+ }
+ 
+ static void *
+@@ -727,9 +843,14 @@ sysmem_ramsize(void)
+ static void
+ ca7_passive(void)
+ {
+-	w32(cfg, 0x84, 0);      /* dhdpcie_setbar1win(bus, 0): BAR2 (bcmdhd's BAR1) from backplane address 0 */
++	lck_spin_lock(&tcm_lock);
++	tcm_setwin(0);          /* dhdpcie_setbar1win(bus, 0): BAR2 (bcmdhd's BAR1) from backplane address 0 */
++	lck_spin_unlock(&tcm_lock);
+ 	core_reset(cr4, ARMCR4_CPUHALT, ARMCR4_CPUHALT, ARMCR4_CPUHALT);
+ 	core_reset(sysmem, 0, 0, 0);
++	if (tcm_switch) {
++		tcm_probe();
++	}
+ }
+ 
+ /* 0150: dhdpcie_bus_download_state(exit) for the CA7: address 0 must not read all ones (a secured vector) */
+@@ -764,7 +885,7 @@ console_dump(const char *when)
+ 	}
+ 	write_idx = tcm_r32(console_addr + CONSOLE_WRITEIDX);
+ 	while (console_read != write_idx && n++ < 16384) {
+-		uint8_t ch = tcm[console_buf + console_read];
++		uint8_t ch = tcm_r8(console_buf + console_read);
+ 
+ 		console_read = console_read + 1 == console_size ? 0 : console_read + 1;
+ 		if (ch == '\r') {
+@@ -789,7 +910,7 @@ static uint16_t
+ idx_read(uint32_t addr)
+ {
+ 	if (dma_idx_sz == 0) {
+-		return r16(tcm, addr);
++		return tcm_r16(addr);
+ 	}
+ 	return dma_idx_sz == 2 ? *(volatile uint16_t *)(idxbuf + addr) : (uint16_t)*(volatile uint32_t *)(idxbuf + addr);
+ }
+@@ -798,7 +919,7 @@ static void
+ idx_write(uint32_t addr, uint16_t value)
+ {
+ 	if (dma_idx_sz == 0) {
+-		w16(tcm, addr, value);
++		tcm_w16(addr, value);
+ 	} else if (dma_idx_sz == 2) {
+ 		*(volatile uint16_t *)(idxbuf + addr) = value;
+ 	} else {
+@@ -851,7 +972,7 @@ rings_init(void)
+ 	}
+ 	uint32_t ringmem = tcm_r32(ri + 0);
+ 	uint32_t h2d_w = tcm_r32(ri + 4), h2d_r = tcm_r32(ri + 8), d2h_w = tcm_r32(ri + 12), d2h_r = tcm_r32(ri + 16);
+-	uint16_t max_flow = r16(tcm, ri + 52), max_sub = r16(tcm, ri + 54), max_cmpl = r16(tcm, ri + 56);
++	uint16_t max_flow = tcm_r16(ri + 52), max_sub = tcm_r16(ri + 54), max_cmpl = tcm_r16(ri + 56);
+ 	uint32_t step = 4;
+ 
+ 	if (shared_version < 6) {
+@@ -914,8 +1035,8 @@ rings_init(void)
+ 		}
+ 		tcm_w32(mem + 8, (uint32_t)r->phys);
+ 		tcm_w32(mem + 12, (uint32_t)(r->phys >> 32));
+-		w16(tcm, mem + 4, r->depth);
+-		w16(tcm, mem + 6, r->item_len);
++		tcm_w16(mem + 4, r->depth);
++		tcm_w16(mem + 6, r->item_len);
+ 		if (i < 2) {
+ 			r->w_idx_addr = h2d_w + i * step;
+ 			r->r_idx_addr = h2d_r + i * step;
+@@ -1848,8 +1969,15 @@ chip(void)
+ 		return false;
+ 	}
+ 	if (ca7 && rambase + ramsize > tcm_size) {
+-		/* the image may say less ("SMAR"): firmware() checks again once it has read it */
+-		blog("RAM %#x + %#x passes BAR2's %#x: left to the image's own RAM size", rambase, ramsize, tcm_size);
++		/* 0154: bcmdhd's bar1_switch_enab: the window moves; BAR2's size a power of two, as its masks need */
++		if ((tcm_size & (tcm_size - 1)) != 0 || tcm_size < 0x100000) {
++			blog("W4 FAIL: RAM %#x + %#x past BAR2's %#x, which cannot be a moving window", rambase, ramsize,
++			    tcm_size);
++			return false;
++		}
++		tcm_switch = true;
++		blog("RAM %#x + %#x past BAR2's %#x: BAR2 becomes a window moved by config 0x84 (bcmdhd's BAR1 switch)",
++		    rambase, ramsize, tcm_size);
+ 	}
+ 	return true;
+ }
+@@ -1893,7 +2021,7 @@ firmware(void)
+ 			ramsize = own;
+ 		}
+ 	}
+-	if (rambase + ramsize > tcm_size) {      /* 0150: the CA7's RAM, as the image says, within what BAR2 maps */
++	if (!tcm_switch && rambase + ramsize > tcm_size) {      /* 0150: the CA7's RAM within BAR2; 0154: or its window */
+ 		blog("W4 FAIL: RAM %#x + %#x is not within BAR2's %#x", rambase, ramsize, tcm_size);
+ 		fw_release(fw, fw_size, fw_ours);
+ 		if (nvram != NULL) {
+@@ -1920,7 +2048,7 @@ firmware(void)
+ 		uint32_t word = 0;
+ 
+ 		memcpy(&word, fw + at, fw_size - at >= 4 ? 4 : (size_t)(fw_size - at));
+-		*(volatile uint32_t *)(tcm + rambase + at) = word;
++		tcm_w32(rambase + (uint32_t)at, word);       /* 0154: through the window */
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	fw_release(fw, fw_size, fw_ours);
+@@ -1929,7 +2057,7 @@ firmware(void)
+ 		uint32_t word;
+ 
+ 		memcpy(&word, nvram + at, 4);
+-		*(volatile uint32_t *)(tcm + rambase + ramsize - nvram_len + at) = word;
++		tcm_w32(rambase + ramsize - nvram_len + at, word);
+ 	}
+ 	/*
+ 	 * Entropy below the NVRAM: the bytes, then {count, 0xfeedc0de}. Samsung's dhdpcie_wrt_rnd() writes 128 bytes
+@@ -1990,7 +2118,7 @@ shared(void)
+ 	if (shared_flags & SH_DMA_INDEX) {
+ 		dma_idx_sz = (shared_flags & SH_DMA_2B_IDX) ? 2 : 4;
+ 	}
+-	max_rxbufpost = r16(tcm, shared_addr + SH_MAX_RXBUFPOST);
++	max_rxbufpost = tcm_r16(shared_addr + SH_MAX_RXBUFPOST);
+ 	htod_mb_addr = tcm_r32(shared_addr + SH_HTOD_MB_DATA);
+ 	dtoh_mb_addr = tcm_r32(shared_addr + SH_DTOH_MB_DATA);
+ 	if (!in_ram(htod_mb_addr, 4) || !in_ram(dtoh_mb_addr, 4)) {

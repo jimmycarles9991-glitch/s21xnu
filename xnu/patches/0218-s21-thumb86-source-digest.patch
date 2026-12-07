@@ -1,0 +1,84 @@
+0218: the thumbnail source named the way the Aegir consumer names it.
+
+The THUMB85 chain 30->32->31 says the 94x203 card thumbnail has colour and
+alpha at every sample, but not WHICH surface it was scaled from. The EAGL
+side prints S21GRID78 with a 64-point FNV digest of the surfaces it touches
+(11/13/16 in log 92); the same digest here, over the source at the same
+points, closes the identity question by comparing the two logs. Each probed
+transfer now says THUMB85 and then THUMB86, under the same boot-arg and the
+same bounded budget.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -2843,5 +2843,6 @@
+ 	static unsigned lines;
+ 	unsigned count = __atomic_load_n(&lines, __ATOMIC_RELAXED);
+-	while (count < 24) {
++	/* Kit 86: a probed transfer says THUMB85 and then THUMB86 -- the same 24 transfers. */
++	while (count < 48) {
+ 		if (__atomic_compare_exchange_n(&lines, &count, count + 1, false,
+ 		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+@@ -2855,3 +2855,4 @@
+ 	uint32_t pixels[64];
+ 	uint64_t rgb, alpha;
++	uint64_t digest;
+ };
+@@ -2863,3 +2863,5 @@
+ 	grid.rgb = 0;
+ 	grid.alpha = 0;
++	/* the digest the EAGL side's S21GRID78 prints for the same 64 points (Kit 86) */
++	grid.digest = UINT64_C(14695981039346656037);
+ 	for (unsigned j = 0; j < 8; ++j) {
+@@ -2872,4 +2872,8 @@
+ 			memcpy(&pixel, row + (uint64_t)x * 4, sizeof(pixel));
+ 			grid.pixels[pos] = pixel;
++			for (unsigned c = 0; c < 4; ++c) {
++				grid.digest = (grid.digest ^ (uint64_t)((pixel >> (8 * c)) & 0xffU)) *
++				    UINT64_C(1099511628211);
++			}
+ 			if (pixel & 0x00ffffffU) {
+ 				grid.rgb |= 1ULL << pos;
+@@ -2884,17 +2884,24 @@
+ static void
+ sc_thumb_report(const char *caller, uint32_t sid, uint32_t did,
+-    const struct sc_plane &dst, const struct sc_thumb_grid &src)
++    const struct sc_plane &dst, const struct sc_thumb_grid &src,
++    const struct sc_plane &splane, const struct sc_thumb_grid &sdirect)
+ {
+ 	struct sc_thumb_grid out;
+ 	sc_thumb_sample(dst, dst.w, dst.h, 1U << 16, 1U << 16, out);
+ 	unsigned mismatches = 0;
+ 	for (unsigned i = 0; i < 64; ++i) {
+ 		mismatches += src.pixels[i] != out.pixels[i];
+ 	}
+ 	char line[156];
+ 	snprintf(line, sizeof(line), "S21POSTER: THUMB85 %s %u->%u %ux%u rgb=%016llx/%016llx a=%016llx/%016llx diff=%u",
+ 	    caller, sid, did, dst.w, dst.h, (unsigned long long)src.rgb, (unsigned long long)out.rgb,
+ 	    (unsigned long long)src.alpha, (unsigned long long)out.alpha, mismatches);
+ 	sweet_mali_log_str(line);
++	snprintf(line, sizeof(line),
++	    "S21POSTER: THUMB86 %s sid=%u %ux%u/%u rgb=%016llx a=%016llx h=%016llx",
++	    caller, sid, (unsigned)splane.w, (unsigned)splane.h, (unsigned)splane.bpr,
++	    (unsigned long long)sdirect.rgb, (unsigned long long)sdirect.alpha,
++	    (unsigned long long)sdirect.digest);
++	sweet_mali_log_str(line);
+ }
+ 
+@@ -2920,6 +2920,9 @@
+ 		uint32_t xs = (uint32_t)(((uint64_t)sw << 16) / (dw ? dw : 1)), ys = (uint32_t)(((uint64_t)sh << 16) / (dh ? dh : 1));
+ 		struct sc_thumb_grid thumb;
++		struct sc_thumb_grid source;
+ 		bool probe = sc_thumb_wanted(caller, sk, dk, sp[0], dp[0]);
+ 		if (probe) {
+ 			sc_thumb_sample(sp[0], dw, dh, xs, ys, thumb);
++			/* the source itself, at the S21GRID78 points: the digest that names it */
++			sc_thumb_sample(sp[0], sp[0].w, sp[0].h, 1U << 16, 1U << 16, source);
+ 		}
+@@ -2997,5 +2997,5 @@
+ 		sc_dcache((uint8_t *)d->kernelAddress() + dlo, dlen, false);
+ 		if (probe) {
+-			sc_thumb_report(caller, sid, did, dp[0], thumb);
++			sc_thumb_report(caller, sid, did, dp[0], thumb, sp[0], source);
+ 		}
+ 		snprintf(why, whylen, "%c%c%c%c %ux%u -> %c%c%c%c %ux%u",

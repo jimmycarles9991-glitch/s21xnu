@@ -1,0 +1,66 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 1750d3a..de19eed 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2358,6 +2358,41 @@ current_task_can_use_entitled_range()
+  *		non-0	Failure
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0174 (S21 p3s): driverkitd, iOS's IOKit daemon, is killed by jetsam at every boot (crash log: namespace 1,
++ * reason 7, JETSAM_REASON_MEMORY_PERPROCESSLIMIT) before it checks in, and the registry root then stays busy (see
++ * IOService.cpp 0173). Its launchd memory limit is raised fourfold (at least 32 MB) so it can get that far; the
++ * limits it had and the new ones go to the log. Boot-arg sweetdkmem=0 leaves the limits alone.
++ */
++extern void sweet_mali_log_str(const char *s);
++
++static void
++sweet_memlimit_adjust(proc_t p, int32_t *active, int32_t *inactive)
++{
++	static int on = -1;
++	char b[160];
++	int32_t a0 = *active, i0 = *inactive;
++
++	if (on < 0) {
++		on = 1;
++		PE_parse_boot_argn("sweetdkmem", &on, sizeof(on));
++	}
++	if (!on || strncmp(p->p_name, "driverkitd", sizeof("driverkitd")) != 0) {
++		return;
++	}
++	if (*active > 0) {
++		*active = MAX(*active * 4, 32);
++	}
++	if (*inactive > 0) {
++		*inactive = MAX(*inactive * 4, 32);
++	}
++	snprintf(b, sizeof(b), "jetsam: %s[%d] memory limit %d/%d MB -> %d/%d MB (sweetdkmem)", p->p_name, proc_getpid(p),
++	    a0, i0, *active, *inactive);
++	sweet_mali_log_str(b);
++}
++#endif
++
+ int
+ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_assertion, boolean_t effective, boolean_t update_memlimit,
+     int32_t memlimit_active, boolean_t memlimit_active_is_fatal,
+@@ -2511,6 +2546,9 @@ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_ass
+ 			memlimit_active, (memlimit_active_is_fatal ? "F " : "NF"),
+ 			memlimit_inactive, (memlimit_inactive_is_fatal ? "F " : "NF"));
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_memlimit_adjust(p, &memlimit_active, &memlimit_inactive);
++#endif
+ 		if (memlimit_active <= 0) {
+ 			/*
+ 			 * This process will have a system_wide task limit when active.
+@@ -7826,6 +7864,9 @@ memorystatus_set_memlimit_properties(pid_t pid, memorystatus_memlimit_properties
+ 	 */
+ 	set_entry.memlimit_inactive = entry->memlimit_inactive;
+ 	set_entry.memlimit_inactive_attr = entry->memlimit_inactive_attr & MEMORYSTATUS_MEMLIMIT_ATTR_FATAL;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_memlimit_adjust(p, &set_entry.memlimit_active, &set_entry.memlimit_inactive);
++#endif
+ 
+ 	/*
+ 	 * Setting a limit of <= 0 implies that the process has no

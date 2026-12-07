@@ -1,0 +1,55 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index abaf416..0193dd1 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -276,6 +276,7 @@ struct ring {
+ 	uint16_t w_ptr, r_ptr;
+ 	uint32_t w_idx_addr, r_idx_addr;
+ 	uint8_t phase;                  /* 0155: the H2D phase bit for the items written now (0x80 or 0) */
++	uint32_t seq;                   /* 0161: bcmdhd's ring->seqnum, H2D epoch = seq % 253 */
+ };
+ 
+ /*
+@@ -966,6 +967,16 @@ ring_reserve(struct ring *r)
+ 			r->w_ptr = r->w_ptr + 1 == r->depth ? 0 : r->w_ptr + 1;
+ 			bzero(at, r->item_len);
+ 			at[2] = r->phase;               /* 0155: cmn_msg_hdr.flags; put_hdr() keeps it */
++			if (h2d_phase) {
++				/*
++				 * 0161: cmn_msg_hdr.epoch = ring->seqnum % H2D_EPOCH_MODULO (253), seqnum from
++				 * H2D_EPOCH_INIT_VAL (254), as dhd_prot_rxbuf_post() and every H2D writer do. Kit 25:
++				 * the firmware took the 256 receive buffers (r 256) and still counted rxnobuf 34624
++				 * (= rxerror): it had none, so it did not accept them.
++				 */
++				at[3] = (uint8_t)(r->seq % 253);
++				r->seq++;
++			}
+ 			if (r->w_ptr == 0 && h2d_phase) {
+ 				r->phase ^= H2D_PHASE_INIT;     /* dhd_prot_alloc_ring_space(): wrapped */
+ 			}
+@@ -1054,6 +1065,7 @@ rings_init(void)
+ 
+ 		r->depth = ring_items[i];
+ 		r->phase = h2d_phase && i < 2 ? H2D_PHASE_INIT : 0;     /* 0155: the H2D rings */
++		r->seq = 254;                   /* 0161: H2D_EPOCH_INIT_VAL */
+ 		r->item_len = shared_version < 7 ? ring_item_len_pre7[i] : ring_item_len[i];
+ 		r->buf = pool_alloc((size_t)r->depth * r->item_len, &r->phys);
+ 		if (r->buf == NULL) {
+@@ -1104,8 +1116,7 @@ put_hdr(uint8_t *item, uint8_t type, uint32_t request_id)
+ {
+ 	item[0] = type;
+ 	item[1] = 0;            /* ifidx */
+-	/* item[2], the flags: the phase bit ring_reserve() put there (0155) */
+-	item[3] = 0;
++	/* item[2], the flags: the phase bit ring_reserve() put there (0155); item[3], the epoch (0161) */
+ 	memcpy(item + 4, &request_id, 4);
+ }
+ 
+@@ -2627,6 +2638,7 @@ flow_create(const uint8_t *da)
+ 	lck_mtx_lock(&ring_lock);
+ 	flow.w_ptr = flow.r_ptr = 0;
+ 	flow.phase = h2d_phase ? H2D_PHASE_INIT : 0;     /* 0155 */
++	flow.seq = 254;                 /* 0161 */
+ 	bzero(flow.buf, (size_t)FLOW_ITEMS * FLOW_ITEM_LEN);
+ 	idx_write(flow.w_idx_addr, 0);
+ 	tx_busy = 0;

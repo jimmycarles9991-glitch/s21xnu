@@ -1,0 +1,188 @@
+0214: bounded opt-in diagnostics for wallpaper GPU clients and Metal/resource lookups.
+No rendering, cache, sandbox or storage behavior is changed.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -274,6 +274,8 @@
+  * after each EAGL line). sweetuserlog=0 keeps every line.
+  */
+ static int sm_userlog = 1;
++static int sm_postertrace;
++static unsigned sm_posterlines; /* under sm_lock, bounded per boot */
+ static uint64_t sm_user_dropped;
+ static bool
+ sm_user_drop(const char *s)
+@@ -1213,6 +1215,7 @@
+ 	PE_parse_boot_argn("sweetmalilock", &sm_vm_unlocked, sizeof(sm_vm_unlocked));
+ 	PE_parse_boot_argn("sweetbolog", &sm_bolog, sizeof(sm_bolog));
+ 	PE_parse_boot_argn("sweetuserlog", &sm_userlog, sizeof(sm_userlog));
++	PE_parse_boot_argn("s21postertrace", &sm_postertrace, sizeof(sm_postertrace));
+ 	PE_parse_boot_argn("sweetglat", &sm_glat, sizeof(sm_glat));
+ 	{
+ 		int metal = 0;
+@@ -1258,6 +1261,8 @@
+ 	task_t fTask;
+ 	int    fCtx;
+ 	int    fFence;      /* sm_fence slot of fTask, -1 = none yet */
++	char   fPosterName[32];
++	unsigned fPosterSubmits;
+ 	SMBo  *fBo;         /* SM_MAX_BO entries; 0196: allocated apart, 1024 inline passed the 16 KiB a user client may take */
+ 
+ 	void   freeBo(uint32_t i);
+@@ -1289,6 +1294,23 @@
+ 		return false;
+ 	}
+ 	bzero(fBo, sizeof(SMBo) * SM_MAX_BO);
++	fPosterName[0] = 0;
++	fPosterSubmits = 0;
++	if (sm_postertrace) {
++		char who[32] = {};
++		proc_selfname(who, sizeof(who));
++		if (!strncmp(who, "AegirPoster", 11) || !strncmp(who, "PosterBoard", 11) ||
++		    !strncmp(who, "GradientPoster", 14) || !strncmp(who, "PhotosPoster", 12) ||
++		    !strncmp(who, "EmojiPoster", 11)) {
++			strlcpy(fPosterName, who, sizeof(fPosterName));
++			IOLockLock(sm_lock);
++			if (sm_posterlines < 64) {
++				++sm_posterlines;
++				sm_log("S21POSTER: %s Mali client opened", fPosterName);
++			}
++			IOLockUnlock(sm_lock);
++		}
++	}
+ 	return true;
+ }
+ 
+@@ -2041,6 +2063,16 @@
+ 	}
+ 	default:
+ 		break;
++	}
++	if (fPosterName[0] && fPosterSubmits < 4 && sm_posterlines < 64 &&
++	    (selector == kSMSubmit || selector == kSMSubmitList || selector == kSMSubmitRange)) {
++		++fPosterSubmits;
++		++sm_posterlines;
++		/* Only successful, validated methods wrote scalarOutput[0]. */
++		uint32_t status = ret == kIOReturnSuccess && args->scalarOutputCount >= 1
++		    ? (uint32_t)args->scalarOutput[0] : 0xffffffffU;
++		sm_log("S21POSTER: %s Mali submit %u selector %u return 0x%x gpu 0x%x",
++		    fPosterName, fPosterSubmits, selector, (uint32_t)ret, status);
+ 	}
+ 	IOLockUnlock(sm_lock);
+ 	sm_hold_note(selector == kSMCreateBO ? "create" : selector == kSMImportUser ? "import" :
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -96,6 +96,43 @@
+ #include <os/atomic_private.h>
+ 
+ #include <sys/paths.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <pexpert/pexpert.h>
++extern void sweet_mali_log_str(const char *);
++static unsigned s21_poster_files;
++static unsigned s21_poster_metal_files;
++static void
++s21_poster_lookup_trace(proc_t p, const char *path, int error)
++{
++	if (!p || !path || (strncmp(p->p_comm, "AegirPoster", 11) &&
++	    strncmp(p->p_comm, "PosterBoard", 11) &&
++	    strncmp(p->p_comm, "GradientPoster", 14) &&
++	    strncmp(p->p_comm, "PhotosPoster", 12) &&
++	    strncmp(p->p_comm, "EmojiPoster", 11))) {
++		return;
++	}
++	/* Only system resources, never user wallpaper/photo paths. */
++	bool metal = !strncmp(path, "/usr/bin/RedwoodMetal.bundle", 28);
++	if (!metal && (error == 0 || strncmp(path, "/System/Library/", 16) ||
++	    (!strnstr(path, ".metallib", MAXPATHLEN) &&
++	    !strnstr(path, ".car", MAXPATHLEN) &&
++	    !strnstr(path, ".bundle", MAXPATHLEN) &&
++	    !strnstr(path, "Wallpaper", MAXPATHLEN)))) {
++		return;
++	}
++	int enabled = 0;
++	if (!PE_parse_boot_argn("s21postertrace", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	unsigned *count = metal ? &s21_poster_metal_files : &s21_poster_files;
++	if (os_atomic_inc_orig(count, relaxed) >= (metal ? 16U : 32U)) {
++		return;
++	}
++	char line[160];
++	snprintf(line, sizeof(line), "S21POSTER: %s lookup %d %.100s", p->p_comm, error, path);
++	sweet_mali_log_str(line);
++}
++#endif
+ 
+ #if NAMEDRSRCFORK
+ #include <sys/xattr.h>
+@@ -462,6 +499,9 @@
+ 		dp = NULLVP;
+ 
+ 		if ((error = lookup(ndp))) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			s21_poster_lookup_trace(p, cnp->cn_pnbuf, error);
++#endif
+ 			goto error_out;
+ 		}
+ 
+@@ -469,6 +509,9 @@
+ 		 * Check for symbolic link
+ 		 */
+ 		if ((cnp->cn_flags & ISSYMLINK) == 0) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			s21_poster_lookup_trace(p, cnp->cn_pnbuf, 0);
++#endif
+ 			if (startdir_with_usecount) {
+ 				vnode_rele(startdir_with_usecount);
+ 				startdir_with_usecount = NULLVP;
+diff --git a/bsd/dev/sweet_mali.c b/bsd/dev/sweet_mali.c
+--- a/bsd/dev/sweet_mali.c
++++ b/bsd/dev/sweet_mali.c
+@@ -111,6 +111,8 @@
+  */
+ static char mali_keep_crash[16384];
+ static uint32_t mali_keep_crash_len;
++static char mali_keep_poster[16384];
++static uint32_t mali_keep_poster_len;
+ static uint32_t mali_scaler_opens;
+ static void mali_log(const char *fmt, ...) __printflike(1, 2);
+ static void
+@@ -137,7 +139,14 @@
+ 	s21_plog(line);
+ 	/* job failures/timeouts are also kept for the replay before a recovery reboot (sweet_mali_keep_dump) */
+ 	/* ... and the clock settings and present-copy timings, which the 128 KiB ring loses by the end of a run (run164) */
+-	if (!strncmp(line, "crash:", 6)) {
++	if (!strncmp(line, "S21POSTER:", 10)) {
++		uint32_t n = (uint32_t)strlen(line);
++		uint32_t at = (uint32_t)OSAddAtomic((SInt32)(n + 1), (volatile SInt32 *)&mali_keep_poster_len);
++		if (at + n + 1 <= sizeof(mali_keep_poster)) {
++			memcpy(mali_keep_poster + at, line, n);
++			mali_keep_poster[at + n] = '\n';
++		}
++	} else if (!strncmp(line, "crash:", 6)) {
+ 		uint32_t n = (uint32_t)strlen(line);
+ 		uint32_t at = (uint32_t)OSAddAtomic((SInt32)(n + 1), (volatile SInt32 *)&mali_keep_crash_len);
+ 		if (at + n + 1 <= sizeof(mali_keep_crash)) {
+@@ -188,6 +197,19 @@
+ 		}
+ 		ln[n] = 0;
+ 		i++;
++		if (n) {
++			s21_plog(ln);
++		}
++	}
++	/* 0214: retain wallpaper traces independently of routine GPU activity. */
++	for (uint32_t p = 0, pe = mali_keep_poster_len < sizeof(mali_keep_poster) ? mali_keep_poster_len :
++	    (uint32_t)sizeof(mali_keep_poster); p < pe;) {
++		uint32_t n = 0;
++		while (p < pe && mali_keep_poster[p] != '\n' && n < sizeof(ln) - 4) {
++			ln[n++] = mali_keep_poster[p++];
++		}
++		ln[n] = 0;
++		p++;
+ 		if (n) {
+ 			s21_plog(ln);
+ 		}

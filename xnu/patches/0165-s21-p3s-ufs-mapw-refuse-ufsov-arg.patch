@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 2630783..8c237ea 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -2480,14 +2480,18 @@ su_mw_setup(void)
+ 	uint32_t on = 0;
+ 	uint64_t lo = 0, hi = 0, t = 0;
+ 	bool test;
++	uint32_t ov = 0;
+ 
+ 	PE_parse_boot_argn("ufsmapw", &on, sizeof(on));
+ 	test = PE_parse_boot_argn("ufsmapw_test", &t, sizeof(t));
+ 	if (!on && !test) {
+ 		return;
+ 	}
++	/* 0165: refused when the overlay was asked for, not only when it came up: an overlay that
++	 * failed to allocate leaves su_ov_on false, and writes meant to stay in RAM must not reach UFS */
++	(void)PE_parse_boot_argn("ufsov", &ov, sizeof(ov));
+ 	if (!PE_parse_boot_argn("ufsmapw_lo", &lo, sizeof(lo)) || !PE_parse_boot_argn("ufsmapw_hi", &hi, sizeof(hi)) ||
+-	    lo >= hi || !su_next || su_ov_on) {
++	    lo >= hi || !su_next || su_ov_on || ov != 0) {
+ 		SULOG("SWEET UFS: mapw off (needs ufsmapw_lo < ufsmapw_hi, a ufsmap and no ufsov)\n");
+ 		return;
+ 	}

@@ -1,0 +1,42 @@
+S21 Ultra (p3s): the GPU drop sets each file's size to what it wrote. vnode_open() does not truncate: XNU applies
+O_TRUNC in open1() (vnode_setsize after vn_open_auth), not in vn_open_auth, so a file written over a longer one kept
+the old length and its old tail (logs 42-44: libs21eagl 457872 bytes over a 673056-byte one, read back as 673056:
+"drop: /usr/bin/libs21eagl.dylib: write failed (err 0, 673056 bytes)", "1 failed" on every boot). The library still
+loaded (the tail is past its segments), but the read-back check never matched. vnode_setsize(bytes) after the writes,
+before the fsync.
+
+diff --git a/bsd/dev/s21_drop.c b/bsd/dev/s21_drop.c
+index 2579147..21ee309 100644
+--- a/bsd/dev/s21_drop.c
++++ b/bsd/dev/s21_drop.c
+@@ -10,12 +10,13 @@
+  * Block 0 of the pack: "S21XNU-DROP-1\0\0\0", u32 count; from byte 32 one 160-byte entry per file: path[96]
+  * (absolute, /usr/bin/ only, no "..", NUL-terminated), u32 first block (relative to the pack), u32 bytes, u32 mode,
+  * u32 reserved, sha256[32], 16 free. Each file: if the root already has it with that SHA-256 it is left alone;
+- * otherwise the pack's copy is read and checked (SHA-256) first, then written over the path (O_TRUNC, fsync) and
++ * otherwise the pack's copy is read and checked (SHA-256) first, then written over the path (size set, fsync) and
+  * read back and checked again. Nothing is deleted. Every step goes to the kernel log ("drop: ...").
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/vnode.h>
++#include <sys/vnode_internal.h>      /* 0193: vnode_setsize() */
+ #include <sys/mount.h>
+ #include <sys/fcntl.h>
+ #include <sys/kauth.h>
+@@ -147,6 +148,15 @@ file_write(const char *path, uint64_t pblk, uint32_t bytes, uint32_t mode, uint8
+ 		}
+ 		done += n;
+ 	}
++	/*
++	 * 0193: vnode_open() does not truncate: O_TRUNC is applied by open1() (vnode_setsize after vn_open_auth),
++	 * not by vn_open_auth. A longer old file kept its size and its tail after the new bytes (logs 42-44:
++	 * libs21eagl 457872 bytes written over a 673056-byte one, read back as 673056, "write failed"). Set the size
++	 * to what was written.
++	 */
++	if (!e) {
++		e = vnode_setsize(vp, (off_t)bytes, 0, ctx);
++	}
+ 	if (!e) {
+ 		e = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+ 	}

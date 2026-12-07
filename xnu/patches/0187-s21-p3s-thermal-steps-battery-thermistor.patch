@@ -1,0 +1,511 @@
+S21 Ultra (p3s): thermal steps instead of one all-or-nothing cap, and the battery's real temperature from the PMIC's
+GPADC. (1) sweet_tmu.c/sweet_mali.c: the hottest CPU zone and the G3D zone each give a step (1-4 at 78/82/86/92 C, left
+4 C lower); step s keeps the top s rungs of those clusters' (or the GPU's) ladders out of the load governor, and step 4
+is the old cap. Before, any CPU zone at 86 C dropped every cluster and the GPU to their lowest clocks (log 27: four
+times in 20 s while charging). Boot-arg sweettsteps=0: the old cap. (2) sweet_tmu.c: the ACPM queue code takes a queue
+(the TMU's channel 9 and, new, channel 14), and sweet_gpadc_read() reads the S2MPS23 GPADC as Samsung's
+s2mps23_adc.c does (cmd[1] = channel; reply cmd[1] & 0xFFFF, 0xFFFF = timeout). (3) sweet_max77705.c: the battery
+thermistor (GPADC channel 5, p3s DTS battery,thermal_source = ADC) averaged as sec_adc.c does and converted by the
+DTS table drives the thermal levels and iOS's battery temperature; FG TEMP (stale under iOS, 0182) is the fallback
+after three failed polls; the charger (ch 4) and USB-port (ch 1) thermistors are logged once a minute. Boot-arg
+sweetbattadc=0: FG TEMP as before. The approach (Samsung's thermistor tables; stepped clusters) is the one the
+Jesvi-iOS S20 port documents for the Exynos 990 (jesvi-eulah/Jesvi-iOS 1b184e5, MIT/APSL); no code of theirs is used.
+
+diff --git a/bsd/dev/sweet_mali.c b/bsd/dev/sweet_mali.c
+index 0f38feb..8a6cea9 100644
+--- a/bsd/dev/sweet_mali.c
++++ b/bsd/dev/sweet_mali.c
+@@ -892,6 +892,18 @@ sweet_thermal_src(int src, int on)
+ 		thread_call_enter(gov_tc);
+ 	}
+ }
++/* 0187: thermal steps from the SoC zones (sweet_tmu.c): the load governor keeps step s rungs off the top */
++static volatile int sweet_tstep_cpu, sweet_tstep_gpu;
++void sweet_thermal_steps(int cpu, int gpu);
++void
++sweet_thermal_steps(int cpu, int gpu)
++{
++	sweet_tstep_cpu = cpu;
++	sweet_tstep_gpu = gpu;
++	if (gov_tc) {
++		thread_call_enter(gov_tc);
++	}
++}
+ 
+ /*
+  * Software watchdog + hard reset (boot-arg sweetswdog=<s>, default 90; 0 off). A thread call stamps a heartbeat every
+@@ -1144,6 +1156,15 @@ gov2_run(void)
+ 				want = now >= d->down_ok ? cur - 1 : cur;   /* down one rung at a time */
+ 			}
+ 		}
++		{
++			int s = d->ncpu ? sweet_tstep_cpu : sweet_tstep_gpu, top = n - 1 - s;
++			if (top < 0) {
++				top = 0;
++			}
++			if (want > top) {
++				want = top;
++			}
++		}
+ 		if (want != d->cur) {
+ 			if (want > cur || d->cur < 0) {
+ 				d->down_ok = now + ms300;
+@@ -1156,9 +1177,13 @@ gov2_run(void)
+ 		}
+ 	}
+ 	if (changed && (++g2_changes <= 40 || (g2_changes % 500) == 0)) {
+-		mali_log("dvfs gov2: cl0 %u cl1 %u cl2 %u g3d %u MHz | busy %d %d %d gpu %d%s%s%s (%llu)", g2[0].rung[g2[0].cur] / 1000,
++		char steps[24] = "";
++		if (sweet_tstep_cpu || sweet_tstep_gpu) {
++			snprintf(steps, sizeof(steps), " step %d/%d", sweet_tstep_cpu, sweet_tstep_gpu);
++		}
++		mali_log("dvfs gov2: cl0 %u cl1 %u cl2 %u g3d %u MHz | busy %d %d %d gpu %d%s%s%s%s (%llu)", g2[0].rung[g2[0].cur] / 1000,
+ 		    g2[1].rung[g2[1].cur] / 1000, g2[2].rung[g2[2].cur] / 1000, g2[3].rung[g2[3].cur] / 1000, busy[0], busy[1], busy[2], busy[3],
+-		    touching_head ? " touch" : "", idle ? " idle" : "", sweet_thermal_cap ? " CAP" : "", g2_changes);
++		    touching_head ? " touch" : "", idle ? " idle" : "", sweet_thermal_cap ? " CAP" : "", steps, g2_changes);
+ 	}
+ 	if (!idle || sweet_thermal_cap) {
+ 		thread_call_enter_delayed(gov_tc, mach_absolute_time() + ms100);
+diff --git a/bsd/dev/sweet_max77705.c b/bsd/dev/sweet_max77705.c
+index dcad084..63265cb 100644
+--- a/bsd/dev/sweet_max77705.c
++++ b/bsd/dev/sweet_max77705.c
+@@ -36,6 +36,59 @@ void sweet_mali_log_str(const char *s);
+ void sweet_thermal_src(int src, int on);         /* 0111: keep CPU/GPU clocks low (source bit 1 here) */
+ void sweet_reboot_recovery_ext(const char *why); /* 0112: logged reset into TWRP */
+ int sweet_tmu_hottest(void);                     /* 0140: hottest SoC zone, C, -1 unknown */
++int sweet_gpadc_read(unsigned chan);             /* 0187: sweet_tmu.c, the S2MPS23 GPADC over ACPM */
++/*
++ * 0187: the real battery temperature. The MAX77705 fuel gauge has no thermistor of its own: Samsung's battery driver
++ * reads the battery's on the S2MPS23 PMIC's GPADC (p3s DTS: battery,thermal_source = ADC, io-channels "adc-temp" =
++ * channel 5, "adc-chg-temp" = 4, "adc-usb-temp" = 1; adc_check_count 5: five readings, the highest and lowest
++ * dropped, sec_adc.c) and turns the reading into 0.1 C by the DTS tables, interpolating between their points
++ * (sec_bat_get_value_by_adc). FG TEMP is what Android last wrote into the gauge, so under iOS it stood still (0182).
++ * With boot-arg sweetbattadc=1 (default) the battery's thermistor drives the thermal levels and what iOS is told; FG
++ * TEMP stays the fallback when the GPADC does not answer (three polls in a row). Seen in the Jesvi-iOS S20 port's
++ * notes (charging-samsung.md: the gauge "read 33.00 C, made up"), where the S20 reads the thermistors on the AP's ADC.
++ */
++static int mx_battadc = 1, mx_adc_fails;
++static const uint16_t mx_tbl_bat[23] = { 0x133, 0x15f, 0x192, 0x1d1, 0x219, 0x275, 0x2e1, 0x35e, 0x3ec, 0x48f, 0x545,
++    0x60c, 0x6df, 0x7bf, 0x8a5, 0x98c, 0xa70, 0xb46, 0xbfb, 0xc9c, 0xd27, 0xd95, 0xdf2 };
++static const uint16_t mx_tbl_usb[23] = { 0x125, 0x157, 0x192, 0x1d8, 0x22a, 0x288, 0x2f5, 0x374, 0x404, 0x4a5, 0x55a,
++    0x620, 0x6ef, 0x7ca, 0x8ac, 0x98c, 0xa68, 0xb2e, 0xbdf, 0xc7c, 0xd08, 0xd76, 0xdcf };
++static const uint16_t mx_tbl_chg[23] = { 0x106, 0x138, 0x172, 0x1b4, 0x203, 0x25f, 0x2ca, 0x344, 0x3d3, 0x47b, 0x533,
++    0x5fc, 0x6d5, 0x7bc, 0x8a7, 0x996, 0xa7f, 0xb5d, 0xc25, 0xcde, 0xd73, 0xdf7, 0xe5b };
++/* the three tables' temperatures, 0.1 C: 90.0 C down to -20.0 C in 5 C steps */
++static int
++mx_tbl_temp(unsigned i)
++{
++	return 900 - 50 * (int)i;
++}
++/* five GPADC readings of chan, the highest and lowest dropped, into 0.1 C by tbl; -1000 if the GPADC failed */
++static int
++mx_therm(unsigned chan, const uint16_t *tbl, int *adc_out)
++{
++	int sum = 0, hi = -1, lo = 0x10000;
++	for (int k = 0; k < 5; k++) {
++		int a = sweet_gpadc_read(chan);
++		if (a < 0) {
++			return -1000;
++		}
++		sum += a;
++		hi = a > hi ? a : hi;
++		lo = a < lo ? a : lo;
++	}
++	int adc = (sum - hi - lo) / 3;
++	*adc_out = adc;
++	if (adc <= tbl[0]) {
++		return mx_tbl_temp(0);
++	}
++	if (adc >= tbl[22]) {
++		return mx_tbl_temp(22);
++	}
++	unsigned i = 1;
++	while (i < 22 && tbl[i] < adc) {
++		i++;
++	}
++	/* tbl[i - 1] < adc <= tbl[i]: interpolate between their temperatures */
++	return mx_tbl_temp(i) + (mx_tbl_temp(i - 1) - mx_tbl_temp(i)) * (int)(tbl[i] - adc) / (int)(tbl[i] - tbl[i - 1]);
++}
+ /*
+  * Thermal policy on the battery temperature (sampled with the 10 s poll), hysteresis 3 C:
+  *   level 1 >= 43 C: charge current capped at 500 mA     level 2 >= 45 C: capped at 100 mA
+@@ -353,6 +406,22 @@ mx_poll(void)
+ 				t10 = -1000;
+ 			}
+ 		}
++		int fg10 = t10;
++		if (mx_battadc > 0) {
++			int adc = -1, b10 = mx_therm(5, mx_tbl_bat, &adc);
++			if (b10 > -1000) {
++				if (mx_adc_fails || mx_battadc == 1) {
++					mx_log("chg: battery thermistor (PMIC GPADC ch 5) %d.%d C, adc %d; FG TEMP said %d.%d C", b10 / 10,
++					    (b10 < 0 ? -b10 : b10) % 10, adc, fg10 / 10, (fg10 < 0 ? -fg10 : fg10) % 10);
++					mx_battadc = 2;
++				}
++				mx_adc_fails = 0;
++				t10 = b10;
++			} else if (++mx_adc_fails >= 3) {
++				mx_log("chg: the PMIC GPADC does not answer (3 polls): FG TEMP as before");
++				mx_battadc = 0;
++			}
++		}
+ 		mx_info.temp_x10 = t10;
+ 		/*
+ 		 * FG TEMP is not live here: Android's charger driver writes the thermistor reading into it, so under iOS it
+@@ -378,7 +447,7 @@ mx_poll(void)
+ 				mx_t_same = 0;
+ 				mx_t_last = t10;
+ 			}
+-			int stale = mx_fgstale != 0 && mx_t_same >= mx_fgstale;
++			int stale = mx_battadc != 2 && mx_fgstale != 0 && mx_t_same >= mx_fgstale;   /* 0187: a thermistor is live */
+ 			if (stale != mx_t_stale) {
+ 				mx_log(stale ? "chg: battery temp %d.%d C unchanged for %u s (FG TEMP is not live under iOS): no clock cap from it"
+ 				    : "chg: battery temp moves again (%d.%d C, after %u s): thermal level from it", t10 / 10,
+@@ -416,6 +485,12 @@ mx_poll(void)
+ 		}
+ 	}
+ 	mx_charger_service(first);
++	if (mx_battadc == 2 && (first || (mx_polls % 6) == 0)) {   /* 0187: the other two thermistors, once a minute */
++		int ua = -1, ca = -1, u10 = mx_therm(1, mx_tbl_usb, &ua), c10 = mx_therm(4, mx_tbl_chg, &ca);
++		mx_log("chg: thermistors battery %d.%d, charger %d.%d, usb port %d.%d C (adc %d %d)", mx_info.temp_x10 / 10,
++		    (mx_info.temp_x10 < 0 ? -mx_info.temp_x10 : mx_info.temp_x10) % 10, c10 / 10, (c10 < 0 ? -c10 : c10) % 10, u10 / 10,
++		    (u10 < 0 ? -u10 : u10) % 10, ca, ua);
++	}
+ 	if (first || (mx_polls % 6) == 0) {   /* once a minute: temperature and current over time */
+ 		mx_log("chg: soc %u.%u%% %u mV %d mA chgin %d dtls01 %02x mode %u errs %u temp %d", mx_info.soc_x10 / 10,
+ 		    mx_info.soc_x10 % 10, mv, mx_info.ma, mx_info.chgin, mx_info.dtls01, mx_info.mode, mx_errs, mx_info.temp_x10);
+@@ -443,6 +518,10 @@ sweet_max77705_start(void)
+ 	mx_started = 1;
+ 	PE_parse_boot_argn("sweetchg", &mx_write_ok, sizeof(mx_write_ok));
+ 	PE_parse_boot_argn("sweetfgstale", &mx_fgstale, sizeof(mx_fgstale));
++	PE_parse_boot_argn("sweetbattadc", &mx_battadc, sizeof(mx_battadc));
++	if (mx_battadc != 0) {
++		mx_battadc = 1;
++	}
+ 	PE_parse_boot_argn("sweetchg_cc", &mx_cc_ma, sizeof(mx_cc_ma));
+ 	PE_parse_boot_argn("sweetchg_ilim", &mx_ilim_ma, sizeof(mx_ilim_ma));
+ 	if (mx_cc_ma > 3000) {
+diff --git a/bsd/dev/sweet_tmu.c b/bsd/dev/sweet_tmu.c
+index 4ca840c..583bb6c 100644
+--- a/bsd/dev/sweet_tmu.c
++++ b/bsd/dev/sweet_tmu.c
+@@ -14,10 +14,12 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <stdarg.h>
++#include <libkern/OSAtomic.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_mali_log_str(const char *s);
+ extern void sweet_thermal_src(int src, int on);
++extern void sweet_thermal_steps(int cpu, int gpu);   /* 0187: sweet_mali.c */
+ extern void sweet_reboot_recovery_ext(const char *why);
+ int sweet_tmu_start(void);
+ int sweet_tmu_hottest(void);
+@@ -30,10 +32,12 @@ int sweet_tmu_hottest(void);
+ #define TM_INTGR0     0x08U
+ #define TM_INTCR1     0x20U
+ #define TM_INTGR1     0x0CU
++#define GQ_CH         14U                  /* 0187: the S2MPS23 GPADC's ACPM channel */
+ 
+ static vm_offset_t tm_sram, tm_mbox;
+-static struct { uint32_t txr, txf, txb, rxr, rxf, rxb, len, sz; } tq;
+-static uint32_t tq_seq;
++/* an ACPM queue: the TMU's (channel 9) and, 0187, the GPADC's (channel 14, 8-byte slots) */
++struct tqueue { uint32_t ch, minsz, txr, txf, txb, rxr, rxf, rxb, len, sz, seq; };
++static struct tqueue tq = { .ch = TM_CH, .minsz = 16 }, gq = { .ch = GQ_CH, .minsz = 8 };
+ static volatile int tm_temp[4] = { -1, -1, -1, -1 };
+ static const char *const tm_name[4] = { "big", "mid", "little", "g3d" };
+ 
+@@ -50,13 +54,22 @@ tm_log(const char *fmt, ...)
+ 
+ #define SR(o)      (*(volatile uint32_t *)(tm_sram + (o)))
+ #define MB(o)      (*(volatile uint32_t *)(tm_mbox + (o)))
+-
+ static int
+-tq_init(void)
++tm_map(void)
+ {
++	if (tm_sram && tm_mbox) {
++		return 0;
++	}
+ 	tm_sram = ml_io_map(TM_SRAM, TM_SRAM_SIZE);
+ 	tm_mbox = ml_io_map(TM_MBOX, 0x1000);
+-	if (!tm_sram || !tm_mbox) {
++	return tm_sram && tm_mbox ? 0 : -1;
++}
++
++/* find queue q->ch in the ACPM channel table (initdata at TM_INIT) */
++static int
++tq_find(struct tqueue *q)
++{
++	if (tm_map() != 0) {
+ 		return -1;
+ 	}
+ 	uint32_t chans = SR(TM_INIT + 8), apmax = SR(TM_INIT + 24);
+@@ -65,88 +78,131 @@ tq_init(void)
+ 	}
+ 	for (uint32_t i = 0; i < apmax; i++) {
+ 		uint32_t e = chans + i * 72U;
+-		if (e + 72U > TM_SRAM_SIZE || SR(e) != TM_CH) {
++		if (e + 72U > TM_SRAM_SIZE || SR(e) != q->ch) {
+ 			continue;
+ 		}
+ 		uint32_t type = SR(e + 12);
+-		tq.txr = SR(e + 16); tq.txf = SR(e + 20); tq.txb = SR(e + 24);
+-		tq.rxr = SR(e + 40); tq.rxf = SR(e + 44); tq.rxb = SR(e + 48);
+-		tq.len = SR(e + 52); tq.sz = SR(e + 56);
+-		if (type != 1 || tq.len < 2 || tq.len > 64 || tq.sz < 16 || tq.sz > 64 ||
+-		    tq.txb + tq.len * tq.sz > TM_SRAM_SIZE || tq.rxb + tq.len * tq.sz > TM_SRAM_SIZE ||
+-		    tq.txr >= TM_SRAM_SIZE || tq.txf >= TM_SRAM_SIZE || tq.rxr >= TM_SRAM_SIZE || tq.rxf >= TM_SRAM_SIZE) {
+-			tm_log("dvfs tmu: acpm ch%u unusable type %u len %u sz %u", TM_CH, type, tq.len, tq.sz);
++		q->txr = SR(e + 16); q->txf = SR(e + 20); q->txb = SR(e + 24);
++		q->rxr = SR(e + 40); q->rxf = SR(e + 44); q->rxb = SR(e + 48);
++		q->len = SR(e + 52); q->sz = SR(e + 56);
++		if (type != 1 || q->len < 2 || q->len > 64 || q->sz < q->minsz || q->sz > 64 ||
++		    q->txb + q->len * q->sz > TM_SRAM_SIZE || q->rxb + q->len * q->sz > TM_SRAM_SIZE ||
++		    q->txr >= TM_SRAM_SIZE || q->txf >= TM_SRAM_SIZE || q->rxr >= TM_SRAM_SIZE || q->rxf >= TM_SRAM_SIZE) {
++			tm_log("dvfs tmu: acpm ch%u unusable type %u len %u sz %u", q->ch, type, q->len, q->sz);
+ 			return -1;
+ 		}
+ 		return 0;
+ 	}
+-	tm_log("dvfs tmu: acpm ch%u not found", TM_CH);
++	tm_log("dvfs tmu: acpm ch%u not found", q->ch);
+ 	return -1;
+ }
+ 
+-/* one request on the TMU queue; 0 and the reply's word 1, or < 0 */
+ static int
+-tq_xfer(uint32_t w1, uint32_t *r1out)
++tq_init(void)
+ {
+-	if (++tq_seq >= 64) {
+-		tq_seq = 1;
++	return tq_find(&tq);
++}
++
++/* one request on queue q; 0 and the reply's word 1, or < 0 */
++static int
++tq_xfer(struct tqueue *q, uint32_t w1, uint32_t *r1out)
++{
++	if (++q->seq >= 64) {
++		q->seq = 1;
+ 	}
+-	uint32_t front = SR(tq.txf);
+-	if (front >= tq.len) {
++	uint32_t front = SR(q->txf);
++	if (front >= q->len) {
+ 		return -1;
+ 	}
+-	uint32_t next = (front + 1) % tq.len;
+-	for (int t = 0; t < 50 && next == SR(tq.txr); t++) {
++	uint32_t next = (front + 1) % q->len;
++	for (int t = 0; t < 50 && next == SR(q->txr); t++) {
+ 		delay(20);
+ 	}
+-	if (next == SR(tq.txr)) {
++	if (next == SR(q->txr)) {
+ 		return -2;
+ 	}
+-	uint32_t base = tq.txb + tq.sz * front;
+-	SR(base) = (tq_seq & 0x3FU) << 16;
++	uint32_t base = q->txb + q->sz * front;
++	SR(base) = (q->seq & 0x3FU) << 16;
+ 	SR(base + 4) = w1;
+-	for (uint32_t w = 2; w < tq.sz / 4; w++) {
++	for (uint32_t w = 2; w < q->sz / 4; w++) {
+ 		SR(base + w * 4) = 0;
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	SR(tq.txf) = next;
++	SR(q->txf) = next;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	MB(TM_INTGR0) = (1U << TM_CH) << 16;
++	MB(TM_INTGR0) = (1U << q->ch) << 16;
+ 	for (int t = 0; t < 1000; t++) {           /* ~10 ms */
+-		uint32_t f = SR(tq.rxf), rear = SR(tq.rxr), i = rear;
+-		while (i != f && i < tq.len && f < tq.len) {
+-			uint32_t e = tq.rxb + tq.sz * i;
+-			if (((SR(e) >> 16) & 0x3FU) == (tq_seq & 0x3FU)) {
++		uint32_t f = SR(q->rxf), rear = SR(q->rxr), i = rear;
++		while (i != f && i < q->len && f < q->len) {
++			uint32_t e = q->rxb + q->sz * i;
++			if (((SR(e) >> 16) & 0x3FU) == (q->seq & 0x3FU)) {
+ 				uint32_t r1 = SR(e + 4);
+ 				if (i != rear) {
+-					for (uint32_t w = 0; w < tq.sz / 4; w++) {
+-						SR(e + w * 4) = SR(tq.rxb + tq.sz * rear + w * 4);
++					for (uint32_t w = 0; w < q->sz / 4; w++) {
++						SR(e + w * 4) = SR(q->rxb + q->sz * rear + w * 4);
+ 					}
+ 				}
+-				rear = (rear + 1) % tq.len;
+-				SR(tq.rxr) = rear;
++				rear = (rear + 1) % q->len;
++				SR(q->rxr) = rear;
+ 				__asm__ volatile ("dsb sy" ::: "memory");
+-				if (rear == SR(tq.rxf)) {
+-					MB(TM_INTCR1) = 1U << TM_CH;
+-					if (rear != SR(tq.rxf)) {
+-						MB(TM_INTGR1) = 1U << TM_CH;
++				if (rear == SR(q->rxf)) {
++					MB(TM_INTCR1) = 1U << q->ch;
++					if (rear != SR(q->rxf)) {
++						MB(TM_INTGR1) = 1U << q->ch;
+ 					}
+ 				}
+ 				*r1out = r1;
+ 				return 0;
+ 			}
+-			i = (i + 1) % tq.len;
++			i = (i + 1) % q->len;
+ 		}
+ 		delay(10);
+ 	}
+ 	return -4;
+ }
+ 
++/*
++ * 0187: the S2MPS23 PMIC's GPADC, read through ACPM channel 14 as Samsung's drivers/iio/adc/s2mps23_adc.c does
++ * (acpm_ipc_send_data with cmd[1] = the channel; the reply's cmd[1] & 0xFFFF is the 12-bit reading, 0xFFFF = the
++ * conversion timed out). The p3s device tree puts the battery thermistor on channel 5, the charger's on 4 and the
++ * USB port's on 1 (battery node io-channels, s2mps23-gpadc acpm-ipc-channel = 14). Thread context, one caller at a
++ * time (a second caller gets -2). Returns the reading, or < 0.
++ */
++int sweet_gpadc_read(unsigned chan);
++int
++sweet_gpadc_read(unsigned chan)
++{
++	static volatile UInt32 busy;
++	static int state;       /* 0 not looked up, 1 ok, -1 unusable */
++	int ret = -1;
++	if (chan > 12) {
++		return -1;
++	}
++	if (!OSCompareAndSwap(0, 1, &busy)) {
++		return -2;
++	}
++	if (state == 0) {
++		state = tq_find(&gq) == 0 ? 1 : -1;
++		if (state == 1) {
++			tm_log("chg: gpadc on acpm ch%u, len %u sz %u", gq.ch, gq.len, gq.sz);
++		}
++	}
++	if (state == 1) {
++		uint32_t r1 = 0;
++		if (tq_xfer(&gq, chan, &r1) == 0 && (r1 & 0xFFFFU) != 0xFFFFU) {
++			ret = (int)(r1 & 0xFFFFU);
++		}
++	}
++	__asm__ volatile ("dmb ish" ::: "memory");
++	busy = 0;
++	return ret;
++}
++
+ static int
+ tm_read(unsigned zone)
+ {
+ 	uint32_t r1 = 0;
+-	if (tq_xfer(0x02U | (zone << 16), &r1) != 0 || (int8_t)(r1 >> 8) != 0) {
++	if (tq_xfer(&tq, 0x02U | (zone << 16), &r1) != 0 || (int8_t)(r1 >> 8) != 0) {
+ 		return -1;
+ 	}
+ 	int t = (int)((r1 >> 24) & 0xFFU);
+@@ -166,14 +222,40 @@ sweet_tmu_hottest(void)
+ }
+ 
+ static int tm_ev;
++/*
++ * 0187: thermal steps instead of one cap. Before, any CPU zone at 86 C (G3D 88 C) put every CPU cluster and the GPU
++ * on their lowest clocks until 6 C lower (log 27: four times in 20 s while charging, 13.6-14.2 ms a frame). Now the
++ * hottest CPU zone and the G3D zone each give a step, 1 to 4 at 78/82/86/92 C, left 4 C lower; step s takes the top s
++ * rungs from those clusters' (or the GPU's) ladders in the load governor (sweet_mali.c), and step 4 is the old cap
++ * (lowest rungs). Samsung's own zones (exynos2100 DTS) control at 70 C with power allocators and alert from 95 C;
++ * the Jesvi-iOS S20 port (Exynos 990, redwood_exynos_acpm.c) steps its clusters the same way. Boot-arg sweettsteps=0:
++ * the old cap. The 105 C reset is unchanged.
++ */
++static int tm_steps = 1;
++static const int tm_up[4] = { 78, 82, 86, 92 };
++static int
++tm_step(int cur, int t)
++{
++	int s = cur;
++	if (t < 0) {
++		return cur;
++	}
++	while (s < 4 && t >= tm_up[s]) {
++		s++;
++	}
++	while (s > 0 && t < tm_up[s - 1] - 4) {
++		s--;
++	}
++	return s;
++}
+ 
+ static void
+ tm_thread(__unused void *arg, __unused wait_result_t w)
+ {
+-	int capped = 0, crit = 0, lastdec = 0, fails = 0;
++	int capped = 0, crit = 0, lastdec = 0, fails = 0, cstep = 0, gstep = 0;
+ 	uint32_t ticks = 0;
+ 	for (;;) {
+-		int hot_cpu = 0, hot_gpu = 0, maxc = -1, ok = 0;
++		int hot_cpu = 0, hot_gpu = 0, maxc = -1, ok = 0, maxcpu = -1;
+ 		for (unsigned z = 0; z < 4; z++) {
+ 			int t = tm_read(z);
+ 			tm_temp[z] = t;
+@@ -182,6 +264,9 @@ tm_thread(__unused void *arg, __unused wait_result_t w)
+ 				if (t > maxc) {
+ 					maxc = t;
+ 				}
++				if (z < 3 && t > maxcpu) {
++					maxcpu = t;
++				}
+ 				if (z < 3 && t >= (capped ? 80 : 86)) {
+ 					hot_cpu = 1;
+ 				}
+@@ -200,14 +285,25 @@ tm_thread(__unused void *arg, __unused wait_result_t w)
+ 		} else {
+ 			fails = 0;
+ 			int cap = hot_cpu || hot_gpu, dec = maxc >= 60 ? maxc / 10 : 0;
++			if (tm_steps) {
++				int cs = tm_step(cstep, maxcpu), gs = tm_step(gstep, tm_temp[3]);
++				if (cs != cstep || gs != gstep) {
++					tm_log("dvfs tmu: step cpu %d gpu %d at big %d mid %d little %d g3d %d C", cs, gs, tm_temp[0], tm_temp[1],
++					    tm_temp[2], tm_temp[3]);
++					sweet_thermal_steps(cs, gs);
++					cstep = cs;
++					gstep = gs;
++				}
++				cap = cs >= 4 || gs >= 4;
++			}
+ 			if (cap != capped) {
+ 				tm_log("dvfs tmu: %s at big %d mid %d little %d g3d %d C", cap ? "HOT: clocks held low" : "cooled: clocks released",
+ 				    tm_temp[0], tm_temp[1], tm_temp[2], tm_temp[3]);
+ 				sweet_thermal_src(2, cap);
+ 				capped = cap;
+ 			} else if ((ticks % 60) == 0 || dec > lastdec) {
+-				tm_log("dvfs tmu: big %d mid %d little %d g3d %d C%s", tm_temp[0], tm_temp[1], tm_temp[2], tm_temp[3],
+-				    capped ? " (capped)" : "");
++				tm_log("dvfs tmu: big %d mid %d little %d g3d %d C%s, step cpu %d gpu %d", tm_temp[0], tm_temp[1], tm_temp[2],
++				    tm_temp[3], capped ? " (capped)" : "", cstep, gstep);
+ 			}
+ 			lastdec = dec;
+ 			crit = maxc >= 105 ? crit + 1 : 0;
+@@ -233,12 +329,13 @@ sweet_tmu_start(void)
+ 	}
+ 	started = 1;
+ 	PE_parse_boot_argn("sweettmu", &on, sizeof(on));
++	PE_parse_boot_argn("sweettsteps", &tm_steps, sizeof(tm_steps));
+ 	if (!on || tq_init() != 0) {
+ 		tm_log("dvfs tmu: off");
+ 		return -1;
+ 	}
+ 	uint32_t r1 = 0;
+-	int ir = tq_xfer(0x01U, &r1);   /* TMU_IPC_INIT, as exynos_acpm_tmu.c at probe */
++	int ir = tq_xfer(&tq, 0x01U, &r1);   /* TMU_IPC_INIT, as exynos_acpm_tmu.c at probe */
+ 	int t0 = tm_read(0);
+ 	tm_log("dvfs tmu: ch%u len %u sz %u, init %d (%08x), big %d C", TM_CH, tq.len, tq.sz, ir, r1, t0);
+ 	if (kernel_thread_start(tm_thread, NULL, &th) == KERN_SUCCESS) {

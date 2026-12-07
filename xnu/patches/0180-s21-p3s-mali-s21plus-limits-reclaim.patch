@@ -1,0 +1,207 @@
+S21 Ultra (p3s): the S21+ Mali changes of testing-mesa-port (0111/0112 there, V19-V21), as a patch to the files
+our 0111/0112 create: GPU page-table leaf reclaim on unmap and a logged pool exhaustion, a page walk on job timeout,
+512 BOs and 768 MiB instead of 256 and 512 MiB, and BO create/map/free logs. Their Bluetooth (0142a) and USB
+network (0149) hooks are left out.
+
+diff --git a/bsd/dev/sweet_mali.c b/bsd/dev/sweet_mali.c
+index 6860559..9049ab2 100644
+--- a/bsd/dev/sweet_mali.c
++++ b/bsd/dev/sweet_mali.c
+@@ -231,6 +231,15 @@ pool_alloc(void)
+ 	} else if (mali.pool_next < mali.pool_pages) {
+ 		i = mali.pool_next++;
+ 	} else {
++		/* V19 hit the 512-page scratch window after 128 distinct L3 leaf
++		 * tables; a silent zero became MAP_BO's kIOReturnNoMemory. Log the
++		 * first failure and then every 64th so a boot is still diagnostic. */
++		static uint32_t pool_fail;
++		if ((pool_fail++ & 63U) == 0U) {
++			mali_log("pool exhausted: used=%u of %u free=%u",
++			    (uint32_t)mali.pool_next, (uint32_t)mali.pool_pages,
++			    (uint32_t)pool_nfree);
++		}
+ 		return 0;
+ 	}
+ 	volatile uint32_t *p = (volatile uint32_t *)(mali.pool_va + ((vm_offset_t)i << 12));
+@@ -255,6 +264,19 @@ pa2va(uint64_t pa)
+ 	return (volatile uint32_t *)(mali.pool_va + (vm_offset_t)(pa - mali.pool_pa));
+ }
+ 
++/* A page-table page is 512 LPAE entries, stored as two 32-bit words each. */
++static int
++table_empty(uint64_t table_pa)
++{
++	volatile uint32_t *t = pa2va(table_pa);
++	for (uint32_t i = 0; i < 1024; i++) {
++		if (t[i]) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
+ /* ---- GPU contexts: one 4-level LPAE page table per address space ---- */
+ static int
+ ctx_init(struct mali_ctx *c, int as)
+@@ -300,6 +322,26 @@ ctx_map(struct mali_ctx *c, uint64_t va, uint64_t pa)
+ 	return 0;
+ }
+ 
++/* Diagnostic: walk the AS page tables for a faulting VA and log every level. */
++static void
++ctx_walk_log(struct mali_ctx *c, uint64_t va)
++{
++	static const uint32_t sh[4] = { 39, 30, 21, 12 };
++	uint64_t tbl = c->pgd_pa;
++	for (int l = 0; l < 4; l++) {
++		uint32_t idx = (uint32_t)((va >> sh[l]) & 0x1FF);
++		volatile uint32_t *t = pa2va(tbl);
++		uint64_t e = (uint64_t)t[idx * 2] | ((uint64_t)t[idx * 2 + 1] << 32);
++		mali_log("walk L%d idx %u e %x%08x as %u pgd %x%08x", l, idx,
++		    (uint32_t)(e >> 32), (uint32_t)e, (uint32_t)c->as,
++		    (uint32_t)(c->pgd_pa >> 32), (uint32_t)c->pgd_pa);
++		if (!(e & 1ULL)) {
++			break;
++		}
++		tbl = e & 0x0000FFFFFFFFF000ULL;
++	}
++}
++
+ static void
+ ctx_activate(struct mali_ctx *c)
+ {
+@@ -474,8 +516,10 @@ mali_submit_wait(struct mali_ctx *c, uint32_t slot, uint64_t jc_va, uint32_t tim
+ 	}
+ 	if (!(raw & (done | fail))) {
+ 		uint32_t as = (uint32_t)c->as;
++		uint64_t fault_va = ((uint64_t)rd(R_AS(as, 0x24)) << 32) | rd(R_AS(as, 0x20));
+ 		mali_log("job timeout slot %u js=%x mmu=%x fault=%x addr=%x%08x", slot, rd(R_JS(slot, 0x24)), rd(R_MMU_IRQ_RAW),
+ 		    rd(R_AS(as, 0x1C)), rd(R_AS(as, 0x24)), rd(R_AS(as, 0x20)));
++		ctx_walk_log(c, fault_va);
+ 		wr(R_JS(slot, 0x60), JS_COMMAND_HARD_STOP);
+ 		us(20000);
+ 		wr(R_JOB_IRQ_CLEAR, 0xFFFFFFFFU);
+@@ -1446,22 +1490,35 @@ sweet_mali_ctx_unmap(int id, uint64_t va)
+ 	if (id < 0 || id >= MALI_MAX_CTX || !ctx_used[id]) {
+ 		return;
+ 	}
+-	(void)ctx_map; /* leaf entry is rewritten to 0 by walking the existing tables */
+ 	mali_pt_gen++;
+-	uint64_t t = ctxs[id].pgd_pa;
++	uint64_t tab[4];
+ 	uint32_t idx[3] = { (uint32_t)((va >> 39) & 0x1FF), (uint32_t)((va >> 30) & 0x1FF), (uint32_t)((va >> 21) & 0x1FF) };
++	tab[0] = ctxs[id].pgd_pa;
+ 	for (int l = 0; l < 3; l++) {
+-		volatile uint32_t *tb = pa2va(t);
++		volatile uint32_t *tb = pa2va(tab[l]);
+ 		uint64_t e = (uint64_t)tb[idx[l] * 2] | ((uint64_t)tb[idx[l] * 2 + 1] << 32);
+ 		if (!(e & 1ULL)) {
+ 			return;
+ 		}
+-		t = e & 0x0000FFFFFFFFF000ULL;
++		tab[l + 1] = e & 0x0000FFFFFFFFF000ULL;
+ 	}
+-	volatile uint32_t *leaf = pa2va(t);
++	volatile uint32_t *leaf = pa2va(tab[3]);
+ 	uint32_t li = (uint32_t)((va >> 12) & 0x1FF);
+ 	leaf[li * 2] = 0;
+ 	leaf[li * 2 + 1] = 0;
++
++	/* V19 leaked L3 leaf tables until a 512-page pool held 163 of them and
++	 * MAP_BO began failing. Reclaim a table as soon as its last PTE is gone;
++	 * mali_pt_gen forces the next submit to flush the stale GPU TLB. */
++	for (int l = 2; l >= 0; l--) {
++		if (!table_empty(tab[l + 1])) {
++			break;
++		}
++		pool_free_pa(tab[l + 1]);
++		volatile uint32_t *parent = pa2va(tab[l]);
++		parent[idx[l] * 2] = 0;
++		parent[idx[l] * 2 + 1] = 0;
++	}
+ }
+ 
+ /* activate the context, flush its TLB, run one job chain; 0 = done, else the JS_STATUS code */
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 6381821..ce2a48b 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -28,6 +28,7 @@
+ #include <libkern/libkern.h>
+ #include <kern/thread_call.h>
+ #include <kern/clock.h>
++#include <stdarg.h>
+ 
+ extern "C" {
+ void sweet_mali_boot(void);
+@@ -42,9 +43,9 @@ void sweet_mali_set_asflush(int on);
+ void sweet_mali_log_str(const char *s);
+ }
+ 
+-#define SM_MAX_BO        256
++#define SM_MAX_BO        512              /* V21: 256 filled with live BOs and caused CREATE_BO failures */
+ #define SM_MAX_BO_BYTES  (15ULL << 20)     /* BOs >= 16 MiB stalled the system (2026-11 notes) */
+-#define SM_MAX_TOTAL     (512ULL << 20)    /* wired kernel memory (the kernel sees 2 GiB) */
++#define SM_MAX_TOTAL     (768ULL << 20)    /* V21: 512 MiB was reached by BOs plus imports; keep page-table headroom */
+ 
+ enum {
+ 	kSMGetInfo = 0,
+@@ -170,10 +171,13 @@ static uint64_t smb_last_submit;        /* mach time of the last client job (pre
+ static uint64_t sm_total;               /* bytes of BOs alive */
+ 
+ static void
+-sm_log(const char *fmt, uint64_t a, uint64_t b, uint64_t c)
++sm_log(const char *fmt, ...)
+ {
+ 	char line[160];
+-	snprintf(line, sizeof(line), fmt, a, b, c);
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
+ 	sweet_mali_log_str(line);
+ }
+ 
+@@ -598,6 +602,8 @@ SweetMaliUserClient::freeBo(uint32_t i)
+ 	if (b->md == NULL) {
+ 		return;
+ 	}
++	sm_log("bo free h=%llu va=%llx pages=%llu ctx=%llu", (uint64_t)i + 1,
++	    b->va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
+ 	if (b->mapped) {
+ 		for (uint32_t k = 0; k < b->pages; k++) {
+ 			sweet_mali_ctx_unmap(fCtx, b->va + ((uint64_t)k << 12));
+@@ -827,6 +833,8 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		args->scalarOutput[0] = slot + 1;
+ 		args->scalarOutput[1] = pa;
+ 		args->scalarOutputCount = 2;
++		sm_log("bo create h=%llu size=%llx pages=%llu pa=%llx",
++		    (uint64_t)slot + 1, size, (uint64_t)fBo[slot].pages, pa);
+ 		ret = kIOReturnSuccess;
+ 		break;
+ 	}
+@@ -854,6 +862,15 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			IOByteCount len = 0;
+ 			addr64_t pa = b->md->getPhysicalSegment((IOByteCount)k << 12, &len, kIOMemoryMapperNone);
+ 			if (pa == 0 || sweet_mali_ctx_map(fCtx, va + ((uint64_t)k << 12), pa)) {
++				/* V19: a full GPU page-table pool made this kIOReturnNoMemory,
++				 * but nothing said why. Undo the pages already mapped in this
++				 * call (with the new leaf reclaim) and make the log explicit. */
++				sm_log("bo map failed h=%llu va=%llx pages=%llu mapped=%u ctx=%llu pa=%llx",
++				    (uint64_t)h, va, (uint64_t)b->pages, (unsigned)k,
++				    (uint64_t)(int64_t)fCtx, (uint64_t)pa);
++				for (uint32_t j = 0; j < k; j++) {
++					sweet_mali_ctx_unmap(fCtx, va + ((uint64_t)j << 12));
++				}
+ 				ret = kIOReturnNoMemory;
+ 				break;
+ 			}
+@@ -861,6 +878,8 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		if (ret == kIOReturnSuccess) {
+ 			b->va = va;
+ 			b->mapped = true;
++			sm_log("bo map h=%llu va=%llx pages=%llu ctx=%llu",
++			    h, va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
+ 			/* the bzero at create went through the kernel's cached mapping: write it back once, so a client that maps
+ 			 * the BO write-combined (and so never flushes it) cannot have zero lines evicted over GPU data later */
+ 			sm_flush_md(b->md, b->pages);

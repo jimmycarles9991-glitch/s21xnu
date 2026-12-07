@@ -1,0 +1,46 @@
+S21 Ultra (p3s): log whether each kind of display layer is one physical run. The panel is fed by a GPU copy of every
+frame into the boot framebuffer (gpucomp: ~4.7 ms a job; the copy4 path 10.6 ms), the largest cost left on the way to
+120 Hz. A display controller (DECON/DPP) could scan out a layer that is one physical run without the copy. The first
+time a kind of layer is seen ("fb layer N id ..."), its memory is walked with getPhysicalSegment and a line says how
+many physical runs it has and where the first break is: "fb layer N phys PA: R runs over B of S bytes, first break at
+X (one run)". Only logged; nothing changes in how the panel is fed.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 73ab437..61eb75f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -945,6 +945,34 @@ AppleCLCD::present(const uint8_t *rec)
+ 				    s->width, s->height, s->bytesPerRow, s->bytesPerElement, s->elementWidth, s->elementHeight, s->planeCount,
+ 				    sx, sy, get32(a, 8), get32(a, 12), dx, dy, w, h);
+ 				sweet_mali_log_str(line);
++				/*
++				 * 0192: whether the layer's memory is one physical run. The panel is fed today by a GPU copy of each
++				 * frame into the boot framebuffer (gpucomp: 4.7 ms a job, the copy4 path 10.6 ms); a display controller
++				 * could scan a single run out as it is (no copy), which is what 120 Hz needs. Only logged.
++				 */
++				if (s->memory != NULL) {
++					uint64_t span = (uint64_t)s->bytesPerRow * s->height, at = 0, first = 0, gap = 0, prev_end = 0;
++					uint32_t runs = 0;
++					while (at < span && runs < 4096) {
++						IOByteCount len = 0;
++						addr64_t pa = s->memory->getPhysicalSegment(s->offset + at, &len, kIOMemoryMapperNone);
++						if (pa == 0 || len == 0) {
++							break;
++						}
++						if (runs == 0) {
++							first = pa;
++						} else if (gap == 0 && pa != prev_end) {
++							gap = at;
++						}
++						prev_end = pa + len;
++						runs++;
++						at += len;
++					}
++					snprintf(line, sizeof(line), "fb layer %u phys %llx: %u runs over %llu of %llu bytes, first break at %llu%s",
++					    layer, (unsigned long long)first, runs, (unsigned long long)at, (unsigned long long)span,
++					    (unsigned long long)gap, runs == 1 ? " (one run)" : "");
++					sweet_mali_log_str(line);
++				}
+ 			}
+ 		}
+ 		if (sweet_fb_is_yuv(s)) {

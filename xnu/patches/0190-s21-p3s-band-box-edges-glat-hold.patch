@@ -1,0 +1,274 @@
+S21 Ultra (p3s): the black-band probe looks inside the band itself, requires a bounded box, and EAGL's gl-at lines
+are held in the kernel and frozen at the first band. The user's video of kit 46 (log 30) puts the band at x 73-197,
+y 38-89 of the iOS picture (1125 x 2436 px; the clock's text at x 79-203, y 48-84): 0189's points ran to x 210, past
+the band's right edge, and never matched. Now 102 points inside the band (x 100-180, y 55-80, every 5 px) all dark
+(R, G, B at most 8), with the dark area ending close by on all four sides (along y 67 by x 40 / x 260, along x 140 by
+y 20 / y 130), start an episode: "fb band: black box over the clock at present N, S.mmm s: x a-b, y c-d (iOS px),
+colour C; outside L R T B (l r t b); layers ..". A black background or a black picture reaches the limits and does not
+count. EAGL (libs21eagl) with boot-arg gltrace_place=X0,Y0,X1,Y1 writes one "gl-at:" line per draw that reaches into
+that rectangle (texture, its size, format and origin, program, colour, blend, scissor; 300-400 characters, every
+frame). kSMLog cut user lines at 152 characters and printing them would fill the 128 KiB ring in seconds; with
+boot-arg sweetglat=1 (default) they are held whole (the last 48, up to 399 characters each), frozen by the first band
+and printed at the recovery reboot (keys vol+ vol-, sweetautorec) in pieces of 150 characters ("gl-at+" continues the
+line before): "gl-at kept: the last N of T lines before the band at present P (M came after)". With no band the last 16
+are printed. sweetglat=0 prints them as they come, cut, as before. Host-tested on synthetic panels: light app with
+black text, dark app with white text, an all-black screen, a black picture under a hidden status bar and a black area
+too wide on the right do not start an episode; a black box at x 73-197, y 38-89 (pure black on white, near-black on
+grey) does, with its extent; the ring keeps the last 48 of 60 lines in order and prints them in pieces.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 847ea88..73ab437 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -69,12 +69,46 @@ sweet_fb_px(uint64_t pix, uint32_t rb, uint32_t w, uint32_t h, int32_t offx, int
+ 	*out = *(const volatile uint32_t *)(pix + (uint64_t)y * rb + (uint64_t)x * 4);
+ 	return true;
+ }
++/* 0190: dark = each of R, G, B at most 8 (the band is black; compression or dithering may leave a few levels) */
++static bool
++sweet_fb_dark_px(uint32_t px)
++{
++	return ((px >> 16) & 0xFFu) <= 8 && ((px >> 8) & 0xFFu) <= 8 && (px & 0xFFu) <= 8;
++}
+ static bool
+ sweet_fb_black(uint64_t pix, uint32_t rb, uint32_t w, uint32_t h, int32_t offx, int32_t offy, int32_t lx, int32_t ly)
+ {
+ 	uint32_t px = 0;
+-	return sweet_fb_px(pix, rb, w, h, offx, offy, lx, ly, &px) && (px & 0x00FFFFFFu) == 0;
++	return sweet_fb_px(pix, rb, w, h, offx, offy, lx, ly, &px) && sweet_fb_dark_px(px);
++}
++/*
++ * 0190: walk from (lx, ly) by (dx, dy) while the pixels are dark, at most to the limit; the first pixel that is not
++ * dark gives the edge (true, *edge and *outside set). False if the dark area reaches the limit or the panel's end:
++ * then it is not a box (a black background, a black picture).
++ */
++static bool
++sweet_fb_edge(uint64_t pix, uint32_t rb, uint32_t w, uint32_t h, int32_t offx, int32_t offy, int32_t lx, int32_t ly,
++    int32_t dx, int32_t dy, int32_t limit, int32_t *edge, uint32_t *outside)
++{
++	for (;;) {
++		uint32_t px = 0;
++		int32_t at = dx != 0 ? lx : ly;
++		if ((dx + dy) < 0 ? at < limit : at > limit) {
++			return false;
++		}
++		if (!sweet_fb_px(pix, rb, w, h, offx, offy, lx, ly, &px)) {
++			return false;
++		}
++		if (!sweet_fb_dark_px(px)) {
++			*edge = dx != 0 ? lx - dx : ly - dy;
++			*outside = px & 0x00FFFFFFu;
++			return true;
++		}
++		lx += dx;
++		ly += dy;
++	}
+ }
++extern "C" void sweet_glat_freeze(uint64_t present);   /* SweetMali.cpp: keep EAGL's gl-at lines from before this present */
+ static bool
+ sweet_fb_band_budget(void)
+ {
+@@ -1021,30 +1055,32 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	if (sweet_fb_band == 1 && !fScaled && fPixels != 0 && (gpu_layers + cpu_layers) != 0) {
+ 		/*
+-		 * 0189: the band is a black rectangle over the clock's text only, left until the app is closed (the user, log
+-		 * 29, where 0186's wider strip never matched). Look inside the text's box (logical x 120-210, y 55-85, every 6
+-		 * px: 96 points that the digits' strokes cross when they are drawn); a box all RGB 0 while the row under the
+-		 * status bar is not starts an episode, and the line gives the black rectangle's extent along y 70 and x 165.
++		 * 0190: the user's video of kit 46 (log 30) puts the band at x 73-197, y 38-89 of the iOS picture (1125 x 2436
++		 * px), the clock's text at x 79-203, y 48-84: 0189's points ran to x 210, past the band's right edge, and never
++		 * matched. Now: 102 points inside the band (x 100-180, y 55-80, every 5 px) all dark (R, G and B at most 8),
++		 * and the dark area must end on all four sides close by (along y 67 by x 40 on the left and x 260 on the right,
++		 * along x 140 by y 20 above and y 130 below): a box, not a black background or a black picture. The line gives
++		 * the box, its colour and the colour just outside each edge. The first box also freezes the last gl-at lines
++		 * (EAGL's draws over the clock, with boot-arg gltrace_place) for the end of the log: sweet_glat_freeze().
+ 		 */
+-		uint32_t n = 0, black_n = 0, below = 0, nb = 0, last_below = 0, px = 0;
+-		for (int32_t ly = 55; ly <= 85; ly += 6) {
+-			for (int32_t lx = 120; lx <= 210; lx += 6) {
++		uint32_t n = 0, dark_n = 0, px = 0, centre = 0, out_l = 0, out_r = 0, out_t = 0, out_b = 0;
++		int32_t x0 = 0, x1 = 0, y0 = 0, y1 = 0;
++		for (int32_t ly = 55; ly <= 80; ly += 5) {
++			for (int32_t lx = 100; lx <= 180; lx += 5) {
+ 				if (sweet_fb_px(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, lx, ly, &px)) {
+ 					n++;
+-					black_n += (px & 0x00FFFFFFu) == 0;
++					dark_n += sweet_fb_dark_px(px);
+ 				}
+ 			}
+ 		}
+-		for (int32_t lx = 40; lx <= 300; lx += 20) {
+-			if (sweet_fb_px(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, lx, 230, &px)) {
+-				nb++;
+-				below += (px & 0x00FFFFFFu) == 0;
+-				last_below = px;
+-			}
+-		}
+-		bool band = n >= 80 && black_n == n && nb != 0 && below < nb;
++		bool band = n >= 90 && dark_n == n &&
++		    sweet_fb_edge(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 100, 67, -1, 0, 40, &x0, &out_l) &&
++		    sweet_fb_edge(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 180, 67, 1, 0, 260, &x1, &out_r) &&
++		    sweet_fb_edge(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 140, 55, 0, -1, 20, &y0, &out_t) &&
++		    sweet_fb_edge(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 140, 80, 0, 1, 130, &y1, &out_b);
+ 		if (band) {
+ 			sweet_fb_band_count++;
++			(void)sweet_fb_px(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 140, 67, &centre);
+ 		}
+ 		if (band != sweet_fb_band_on) {
+ 			uint64_t up = 0;
+@@ -1052,27 +1088,15 @@ AppleCLCD::present(const uint8_t *rec)
+ 			sweet_fb_band_on = band;
+ 			if (band) {
+ 				sweet_fb_band_start = sweet_fb_presents;
++				sweet_glat_freeze(sweet_fb_presents);   /* (only the first time does anything) */
+ 			}
+ 			if (sweet_fb_band_budget()) {
+ 				char line[208];
+ 				if (band) {
+-					int32_t x0 = 165, x1 = 165, y0 = 70, y1 = 70;
+-					while (x0 > 0 && sweet_fb_black(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, x0 - 2, 70)) {
+-						x0 -= 2;
+-					}
+-					while (x1 < 1123 && sweet_fb_black(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, x1 + 2, 70)) {
+-						x1 += 2;
+-					}
+-					while (y0 > 0 && sweet_fb_black(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 165, y0 - 2)) {
+-						y0 -= 2;
+-					}
+-					while (y1 < 400 && sweet_fb_black(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 165, y1 + 2)) {
+-						y1 += 2;
+-					}
+-					snprintf(line, sizeof(line), "fb band: black box over the status-bar clock at present %llu, %llu.%03llu s: "
+-					    "x %d-%d, y %d-%d (logical px); under it %u/%u black (%08x); layers gpu %u cpu %u mask %x",
+-					    sweet_fb_presents, up / 1000000000ULL, (up / 1000000ULL) % 1000ULL, x0, x1, y0, y1, below, nb,
+-					    last_below, gpu_layers, cpu_layers, mask);
++					snprintf(line, sizeof(line), "fb band: black box over the clock at present %llu, %llu.%03llu s: x %d-%d, "
++					    "y %d-%d (iOS px), colour %06x; outside %06x %06x %06x %06x (l r t b); layers gpu %u cpu %u",
++					    sweet_fb_presents, up / 1000000000ULL, (up / 1000000ULL) % 1000ULL, x0, x1, y0, y1,
++					    centre & 0x00FFFFFFu, out_l, out_r, out_t, out_b, gpu_layers, cpu_layers);
+ 				} else {
+ 					snprintf(line, sizeof(line), "fb band: gone at present %llu, %llu.%03llu s, after %llu presents "
+ 					    "(%llu band presents since boot)", sweet_fb_presents, up / 1000000000ULL,
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 9a164e6..79d28f1 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -291,6 +291,89 @@ sm_user_drop(const char *s)
+ 	}
+ 	return false;
+ }
++/*
++ * 0190: EAGL's boot-arg gltrace_place=X0,Y0,X1,Y1 makes one line per draw that reaches into that rectangle ("gl-at:
++ * frame F draw D into FB (texture T): ... program P; textures [unit] T (W x H, format, where from); colour; blend;
++ * scissor"), 300-400 characters, every frame. Printed as they come they would fill the pmsg ring in seconds and
++ * kSMLog cut them at 152 characters, losing the textures and the blend. Here (boot-arg sweetglat=1, the default)
++ * they are not printed: the last SM_GLAT_N are held whole (up to 399 characters). The first black band over the clock
++ * (SweetFramebuffer.cpp, 0190) freezes them, so they are the draws of the frames that put the band on the panel; the
++ * recovery reboot (keys vol+ vol-, sweetautorec) prints them, in pieces of 150 characters ("gl-at+" goes on the line
++ * before). With no band, the last 16 are printed. sweetglat=0 prints them as they come, cut, as before.
++ */
++#define SM_GLAT_N 48
++#define SM_GLAT_LEN 400
++static int sm_glat = 1;
++static char sm_glat_line[SM_GLAT_N][SM_GLAT_LEN];
++static uint32_t sm_glat_next;                   /* total lines held so far (the next slot is sm_glat_next % SM_GLAT_N) */
++static uint64_t sm_glat_after;                  /* lines that came after the freeze */
++static volatile uint32_t sm_glat_frozen;
++static uint64_t sm_glat_frozen_present;
++/* with sm_lock held (kSMLog) */
++static void
++sm_glat_put(const char *s, size_t n)
++{
++	if (sm_glat_frozen) {
++		sm_glat_after++;
++		return;
++	}
++	char *to = sm_glat_line[sm_glat_next % SM_GLAT_N];
++	if (n > SM_GLAT_LEN - 1) {
++		n = SM_GLAT_LEN - 1;
++	}
++	memcpy(to, s, n);
++	while (n > 0 && (to[n - 1] == '\n' || to[n - 1] == '\r' || to[n - 1] == 0)) {
++		n--;
++	}
++	to[n] = 0;
++	sm_glat_next++;
++}
++extern "C" void sweet_glat_freeze(uint64_t present);
++void
++sweet_glat_freeze(uint64_t present)
++{
++	if (sm_glat_frozen || sm_glat_next == 0) {
++		return;
++	}
++	sm_glat_frozen_present = present;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	sm_glat_frozen = 1;
++}
++/* at the recovery reboot, before the kept lines */
++static void
++sm_glat_dump(void)
++{
++	char ln[176];
++	uint32_t total = sm_glat_next, keep = sm_glat_frozen ? SM_GLAT_N : 16;
++	if (total == 0) {
++		return;
++	}
++	if (keep > total) {
++		keep = total;
++	}
++	if (keep > SM_GLAT_N) {
++		keep = SM_GLAT_N;
++	}
++	if (sm_glat_frozen) {
++		snprintf(ln, sizeof(ln), "gl-at kept: the last %u of %u lines before the band at present %llu (%llu came after)",
++		    keep, total, sm_glat_frozen_present, sm_glat_after);
++	} else {
++		snprintf(ln, sizeof(ln), "gl-at kept: no band seen; the last %u of %u lines", keep, total);
++	}
++	sweet_mali_log_str(ln);
++	for (uint32_t k = total - keep; k < total; k++) {
++		const char *s = sm_glat_line[k % SM_GLAT_N];
++		size_t len = strlen(s), at = 0;
++		bool first = true;
++		while (at < len) {
++			size_t piece = len - at > 150 ? 150 : len - at;
++			snprintf(ln, sizeof(ln), "%s%.*s", first ? "" : "gl-at+ ", (int)piece, s + at);
++			sweet_mali_log_str(ln);
++			at += piece;
++			first = false;
++		}
++	}
++}
+ static uint64_t sm_bo_created, sm_bo_created_pages, sm_bo_mapped, sm_bo_freed, sm_bo_freed_pages;
+ static bool
+ sm_long_budget(void)
+@@ -512,6 +595,7 @@ sm_reboot_recovery(const char *why)
+ 	char line[96];
+ 	snprintf(line, sizeof(line), "reboot to recovery (%s)", why);
+ 	sweet_mali_log_str(line);
++	sm_glat_dump();         /* 0190 */
+ 	/* replay the kept lines (all processes) last, so the pmsg ring ends with them */
+ 	sweet_mali_keep_dump();
+ 	if (sm_keep_len) {
+@@ -753,6 +837,7 @@ SweetMali::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetmalilock", &sm_vm_unlocked, sizeof(sm_vm_unlocked));
+ 	PE_parse_boot_argn("sweetbolog", &sm_bolog, sizeof(sm_bolog));
+ 	PE_parse_boot_argn("sweetuserlog", &sm_userlog, sizeof(sm_userlog));
++	PE_parse_boot_argn("sweetglat", &sm_glat, sizeof(sm_glat));
+ 	{
+ 		int metal = 0;
+ 		if (PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal)) && metal != 0) {
+@@ -1518,6 +1603,11 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			ret = kIOReturnBadArgument;
+ 			break;
+ 		}
++		if (sm_glat && args->structureInputSize >= 6 && !strncmp((const char *)args->structureInput, "gl-at:", 6)) {
++			sm_glat_put((const char *)args->structureInput, args->structureInputSize);      /* 0190 */
++			ret = kIOReturnSuccess;
++			break;
++		}
+ 		size_t n = args->structureInputSize < sizeof(buf) - 8 ? args->structureInputSize : sizeof(buf) - 8;
+ 		memcpy(buf, "user: ", 6);
+ 		memcpy(buf + 6, args->structureInput, n);

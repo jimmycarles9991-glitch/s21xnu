@@ -1,0 +1,49 @@
+S21 Ultra (p3s): repeated Wi-Fi trace lines are thinned. Log 50: after the first 150 lines, wifid's polls ("gets 103
+(CURRENT_NETWORK) ... error 6", "sets 383 (?) ... REFUSED", HW_SUPPORTED_CHANNELS), about 5 lines a second, filled a
+third of the 128 KiB ring. Now a text already seen among the 16 most recent distinct ones is logged again only every 64th
+time, with "(xN)"; new texts and the first 150 lines are unchanged.
+
+diff --git a/bsd/dev/sweet_wifi.c b/bsd/dev/sweet_wifi.c
+index 5535558..d842ab7 100644
+--- a/bsd/dev/sweet_wifi.c
++++ b/bsd/dev/sweet_wifi.c
+@@ -324,9 +324,38 @@ sweet_wifi_printf(const char *fmt, ...)
+ 
+ 			wp_buf[wp_len] = 0;
+ 			sw_uptime(&sec, &tenth);
+-			snprintf(line, sizeof(line), "%s %u.%u %s", wp_lines < 150 ? "wifi:" : "wnet:", sec, tenth, wp_buf);
+ 			wp_lines++;
+ 			wp_len = 0;
++			/*
++			 * 0199: after the first 150, a line already said is said again only every 64th time (log 50: wifid's
++			 * CURRENT_NETWORK and "sets 383" polls, ~5 lines a second, were a third of the 128 KiB ring). The 16
++			 * most recent distinct texts are remembered with their counts.
++			 */
++			if (wp_lines > 150) {
++				static struct { uint32_t hash, seen; } wp_recent[16];
++				static unsigned wp_next;
++				uint32_t h = 2166136261u;
++				unsigned k;
++				for (const char *q = wp_buf; *q; q++) {
++					h = (h ^ (uint8_t)*q) * 16777619u;
++				}
++				for (k = 0; k < 16 && wp_recent[k].hash != h; k++) {
++				}
++				if (k == 16) {
++					k = wp_next++ % 16;
++					wp_recent[k].hash = h;
++					wp_recent[k].seen = 0;
++				}
++				if (++wp_recent[k].seen > 1 && wp_recent[k].seen % 64 != 0) {
++					continue;
++				}
++				if (wp_recent[k].seen > 1) {
++					snprintf(line, sizeof(line), "wnet: %u.%u %s (x%u)", sec, tenth, wp_buf, wp_recent[k].seen);
++					sweet_mali_log_str(line);
++					continue;
++				}
++			}
++			snprintf(line, sizeof(line), "%s %u.%u %s", wp_lines <= 150 ? "wifi:" : "wnet:", sec, tenth, wp_buf);
+ 			sweet_mali_log_str(line);
+ 		}
+ 	}

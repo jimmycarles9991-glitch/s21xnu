@@ -1,0 +1,23 @@
+S21 Ultra (p3s): touch for 0206. sweet_touch.c takes the scaled picture's height and top from SweetMali.cpp
+(sweet_dpu_dh/sweet_dpu_dy: 3118/41 with sweetdpuscale=1, 3200/0 with =2) instead of 0205's fixed 3118/41.
+
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -427,6 +427,7 @@
+  * point it drew under the finger.
+  */
+ extern int sweet_dpu_scaled;
++extern int sweet_dpu_dh, sweet_dpu_dy;   /* 0207: 3118/41, or 3200/0 with sweetdpuscale=2 */
+ 
+ static inline void
+ ts_panel_map(uint32_t rx, uint32_t ry, uint32_t flip, uint32_t pw, uint32_t ph, uint32_t vw, uint32_t vh,
+@@ -438,7 +439,7 @@
+         if (x > (int)vw - 1) { x = (int)vw - 1; }
+         if (y > (int)vh - 1) { y = (int)vh - 1; }
+         if (sweet_dpu_scaled) {
+-                int lx = (int)((int64_t)x * 1125 / 1440), ly = (int)((int64_t)(y - 41) * 2436 / 3118);
++                int lx = (int)((int64_t)x * 1125 / 1440), ly = (int)((int64_t)(y - sweet_dpu_dy) * 2436 / sweet_dpu_dh);
+                 if (ly < 0) { ly = 0; }
+                 if (ly > 2435) { ly = 2435; }
+                 x = 157 + lx;

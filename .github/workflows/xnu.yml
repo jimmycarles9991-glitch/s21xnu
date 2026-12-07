@@ -16,7 +16,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main]
+    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66, codex/ci-kit67, codex/ci-kit77, codex/ci-kit84, codex/ci-kit85, codex/ci-kit86]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -41,6 +41,22 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      - name: Battery 0211 host regression tests
+        run: python3 tools/test_battery_0211.py
+      - name: Kit 65 host regression tests
+        run: python3 tools/test_kit65.py
+
+      - name: ALS host regression tests
+        if: github.ref_name == 'codex/ci-kit66'
+        run: python3 tools/test_als_0212.py
+
+      - name: Poster Metal registry regression
+        run: python3 tools/test_poster_0215.py
+
+      - name: Wallpaper thumbnail sample regression
+        if: github.ref_name == 'codex/ci-kit85'
+        run: python3 tools/test_poster_0217.py
 
       - name: Fetch build script
         run: |
@@ -95,6 +111,36 @@ jobs:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: bash build.sh
 
+      - name: Verify battery 0211 and Metal 0210 patches applied
+        run: |
+          grep -q 'mx_low_guard' dxb/xnu/bsd/dev/sweet_max77705.c
+          grep -q 's21_time_remaining' dxb/xnu/iokit/Kernel/arm/S21Battery.cpp
+          grep -q 'per process, 0210' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
+
+      - name: Verify Kit 77 extended GPU pool
+        if: github.ref_name == 'codex/ci-kit77' || github.ref_name == 'codex/ci-kit84' || github.ref_name == 'codex/ci-kit85'
+        run: |
+          grep -F 's21-mali-pool' dxb/xnu/bsd/dev/sweet_mali.c
+          LC_ALL=C grep -aqF 'S21POOL77: reserved' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+
+      - name: Verify the scoped PosterBoard preview candidate
+        if: github.ref_name == 'codex/ci-kit84' || github.ref_name == 'codex/ci-kit85'
+        run: |
+          grep -F 's21previewmetal' dxb/xnu/iokit/Kernel/IOUserClient.cpp
+          LC_ALL=C grep -aqF 's21previewmetal' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+
+      - name: Verify the wallpaper thumbnail sampler
+        if: github.ref_name == 'codex/ci-kit85'
+        run: |
+          grep -F 'sc_thumb_sample' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
+          LC_ALL=C grep -aqF 'S21POSTER: THUMB85' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+
+      - name: Verify the thumbnail source digest (THUMB86)
+        if: github.ref_name == 'codex/ci-kit86'
+        run: |
+          grep -F 'S21POSTER: THUMB86' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
+          LC_ALL=C grep -aqF 'S21POSTER: THUMB86' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+
       - name: Verify early panic frame hook
         run: |
           grep -q 'sweet_early_trace_frame' dxb/xnu/osfmk/arm64/sleh.c
@@ -144,7 +190,8 @@ jobs:
           mkdir -p out
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
           ls -la out
-          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+          (cd out && find . -maxdepth 1 -type f -name 'kernel.*' -exec shasum -a 256 {} + > SHA256SUMS) || true
+          cat out/SHA256SUMS || true   # kernel hash in the log: S21-baremetal's second-boot kit identifies the build by it
 
       - uses: actions/upload-artifact@v4
         if: always()
