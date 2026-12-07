@@ -6701,8 +6701,8 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 /* A bounded readback before the IOSurface write-back. Coordinates are at
  * the center of each quadrant, even when the draw uses a custom viewport. */
 /* Capture positions only for the first starfield draw already selected by
- * the bounded pass trace. Descriptor-less binding layout is logged without
- * interpreting arbitrary uniform data as vertex positions. */
+ * the bounded pass trace. Small descriptor-less bindings are shown as raw
+ * words without classifying them as a position attribute. */
 - (void)logAegirVertices:(RedwoodMetalWork *)work
 {
 	NSData *vd = objc_getAssociatedObject(work->render, &rw_vertex_shape_key);
@@ -6721,6 +6721,18 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	    vs->format[0] > MTLVertexFormatFloat4 || vs->buffer[0] >= 8 ||
 	    vs->buffer[0] >= work->vertexBufferCount || vs->step[vs->buffer[0]] != MTLVertexStepFunctionPerVertex) {
 		m2m_log('W', "TRACE", "S21VERT80 position attribute 0 unavailable\n");
+		for (unsigned b = 0; b < work->vertexBufferCount && b < 4; b++) {
+			id<MTLBuffer> buffer = work->vertexBuffers[b];
+			const uint8_t *bytes = [buffer contents];
+			size_t len = [buffer length], off = work->vertexBufferOffsets[b];
+			if (!bytes || off > len || len - off > 128) continue;
+			for (unsigned word = 0; word < 16 && (word + 4) * sizeof(uint32_t) <= len - off; word += 4) {
+				uint32_t data[4];
+				memcpy(data, bytes + off + word * sizeof(uint32_t), sizeof(data));
+				m2m_log('W', "TRACE", "S21VERT80 raw b=%u word=%u %08x %08x %08x %08x\n",
+				    b, word, data[0], data[1], data[2], data[3]);
+			}
+		}
 		return;
 	}
 	unsigned b = vs->buffer[0];
