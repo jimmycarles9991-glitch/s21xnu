@@ -4465,7 +4465,27 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 			force_copy = YES;
 		}
 	}
-	if (texture == NULL && took.surface != 0 && (took.rowBytes % 64 != 0 || force_copy) &&
+	/* S21DRAW86: an IOSurface that IOSurfaceGetID answers 0 for (never made shareable).
+	 * Serve it straight from the IOSurface ref through the seed-refreshed copy path
+	 * instead of returning nil to CoreAnimation. */
+	BOOL no_id_copy = NO;
+	if (texture == NULL && took.surface == 0 && s != NULL && rwd_surface_id(s) == 0) {
+		static size_t (*row2)(void *), (*w2)(void *), (*h2)(void *);
+		if (row2 == NULL) {
+			*(void **)&row2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+			*(void **)&w2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+			*(void **)&h2 = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+		}
+		if (row2 && w2 && h2 && w2(s) >= shape.width && h2(s) >= shape.height) {
+			took.width = (unsigned)w2(s);
+			took.height = (unsigned)h2(s);
+			took.rowBytes = (unsigned)row2(s);
+			force_copy = YES;
+			no_id_copy = YES;
+		}
+	}
+	if (texture == NULL && (took.surface != 0 || no_id_copy) &&
+	    (took.rowBytes % 64 != 0 || force_copy) &&
 	    mesa.texture_create != NULL && mesa.texture_write != NULL) {
 		char why2[256];
 		BOOL linear = prefer_copy && force_copy && mesa.texture_create_linear != NULL;
@@ -4488,6 +4508,11 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		}
 		RW_AGAIN('W', "SURF", "surface %u is %ux%u at %u bytes a row; using a copy refreshed on seed changes\n",
 		    took.surface, took.width, took.height, took.rowBytes);
+		if (no_id_copy) {
+			RW_AGAIN('W', "SURF", "S21DRAW86 surface with no ID (%ux%u at %u bytes a row) "
+			    "served as a seed-refreshed copy\n",
+			    took.width, took.height, took.rowBytes);
+		}
 		RedwoodMetalTexture *copy = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
 										texture:own
 										  shape:&shape];

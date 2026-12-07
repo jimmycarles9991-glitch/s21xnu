@@ -69,6 +69,7 @@
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "redwood_drawable.h"
@@ -677,6 +678,30 @@ rwd_texture_for_surface(void *library, struct rwa_device *mesa_device, void *ios
 		return NULL;
 	}
 	id = rwd_surface_id(iosurface);
+	if (id == 0 && getprogname() != NULL && strncmp(getprogname(), "AegirPoster", 11) == 0) {
+		static unsigned long (*use_count)(void *);
+		static size_t (*get_width)(void *), (*get_height)(void *), (*get_row)(void *);
+		if (use_count == NULL) {
+			*(void **)&use_count = dlsym(RTLD_DEFAULT, "IOSurfaceIncrementUseCount");
+			*(void **)&get_width = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+			*(void **)&get_height = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+			*(void **)&get_row = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+		}
+		if (use_count != NULL) {
+			unsigned w = get_width ? (unsigned)get_width(iosurface) : 0;
+			unsigned h = get_height ? (unsigned)get_height(iosurface) : 0;
+			unsigned row = get_row ? (unsigned)get_row(iosurface) : 0;
+			use_count(iosurface);
+			id = rwd_surface_id(iosurface);
+			if (id != 0) {
+				m2m_log('I', "SURF", "S21SHR86 drawable %ux%u row %u: use count incremented, kernel ID %u\n",
+				    w, h, row, id);
+			} else {
+				m2m_log('W', "SURF", "S21SHR86 drawable %ux%u row %u: use count incremented, still no ID\n",
+				    w, h, row);
+			}
+		}
+	}
 	if (id == 0) {
 		rwd_say(why, why_size, "that surface has no ID, so there is nothing for the "
 		    "kernel to look up (a surface is given one when it is made shareable)");

@@ -1,16 +1,15 @@
 name: kit86-userland
 
-# Kit 86 rebuilds the device's userland stack from the exact sources it already runs
-# (mesa libs from p3s-next 7396073, metal stack from p3s-metal 86f5677), so the only
-# behaviour that moves is the two probes: the shareable drawable fix in RedwoodMetal
-# (S21SHR86, kit86-src/redwooddrawable.m) and the function-40 census in libs21eagl
-# (kit86-src/eagl.c). Nothing else in either tree is touched.
+# Kit 86 rebuilds the userland stack from the current Kit 83/85+86 tree (no legacy checkout
+# overrides), adding the function-40 census in libs21eagl and S21SHR86 + S21DRAW86 in
+# RedwoodMetal while keeping Kits 64-83 intact.
 
 on:
   push:
     branches: [codex/ci-kit86]
     paths:
-      - kit86-src/**
+      - tools/linux-mesa-ios/**
+      - metal/redwood/**
       - .github/workflows/kit86-userland.yml
   workflow_dispatch:
 
@@ -19,20 +18,17 @@ permissions:
 
 jobs:
   mesa:
-    name: mesa libs at p3s-next 7396073 + the function-40 census
+    name: mesa libs (Kit 83/85 tree + function-40 census)
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Pin the sources the device runs and add the census
+      - name: Verify Kit 64/78/86 markers in eagl.c
         run: |
           set -euo pipefail
-          git checkout 7396073a6000 -- tools/linux-mesa-ios
-          cp kit86-src/eagl.c tools/linux-mesa-ios/eagl/src/eagl.c
           grep -F 'S21_SB3_SHADOW_BLUR' tools/linux-mesa-ios/eagl/src/eagl.c
-          git diff --stat | tail -3
+          grep -F 'S21GRID78' tools/linux-mesa-ios/eagl/src/eagl.c
+          grep -F 'first_byte_mask' tools/linux-mesa-ios/eagl/src/eagl.c
       - name: Build tools
         run: |
           set -euo pipefail
@@ -51,6 +47,7 @@ jobs:
           cd out/mesa
           file ./*.dylib s21-gpu-test | grep -v "Mach-O 64-bit .* arm64" && { echo "::error::not all arm64 Mach-O"; exit 1; } || true
           strings libs21eagl.dylib | grep -F 'census: function'
+          strings libs21eagl.dylib | grep -F 'S21GRID78'
           find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -59,20 +56,17 @@ jobs:
           if-no-files-found: error
 
   metal:
-    name: metal stack at p3s-metal 86f5677 + the shareable drawable fix
+    name: metal stack (Kit 83/85 tree + S21SHR86 + S21DRAW86)
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Pin the sources the device runs and add the fix
+      - name: Verify Kit 69-86 markers in metal/redwood
         run: |
           set -euo pipefail
-          git checkout 86f567717162 -- metal tools/linux-mesa-ios
-          cp kit86-src/redwooddrawable.m metal/redwood/redwooddrawable.m
           grep -F 'S21SHR86' metal/redwood/redwooddrawable.m
-          git diff --stat | tail -3
+          grep -F 'S21DRAW86' metal/redwood/redwoodmetal.m
+          grep -F 'S21RWM69' metal/redwood/m2m.h metal/redwood/redwoodmetal.m
       - name: Build tools
         run: |
           set -euo pipefail
@@ -90,7 +84,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(xcrun lipo out/metal/RedwoodMetal.bundle/RedwoodMetal -archs)" = arm64
-          strings out/metal/RedwoodMetal.bundle/RedwoodMetal | grep -F 'S21SHR86'
+          for m in S21SHR86 S21DRAW86 S21SURF72 S21COPY74 S21LINEAR76 S21GRID78 S21COVER82; do
+            strings out/metal/RedwoodMetal.bundle/RedwoodMetal | grep -F "$m"
+          done
           # the build signs the binary on its own, outside any bundle (no _CodeSignature
           # to carry): the strict verify asks for a copy outside the bundle directory
           cp out/metal/RedwoodMetal.bundle/RedwoodMetal "$RUNNER_TEMP/rwm-verify"

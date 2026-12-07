@@ -3648,6 +3648,11 @@ static const char *const census_kinds[CENSUS_KINDS] = {
 	"made into a level of ours, half the size of the one before (a blur whose radius varies)",
 	"drawn with our program that reads the levels by the mask (a blur whose radius varies)",
 };
+/* Kit 86: CoreAnimation's function 40 ("sb3", ca_hooks.c's FUNCTION_SHADOW_BLUR) has no
+ * shader and is not drawn; its first draw says what it was about to draw even with the
+ * census off: the framebuffer, the textures in place and the viewport. */
+#define S21_SB3_SHADOW_BLUR 40
+
 static int census_on;
 static struct census {
 	unsigned draws[CENSUS_KINDS], lately[CENSUS_KINDS];
@@ -3711,7 +3716,7 @@ census_draw(struct eagl *e, unsigned function, unsigned kind)
 		eagl_trace("    no program: CoreAnimation's function %u (\"%s\"): %s\n", function, census_name(function),
 		    kind < CENSUS_KINDS ? census_kinds[kind] : "?");
 	}
-	if (!census_on || function >= 90) {
+	if (function >= 90 || (!census_on && function != S21_SB3_SHADOW_BLUR)) {
 		return;
 	}
 	census[function].draws[kind]++;
