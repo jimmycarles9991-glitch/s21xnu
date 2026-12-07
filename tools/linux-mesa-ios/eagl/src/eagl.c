@@ -90,6 +90,7 @@
 #include <unistd.h>
 
 #include "hakios.gl.h"
+#include "../../s21_surface_probe.h"
 #include "s21_iokit.h"                  /* (S21) mirror say() into the UDP console log */
 
 /* ---- OpenGL ES: the types, the few names used here, the library's functions --------------------- */
@@ -1196,6 +1197,45 @@ glyph_source_channels(const uint8_t *base, size_t row, unsigned counts[4])
 	}
 }
 
+static unsigned s21_grid_reads;
+
+static bool
+s21_grid_candidate(IOSurfaceRef surface)
+{
+	return __atomic_load_n(&s21_grid_reads, __ATOMIC_RELAXED) < 24 &&
+	    strcmp(getprogname(), "backboardd") == 0 &&
+	    IOSurfaceGetPixelFormat(surface) == UINT32_C(0x42475241) && /* BGRA */
+	    IOSurfaceGetPlaneCount(surface) == 0 && IOSurfaceGetBytesPerElement(surface) == 4 &&
+	    IOSurfaceGetWidth(surface) >= 1000 && IOSurfaceGetHeight(surface) >= 2000;
+}
+
+static void
+s21_grid_read_locked(struct image *image, const char *stage)
+{
+	IOSurfaceRef surface = image->surface;
+	size_t width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface);
+	size_t row = IOSurfaceGetBytesPerRow(surface);
+	struct s21_surface_grid grid;
+
+	if (__atomic_fetch_add(&s21_grid_reads, 1, __ATOMIC_RELAXED) >= 24 ||
+	    !s21_surface_sample(IOSurfaceGetBaseAddress(surface), IOSurfaceGetAllocSize(surface), row,
+	    width, height, &grid))
+		return;
+	say("S21GRID78 %s id=%u seed=%u %zux%zu/%zu rgb=%016llx a=%016llx h=%016llx inv=%u\n",
+	    stage, IOSurfaceGetID(surface), IOSurfaceGetSeed(surface), width, height, row,
+	    (unsigned long long)grid.rgb, (unsigned long long)grid.alpha, (unsigned long long)grid.digest,
+	    (unsigned)image->invert);
+}
+
+static void
+s21_grid_read_shared(struct image *image)
+{
+	if (s21_grid_candidate(image->surface) && IOSurfaceLock(image->surface, kIOSurfaceLockReadOnly, NULL) == 0) {
+		s21_grid_read_locked(image, "S");
+		IOSurfaceUnlock(image->surface, kIOSurfaceLockReadOnly, NULL);
+	}
+}
+
 static void
 surface_to_texture(struct eagl *e, struct image *image)
 {
@@ -1261,6 +1301,8 @@ surface_to_texture(struct eagl *e, struct image *image)
 		return;
 	}
 	base = planar ? IOSurfaceGetBaseAddressOfPlane(surface, image->plane) : IOSurfaceGetBaseAddress(surface);
+	if (!image->target && s21_grid_candidate(surface))
+		s21_grid_read_locked(image, "C");
 	/* attachImage can mark a sampled glyph as a target; include both kinds. */
 	bool trace_upload = trace_area && !planar && base != NULL &&
 	    image->width == GLYPH_SIZE && image->height == GLYPH_SIZE && row >= GLYPH_SIZE * 4 &&
@@ -2290,6 +2332,8 @@ shared_picture_fresh(struct eagl *e, struct image *image)
 		return;
 	}
 	hakios_gl_surface_written(e->gl, IOSurfaceGetID(image->surface));
+	if (seed != image->seed && (seed <= 3 || image->seed == 0 || seed % 60 == 0))
+		s21_grid_read_shared(image);
 	if (shared_cleans++ < 20) {
 		say("hakios-gl: texture %u is surface %u's memory, drawn into elsewhere (seed %u, was %u): its caches cleaned for "
 		    "the GPU\n", image->texture, IOSurfaceGetID(image->surface), seed, image->seed);
@@ -6228,6 +6272,8 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
 	}
+	if (image->shared)
+		s21_grid_read_shared(image);
 	name_note(e, (GLuint)texture, 'F', IOSurfaceGetID(surface) | (image->shared ? 0x80000000u : 0));
 	e->attaching += now_us() - began;
 	eagl_leave(e, 0x970);

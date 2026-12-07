@@ -1,5 +1,9 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Kit78 candidate (2026-12-07)
+- User confirmed discoloration covers about one quarter of the screen and the staged boot SHA is exactly Kit77. Log83 lacks the early pool marker; do not infer its size from the 1,024 BO/import slots.
+- Compare matching IOSurface ID, dimensions, pitch and seed on Aegir copy-back and EAGL import. S21GRID78 logs 8x8 RGB and alpha masks plus a fingerprint of 64 raw BGRA pixels. Consumer samples distinguish shared (S) and CPU-uploaded (C) surfaces. CPU samples do not prove GPU sampling or scanout. Keep Kit77 boot and Kit76 AIR.
+
 ## Kit77 device result / log83 (2026-12-06)
 - Photos show Astronomy gallery cards with date/time over black, both Current cards empty, and mostly dark SpringBoard wallpaper with a solid reddish rectangular region. Other gallery cards render. Do not identify the rectangle as Earth or infer a viewport cause from the photo.
 - Log83 reaches 4,500 framebuffer compositions with zero failures or late flips and 1,304/1,304 successful BO maps. The 512-page exhaustion and BO-map failures seen in log82 are absent in the retained capture. The early S21POOL77 marker and page count are missing from the rotated pmsg, which starts mid-line. The running pool size is therefore not directly proven by this capture. Check staged XNU SHA-256 against f00b5e8c98536b57fadd674d33f298b330cec13d223487a9f9afe86edb39978b before drawing conclusions about the hardware boot.

@@ -105,6 +105,9 @@
 #include "redwood_drawable.h"
 #include "m2m.h"
 #include "../s21poster_sdr.h"
+#ifdef S21
+#include "../../tools/linux-mesa-ios/s21_surface_probe.h"
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5162,6 +5165,9 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	static int (*lock)(void *, uint32_t, uint32_t *), (*unlock)(void *, uint32_t, uint32_t *);
 	static void *(*base_of)(void *), *(*base_of_plane)(void *, size_t);
 	static size_t (*row_of)(void *), (*row_of_plane)(void *, size_t), (*plane_count)(void *);
+#ifdef S21
+	static size_t (*size_of)(void *);
+#endif
 	static int looked;
 	char why[256];
 
@@ -5174,6 +5180,9 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		*(void **)&plane_count = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
 		*(void **)&base_of_plane = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
 		*(void **)&row_of_plane = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+#ifdef S21
+		*(void **)&size_of = dlsym(RTLD_DEFAULT, "IOSurfaceGetAllocSize");
+#endif
 		looked = 1;
 	}
 	if (!_copied || _iosurface == NULL || _texture == NULL || lock == NULL || unlock == NULL ||
@@ -5220,10 +5229,30 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		}
 	}
 #endif
+#ifdef S21
+	static unsigned grids;
+	struct s21_surface_grid grid;
+	BOOL sampled_grid = read_ok && !planar && size_of != NULL &&
+	    (before_seed <= 3 || before_seed % 60 == 0) &&
+	    s21_poster_sdr_process(getprogname()) &&
+	    (_shape.pixel_format == MTLPixelFormatBGRA8Unorm ||
+	     _shape.pixel_format == MTLPixelFormatBGRA8Unorm_sRGB) &&
+	    __atomic_load_n(&grids, __ATOMIC_RELAXED) < 12 &&
+	    __atomic_fetch_add(&grids, 1, __ATOMIC_RELAXED) < 12 &&
+	    s21_surface_sample(base, size_of(_iosurface), row, _shape.width, _shape.height, &grid);
+#endif
 	int unlock_status = unlock(_iosurface, 0, NULL);
 	if (read_ok && unlock_status == 0 && get_seed != NULL) {
 		_copySeed = get_seed(_iosurface);
 	}
+#ifdef S21
+	if (sampled_grid && unlock_status == 0) {
+		uint32_t (*id_of)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+		m2m_log('W', "SURF", "S21GRID78 W id=%u seed=%u %ux%u/%zu rgb=%016llx a=%016llx h=%016llx\n",
+		    id_of ? id_of(_iosurface) : 0, _copySeed, _shape.width, _shape.height, row,
+		    (unsigned long long)grid.rgb, (unsigned long long)grid.alpha, (unsigned long long)grid.digest);
+	}
+#endif
 	if (sample) {
 		uint32_t (*id_of)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
 		m2m_log('W', "SURF", "S21COPY74 id=%u rgb=%u/25 a=%u/25 seed=%u>%u unlock=%d\n",
