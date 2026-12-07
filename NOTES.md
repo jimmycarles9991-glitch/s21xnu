@@ -1038,3 +1038,35 @@ Kit64 confirmed logo and telephone glyph on device; 14,700 framebuffer flips wit
 **Kit68/log73:** 8100 compositor jobs all successful. Aegir confirmed all 3 hooks, requested XR 555 -> SDR 81 and obtained 18 non-nil drawables. No extended range exception; 3 nil-array aborts remained and one SIGTERM (do not equate SIGTERM with render failure). PosterBoard nil dictionary remains. No Aegir Mali submit trace appears but the log's shared 64-event budget is used by client opens and drawable availability does not prove draw output. Kit69 brings scoped XR -> SDR conversion to copied render pipeline descriptors and newly allocated render targets, never reinterprets imported IOSurface/buffer bits. Direct driver trace through SweetMali for Aegir, bounded, and logs real failure reasons. CoreImage guard stays intact and adds scoped nil dictionary/array stack trace for Aegir and PosterBoard (if the existing kernel injects it there), forwarding originals without changing exception semantics. Kernel and rest of stack unchanged; local pure policy test passed; CI pending.
 
 - Kit69 CI run 47655283900 completed success (job 146100207803, exact commit 73cc3f044c351f1ec34a0a00242defa5b9a78427); real macOS Metal descriptor copy test passed along with C policy and signed arm64 rebuild. Artifact 15990142734 SHA e613583176eb588153dfa6e3b732d4ca9a2aa7c0cb9980d0afa36c90b94ed7e9 verified, libs21ci e92624f40b8db465fb809405da371df104823263995168f0d1862f391eddc2b1 and RedwoodMetal 30bb98a085774b38ddb822e667a58fe46c674cc4947b9bf283b28aeb185a991f match manifest, Info.plist unchanged. Kit69 ZIP d76936f27591153df988cbb9ed1cfb0a1c59c27c5dfe189fb5c36e1ced05c2e6 (14426101 bytes), all 17 packer tests, hashes, scripts and rollback pack test pass. Same Kit67/68 boot SHA e513dbbcd269d976802d30e383029775837d799d615c4833ec21a5821e63bcac. Only two GPU components changed relative to Kit68. Hardware test pending; check S21RWM69 and S21DIAG69, confirm textures/pipelines and exception origin. If PosterBoard lacks diagnostic marker, verify actual executable path and inject diagnostics only, not Metal or new CoreImage behavior.
+
+## Kit 86 (branch codex/ci-kit86, 2026-12-07): the thumbnail source, the Aegir drawable and the sb3 draw
+Log 92 root cause: the second AegirPoster instance (pid 268) never renders — every frame asks for a texture over a
+drawable surface with no kernel ID ("no drawable: that surface has no ID", 4 times, 10 init lines, 0 submits), so the
+image does not exist before the scaler. Kit 86 answers with three bounded probes and one best-effort fix:
+- xnu/patches/0218 (kernel): THUMB86 prints, right after each THUMB85 line, the same 64-point FNV digest the EAGL
+  side's S21GRID78 prints, over the scaler's SOURCE surface at the same points (sid, w x h/row, rgb, a, h). If the h=
+  of the 1125x2436 source (sid=30 in log 92) equals the h= of a surface GRID78 already probed (11/13/16), the 94x203
+  thumbnail IS the card image; budget doubled to 48 lines for the two lines per probed transfer.
+- kit86-src/redwooddrawable.m (RedwoodMetal): when AEGIR ONLY asks for a texture over a drawable with no kernel ID,
+  the driver increments the surface's use count in place (the step that makes a surface shareable) and logs
+  "S21SHR86 drawable WxH row R: use count incremented, kernel ID N / still no ID" (m2m SURF). Other processes keep
+  the exact old refusal. The kernel's trapUseCount is a no-op stub (0046), so "still no ID" is the expected outcome
+  of this probe and tells us the next kit needs a kernel-side registration path.
+- kit86-src/eagl.c (libs21eagl): the first draw of function 40 ("sb3", refused, not drawn) logs the census line —
+  framebuffer, the four bound textures, viewport, blending — even with glcensus off (gate function != 40).
+Rebuild discipline: userland rebuilt from the EXACT sources the device runs — mesa libs from p3s-next 7396073 (V53
+lineage) with only eagl.c patched, metal stack from p3s-metal 86f5677 with only redwooddrawable.m patched
+(.github/workflows/kit86-userland.yml, two jobs, git checkout <sha> -- tree + one file from kit86-src/). The GPU
+drop pack carries ONLY the two changed binaries: libs21eagl 4b4f87bb3350aae1c3bba369cb061b08ea3c32b6a64a0f56560737c948794938
+(mesa job) and RedwoodMetal 055aa657826bcc5ca1f4b077ddae4ccb6e5f85923780946637950c5531227f85 (metal job); the other
+eleven /usr/bin files keep the kit83 bytes. Boot: kernel artifact of run 47847385863 (commit e0f5b62, THUMB86 verified
+in the binary), kernel SHA256 bfd78a66dc67bf73cbb1cc1207401c36ef17e44790dbbd9e83e510e6490f20c6, payload rebuilt with
+mkpayload over the kit85 ADT (12960 bytes) and the same 605-byte command line (s21drop=54743040, s21postertrace=1,
+sweetmetal=3 s21metal=2 s21previewmetal=1 intact), payload 17003888 bytes 06cf3dfce8428b20..., boot image
+4a6f547b8d83769c351a9c3b7886144a5a8184f23379f18fb398ca0b51cc01f1 (64 MiB, same shim 249856, AVB tail verbatim;
+rebuild procedure proven byte-identical against kit85's own boot). kit86-userland run 47851864601 SUCCESS after one
+verify fix (codesign --verify on a copy outside the bundle; first run 47847386105 failed only there). Kit ZIP
+768d058197e9fcb0ef670908264b0d9765fbe2e73066fede96ceaff4fe265c48 (11875407 bytes), SHA256SUMS verified. Reads for the
+next log: THUMB86 (identity of the thumbnail source), S21SHR86 (did the use count give an ID), "census: function 40"
+(what the refused sb3 draw had in place), and the success signal RWM69[268]: I PSO / PASS / submit with the card
+showing the star image.
