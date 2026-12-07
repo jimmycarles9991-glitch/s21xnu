@@ -1,0 +1,106 @@
+name: kit86-userland
+
+# Kit 86 rebuilds the device's userland stack from the exact sources it already runs
+# (mesa libs from p3s-next 7396073, metal stack from p3s-metal 86f5677), so the only
+# behaviour that moves is the two probes: the shareable drawable fix in RedwoodMetal
+# (S21SHR86, kit86-src/redwooddrawable.m) and the function-40 census in libs21eagl
+# (kit86-src/eagl.c). Nothing else in either tree is touched.
+
+on:
+  push:
+    branches: [codex/ci-kit86]
+    paths:
+      - kit86-src/**
+      - .github/workflows/kit86-userland.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mesa:
+    name: mesa libs at p3s-next 7396073 + the function-40 census
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pin the sources the device runs and add the census
+        run: |
+          set -euo pipefail
+          git checkout 7396073a6000 -- tools/linux-mesa-ios
+          cp kit86-src/eagl.c tools/linux-mesa-ios/eagl/src/eagl.c
+          grep -F 'S21_SB3_SHADOW_BLUR' tools/linux-mesa-ios/eagl/src/eagl.c
+          git diff --stat | tail -3
+      - name: Build tools
+        run: |
+          set -euo pipefail
+          brew install llvm meson ninja spirv-llvm-translator spirv-tools bison
+          python3 -m pip install --break-system-packages --user mako packaging pyyaml
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+      - name: Build the mesa dylibs
+        run: |
+          set -euo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/out/mesa" \
+          WORK_DIR="$RUNNER_TEMP/s21-kit86-mesa" \
+            bash tools/linux-mesa-ios/build-ios-mesa.sh
+      - name: Verify the artifacts
+        run: |
+          set -euo pipefail
+          cd out/mesa
+          file ./*.dylib s21-gpu-test | grep -v "Mach-O 64-bit .* arm64" && { echo "::error::not all arm64 Mach-O"; exit 1; } || true
+          strings libs21eagl.dylib | grep -F 'census: function'
+          find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit86-mesa
+          path: out/mesa/
+          if-no-files-found: error
+
+  metal:
+    name: metal stack at p3s-metal 86f5677 + the shareable drawable fix
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pin the sources the device runs and add the fix
+        run: |
+          set -euo pipefail
+          git checkout 86f567717162 -- metal tools/linux-mesa-ios
+          cp kit86-src/redwooddrawable.m metal/redwood/redwooddrawable.m
+          grep -F 'S21SHR86' metal/redwood/redwooddrawable.m
+          git diff --stat | tail -3
+      - name: Build tools
+        run: |
+          set -euo pipefail
+          brew install llvm meson ninja spirv-llvm-translator spirv-tools bison
+          python3 -m pip install --break-system-packages --user mako packaging pyyaml
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+      - name: Build the metal stack
+        run: |
+          set -euo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/out/metal" \
+          WORK_DIR="$RUNNER_TEMP/s21-kit86-metal" \
+          S21_AIR=1 \
+            bash tools/linux-mesa-ios/build-ios-mesa.sh
+      - name: Verify and stage the metal files
+        run: |
+          set -euo pipefail
+          test "$(xcrun lipo out/metal/RedwoodMetal.bundle/RedwoodMetal -archs)" = arm64
+          strings out/metal/RedwoodMetal.bundle/RedwoodMetal | grep -F 'S21SHR86'
+          codesign --verify --strict out/metal/RedwoodMetal.bundle/RedwoodMetal
+          test "$(xcrun lipo out/metal/libredwoodair.dylib -archs)" = arm64
+          mkdir -p out/kit86-metal/RedwoodMetal.bundle
+          cp out/metal/libredwoodair.dylib out/metal/libs21metalon.dylib out/kit86-metal/
+          cp out/metal/RedwoodMetal.bundle/RedwoodMetal out/metal/RedwoodMetal.bundle/Info.plist \
+            out/kit86-metal/RedwoodMetal.bundle/
+          cd out/kit86-metal
+          find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit86-metal
+          path: out/kit86-metal/
+          if-no-files-found: error

@@ -16,7 +16,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66, codex/ci-kit67, codex/ci-kit77, codex/ci-kit84, codex/ci-kit85]
+    branches: [main, codex/ci-battery-0211, codex/ci-kit65, codex/ci-kit66, codex/ci-kit67, codex/ci-kit77, codex/ci-kit84, codex/ci-kit85, codex/ci-kit86]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
@@ -134,6 +134,12 @@ jobs:
         run: |
           grep -F 'sc_thumb_sample' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
           LC_ALL=C grep -aqF 'S21POSTER: THUMB85' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
+
+      - name: Verify the thumbnail source digest (THUMB86)
+        if: github.ref_name == 'codex/ci-kit86'
+        run: |
+          grep -F 'S21POSTER: THUMB86' dxb/xnu/iokit/Kernel/arm/SweetMali.cpp
+          LC_ALL=C grep -aqF 'S21POSTER: THUMB86' dxb/fakeroot/System/Library/Kernels/kernel.development.sweet
 
       - name: Verify early panic frame hook
         run: |
