@@ -1,0 +1,284 @@
+S21 Ultra (p3s): add CS40L25A haptics I2C probe (boot-arg sweethaptic=1|2)
+on Exynos 2100 GPIO_PERIC0 (0x10430000: gpp0-0/1 hsi2c0-bus, gpg0-0 motor-rst).
+Default off (sweethaptic=0); sweethaptic=1 probes DEVID/REVID/ROM state,
+sweethaptic=2 triggers one gentle ROM click if chip is healthy.
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 42d4a98..20beb47 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -278,6 +278,260 @@ sweet_pc_change(IOExternalMethodArguments *args)
+ 	return ret;
+ }
+ 
++
++/*
++ * 0227: Galaxy S21 Ultra (p3s, Exynos 2100) CS40L25A haptics bring-up probe
++ * (boot-arg sweethaptic=1 probe only, sweethaptic=2 + one gentle ROM buzz).
++ * Hardware from p3s_eur_openx_w01_r22.dts + exynos2100.dts:
++ *   GPIO_PERIC0 = 0x10430000:
++ *     gpp0 (offset 0x000): hsi2c0-bus = gpp0-0, gpp0-1 (I2C 0x40, 32-bit BE)
++ *     gpg0 (offset 0x120): motor-rst  = gpg0-0 (active high)
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++static int s21_haptic_mode;
++static thread_call_t s21_haptic_tc;
++
++struct s21_bbi2c {
++	volatile uint32_t *con;
++	volatile uint32_t *dat;
++	uint32_t scl;
++	uint32_t sda;
++};
++
++static inline void
++s21_bb_low(volatile uint32_t *con, volatile uint32_t *dat, uint32_t pin)
++{
++	*dat = *dat & ~(1u << pin);
++	*con = (*con & ~(0xfu << (pin * 4))) | (1u << (pin * 4));
++}
++
++static inline void
++s21_bb_rel(volatile uint32_t *con, uint32_t pin)
++{
++	*con = *con & ~(0xfu << (pin * 4));
++}
++
++static inline uint32_t
++s21_bb_get(volatile uint32_t *dat, uint32_t pin)
++{
++	return (*dat >> pin) & 1u;
++}
++
++static bool
++s21_bb_scl_hi(struct s21_bbi2c *b)
++{
++	s21_bb_rel(b->con, b->scl);
++	for (int i = 0; i < 100; i++) {
++		if (s21_bb_get(b->dat, b->scl)) {
++			IODelay(5);
++			return true;
++		}
++		IODelay(5);
++	}
++	return false;
++}
++
++static void
++s21_bb_start(struct s21_bbi2c *b)
++{
++	s21_bb_rel(b->con, b->sda);
++	(void)s21_bb_scl_hi(b);
++	s21_bb_low(b->con, b->dat, b->sda);
++	IODelay(5);
++	s21_bb_low(b->con, b->dat, b->scl);
++	IODelay(5);
++}
++
++static void
++s21_bb_stop(struct s21_bbi2c *b)
++{
++	s21_bb_low(b->con, b->dat, b->sda);
++	IODelay(5);
++	(void)s21_bb_scl_hi(b);
++	s21_bb_rel(b->con, b->sda);
++	IODelay(5);
++}
++
++static bool
++s21_bb_tx(struct s21_bbi2c *b, uint8_t v)
++{
++	for (int i = 7; i >= 0; i--) {
++		if ((v >> i) & 1u) {
++			s21_bb_rel(b->con, b->sda);
++		} else {
++			s21_bb_low(b->con, b->dat, b->sda);
++		}
++		IODelay(5);
++		if (!s21_bb_scl_hi(b)) {
++			return false;
++		}
++		s21_bb_low(b->con, b->dat, b->scl);
++		IODelay(5);
++	}
++	s21_bb_rel(b->con, b->sda);
++	IODelay(5);
++	if (!s21_bb_scl_hi(b)) {
++		return false;
++	}
++	bool ack = (s21_bb_get(b->dat, b->sda) == 0);
++	s21_bb_low(b->con, b->dat, b->scl);
++	IODelay(5);
++	return ack;
++}
++
++static bool
++s21_bb_rx(struct s21_bbi2c *b, uint8_t *out, bool ack)
++{
++	uint8_t v = 0;
++	s21_bb_rel(b->con, b->sda);
++	for (int i = 7; i >= 0; i--) {
++		IODelay(5);
++		if (!s21_bb_scl_hi(b)) {
++			return false;
++		}
++		if (s21_bb_get(b->dat, b->sda)) {
++			v |= (uint8_t)(1u << i);
++		}
++		s21_bb_low(b->con, b->dat, b->scl);
++		IODelay(5);
++	}
++	if (ack) {
++		s21_bb_low(b->con, b->dat, b->sda);
++	} else {
++		s21_bb_rel(b->con, b->sda);
++	}
++	IODelay(5);
++	if (!s21_bb_scl_hi(b)) {
++		return false;
++	}
++	s21_bb_low(b->con, b->dat, b->scl);
++	IODelay(5);
++	s21_bb_rel(b->con, b->sda);
++	*out = v;
++	return true;
++}
++
++static bool
++s21_cs40_rd32(struct s21_bbi2c *b, uint32_t reg, uint32_t *val)
++{
++	uint8_t d[4];
++	s21_bb_start(b);
++	if (!s21_bb_tx(b, 0x40u << 1) ||
++	    !s21_bb_tx(b, (uint8_t)(reg >> 24)) ||
++	    !s21_bb_tx(b, (uint8_t)(reg >> 16)) ||
++	    !s21_bb_tx(b, (uint8_t)(reg >> 8)) ||
++	    !s21_bb_tx(b, (uint8_t)reg)) {
++		s21_bb_stop(b);
++		return false;
++	}
++	s21_bb_start(b);
++	if (!s21_bb_tx(b, (0x40u << 1) | 1u) ||
++	    !s21_bb_rx(b, &d[0], true) ||
++	    !s21_bb_rx(b, &d[1], true) ||
++	    !s21_bb_rx(b, &d[2], true) ||
++	    !s21_bb_rx(b, &d[3], false)) {
++		s21_bb_stop(b);
++		return false;
++	}
++	s21_bb_stop(b);
++	*val = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
++	return true;
++}
++
++static bool
++s21_cs40_wr32(struct s21_bbi2c *b, uint32_t reg, uint32_t val)
++{
++	s21_bb_start(b);
++	bool ok = s21_bb_tx(b, 0x40u << 1) &&
++	    s21_bb_tx(b, (uint8_t)(reg >> 24)) &&
++	    s21_bb_tx(b, (uint8_t)(reg >> 16)) &&
++	    s21_bb_tx(b, (uint8_t)(reg >> 8)) &&
++	    s21_bb_tx(b, (uint8_t)reg) &&
++	    s21_bb_tx(b, (uint8_t)(val >> 24)) &&
++	    s21_bb_tx(b, (uint8_t)(val >> 16)) &&
++	    s21_bb_tx(b, (uint8_t)(val >> 8)) &&
++	    s21_bb_tx(b, (uint8_t)val);
++	s21_bb_stop(b);
++	return ok;
++}
++
++static void
++s21_haptic_probe_run(thread_call_param_t, thread_call_param_t)
++{
++	char line[160];
++	IOSleep(1500);
++	volatile uint8_t *peric0 = (volatile uint8_t *)ml_io_map(0x10430000U, 0x1000);
++	if (peric0 == NULL) {
++		sweet_mali_log_str("haptic: ml_io_map(0x10430000) failed");
++		return;
++	}
++	volatile uint32_t *gpp0_con = (volatile uint32_t *)(peric0 + 0x000);
++	volatile uint32_t *gpp0_dat = (volatile uint32_t *)(peric0 + 0x004);
++	volatile uint32_t *gpp0_pud = (volatile uint32_t *)(peric0 + 0x008);
++	volatile uint32_t *gpg0_con = (volatile uint32_t *)(peric0 + 0x120);
++	volatile uint32_t *gpg0_dat = (volatile uint32_t *)(peric0 + 0x124);
++
++	uint32_t saved_con = *gpp0_con;
++	snprintf(line, sizeof(line), "haptic: PERIC0 gpp0 con=%08x dat=%02x pud=%08x | gpg0 con=%08x dat=%02x",
++	    saved_con, *gpp0_dat & 0xff, *gpp0_pud, *gpg0_con, *gpg0_dat & 0xff);
++	sweet_mali_log_str(line);
++
++	/* Ensure CS40L25A reset (gpg0-0) is released high (active high). */
++	if (((*gpg0_dat) & 1u) == 0) {
++		*gpg0_dat = *gpg0_dat & ~1u;
++		*gpg0_con = (*gpg0_con & ~0xfu) | 1u;
++		IOSleep(2);
++		*gpg0_dat = *gpg0_dat | 1u;
++		IOSleep(5);
++		sweet_mali_log_str("haptic: released gpg0-0 reset high");
++	}
++
++	/* Try (scl=0, sda=1) then (scl=1, sda=0) safely in open-drain mode. */
++	uint32_t devid = 0, revid = 0, irq4 = 0;
++	struct s21_bbi2c bus = { gpp0_con, gpp0_dat, 0, 1 };
++	bool found = false;
++	for (int order = 0; order < 2; order++) {
++		bus.scl = order == 0 ? 0 : 1;
++		bus.sda = order == 0 ? 1 : 0;
++		s21_bb_rel(bus.con, bus.scl);
++		s21_bb_rel(bus.con, bus.sda);
++		IODelay(20);
++		if (s21_cs40_rd32(&bus, 0x00000000U, &devid)) {
++			(void)s21_cs40_rd32(&bus, 0x00000004U, &revid);
++			(void)s21_cs40_rd32(&bus, 0x0001001CU, &irq4);
++			found = true;
++			break;
++		}
++	}
++	if (!found) {
++		snprintf(line, sizeof(line), "haptic: CS40L25A no ACK at 0x40 on gpp0-0/1 (dat=%02x)", *gpp0_dat & 0xff);
++		sweet_mali_log_str(line);
++		*gpp0_con = saved_con;
++		return;
++	}
++	snprintf(line, sizeof(line), "haptic: CS40L25A FOUND scl=gpp0-%u sda=gpp0-%u devid=0x%08x rev=0x%08x irq4=0x%08x",
++	    bus.scl, bus.sda, devid, revid, irq4);
++	sweet_mali_log_str(line);
++
++	uint32_t hstate = 0, amp = 0, freq = 0, lvl = 0, dur = 0;
++	(void)s21_cs40_rd32(&bus, 0x02800154U, &hstate);
++	(void)s21_cs40_rd32(&bus, 0x0280018CU, &amp);
++	(void)s21_cs40_rd32(&bus, 0x0280017CU, &freq);
++	(void)s21_cs40_rd32(&bus, 0x02800180U, &lvl);
++	(void)s21_cs40_rd32(&bus, 0x02800184U, &dur);
++	snprintf(line, sizeof(line), "haptic: ROM state=0x%x amp=0x%x freq=0x%x lvl=0x%x dur=0x%x",
++	    hstate, amp, freq, lvl, dur);
++	sweet_mali_log_str(line);
++
++	if (s21_haptic_mode >= 2 && devid == 0x0040A25AU && (amp & 1u) && !(amp & 0x1eu)) {
++		bool ok = s21_cs40_wr32(&bus, 0x02800188U, 1u);
++		snprintf(line, sizeof(line), "haptic: ROM test click trigger -> %s", ok ? "ok" : "fail");
++		sweet_mali_log_str(line);
++		IOSleep(200);
++	}
++	*gpp0_con = saved_con;
++}
++
+ class AppleKeyStore : public IOService {
+ 	OSDeclareDefaultStructors(AppleKeyStore);
+ 
+@@ -307,6 +561,13 @@ AppleKeyStore::start(IOService *provider)
+ 	IOLog("SWEET AKS: AppleKeyStore registered (sweetpasscode=%d%s)\n",
+ 	    sweet_pc.on, sweet_pc.on ? ", passcode enabled" : ", no passcode, unlocked");
+ 	IOLog("SWEET AKS: 0101 sel 8/32 no-op\n");
++	(void)PE_parse_boot_argn("sweethaptic", &s21_haptic_mode, sizeof(s21_haptic_mode));
++	if (s21_haptic_mode > 0) {
++		s21_haptic_tc = thread_call_allocate(s21_haptic_probe_run, NULL);
++		if (s21_haptic_tc != NULL) {
++			thread_call_enter(s21_haptic_tc);
++		}
++	}
+ 	return true;
+ }
+ 
