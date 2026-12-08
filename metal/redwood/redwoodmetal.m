@@ -2971,6 +2971,211 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 			length:(NSUInteger)length;
 @end
 
+/* S21LAY92: Texture layout and heap support for PosterBoard / CoreAnimation preview rendering. */
+static void
+rw_layout_pf_info(NSUInteger pf, NSUInteger *out_bpp, NSUInteger *out_bw, NSUInteger *out_bh)
+{
+	NSUInteger bw = 0, bh = 0, bpp = 4;
+	switch (pf) {
+	case 186: case 204: bw = 4;  bh = 4;  break;
+	case 187: case 205: bw = 5;  bh = 4;  break;
+	case 188: case 206: bw = 5;  bh = 5;  break;
+	case 189: case 207: bw = 6;  bh = 5;  break;
+	case 190: case 208: bw = 6;  bh = 6;  break;
+	case 192: case 210: bw = 8;  bh = 5;  break;
+	case 193: case 211: bw = 8;  bh = 6;  break;
+	case 194: case 212: bw = 8;  bh = 8;  break;
+	case 195: case 213: bw = 10; bh = 5;  break;
+	case 196: case 214: bw = 10; bh = 6;  break;
+	case 197: case 215: bw = 10; bh = 8;  break;
+	case 198: case 216: bw = 10; bh = 10; break;
+	case 199: case 217: bw = 12; bh = 10; break;
+	case 200: case 218: bw = 12; bh = 12; break;
+	case 1: case 10: case 11: case 12: case 13: case 14: bpp = 1; break;
+	case 20: case 22: case 23: case 24: case 25:
+	case 30: case 31: case 32: case 33: case 34:
+	case 40: case 41: case 42: case 43: bpp = 2; break;
+	case 103: case 104: case 105:
+	case 110: case 112: case 113: case 114: case 115:
+	case 550: case 551: bpp = 8; break;
+	case 123: case 124: case 125: bpp = 16; break;
+	default: bpp = 4; break;
+	}
+	if (out_bpp) *out_bpp = bpp;
+	if (out_bw) *out_bw = bw;
+	if (out_bh) *out_bh = bh;
+}
+
+static NSUInteger
+rw_layout_tex_size(MTLTextureDescriptor *d, NSUInteger *out_rowBytes)
+{
+	NSUInteger w = d.width ? d.width : 1;
+	NSUInteger h = d.height ? d.height : 1;
+	NSUInteger bpp = 4, bw = 0, bh = 0;
+	rw_layout_pf_info((NSUInteger)d.pixelFormat, &bpp, &bw, &bh);
+	NSUInteger rb = bw ? (((w + bw - 1) / bw) * 16) : ((w * bpp + 63) & ~(NSUInteger)63);
+	NSUInteger rows = bh ? ((h + bh - 1) / bh) : h;
+	uint64_t sz = (uint64_t)rb * (uint64_t)rows;
+	if (d.mipmapLevelCount > 1) {
+		sz = (sz * 4) / 3;
+	}
+	NSUInteger al = d.arrayLength ? d.arrayLength : 1;
+	NSUInteger dp = d.depth ? d.depth : 1;
+	NSUInteger faces = (d.textureType == MTLTextureTypeCube || d.textureType == MTLTextureTypeCubeArray) ? 6 : 1;
+	sz *= (uint64_t)al * (uint64_t)dp * (uint64_t)faces;
+	sz = (sz + 0x3FFFULL) & ~0x3FFFULL;
+	if (sz == 0) sz = 0x4000;
+	if (out_rowBytes) *out_rowBytes = rb;
+	return (NSUInteger)sz;
+}
+
+@interface RedwoodMetalTextureLayout : NSObject
+@property (nonatomic) NSUInteger size;
+@property (nonatomic) NSUInteger alignment;
+@property (nonatomic) NSUInteger watermark;
+@property (nonatomic) NSUInteger rowBytes;
+@property (nonatomic) NSUInteger pf;
+@property (nonatomic) NSUInteger width;
+@property (nonatomic) NSUInteger height;
+@end
+
+@implementation RedwoodMetalTextureLayout
+- (void)initializeTextureMemory:(void *)memory { (void)memory; }
+- (void)finalizeTextureMemory:(void *)memory { (void)memory; }
+- (void)copyFromLinearBytes:(const void *)src
+	       linearOffset:(NSUInteger)lo
+	  linearBytesPerRow:(NSUInteger)lbpr
+	linearBytesPerImage:(NSUInteger)lbpi
+	    toTextureMemory:(void *)dst
+	       textureSlice:(NSUInteger)sl
+	       textureLevel:(NSUInteger)lv
+	      textureRegion:(MTLRegion)r
+{
+	(void)lbpi;
+	static int nl;
+	if (nl++ < 6) {
+		RW_AGAIN('I', "LAY92", "S21LAY92 copyIn %lux%lu at %lu,%lu lbpr=%lu rb=%lu sl=%lu lv=%lu pf=%lu\n",
+		    (unsigned long)r.size.width, (unsigned long)r.size.height,
+		    (unsigned long)r.origin.x, (unsigned long)r.origin.y,
+		    (unsigned long)lbpr, (unsigned long)self.rowBytes,
+		    (unsigned long)sl, (unsigned long)lv, (unsigned long)self.pf);
+	}
+	if (src == NULL || dst == NULL || sl != 0 || lv != 0) return;
+	NSUInteger bpp = 4, bw = 0, bh = 0;
+	rw_layout_pf_info(self.pf, &bpp, &bw, &bh);
+	NSUInteger x0 = r.origin.x, y0 = r.origin.y, w = r.size.width, h = r.size.height;
+	if (bw) {
+		x0 /= bw; y0 /= bh;
+		w = (w + bw - 1) / bw;
+		h = (h + bh - 1) / bh;
+		bpp = 16;
+	}
+	NSUInteger n = w * bpp;
+	if (lbpr != 0 && n > lbpr) n = lbpr;
+	for (NSUInteger y = 0; y < h; y++) {
+		memcpy((uint8_t *)dst + (y0 + y) * self.rowBytes + x0 * bpp,
+		    (const uint8_t *)src + lo + y * lbpr, n);
+	}
+}
+- (void)copyFromTextureMemory:(const void *)src
+		 textureSlice:(NSUInteger)sl
+		 textureLevel:(NSUInteger)lv
+		textureRegion:(MTLRegion)r
+		toLinearBytes:(void *)dst
+		 linearOffset:(NSUInteger)lo
+	    linearBytesPerRow:(NSUInteger)lbpr
+	  linearBytesPerImage:(NSUInteger)lbpi
+{
+	(void)lbpi;
+	if (src == NULL || dst == NULL || sl != 0 || lv != 0) return;
+	NSUInteger bpp = 4, bw = 0, bh = 0;
+	rw_layout_pf_info(self.pf, &bpp, &bw, &bh);
+	NSUInteger x0 = r.origin.x, y0 = r.origin.y, w = r.size.width, h = r.size.height;
+	if (bw) {
+		x0 /= bw; y0 /= bh;
+		w = (w + bw - 1) / bw;
+		h = (h + bh - 1) / bh;
+		bpp = 16;
+	}
+	NSUInteger n = w * bpp;
+	if (lbpr != 0 && n > lbpr) n = lbpr;
+	for (NSUInteger y = 0; y < h; y++) {
+		memcpy((uint8_t *)dst + lo + y * lbpr,
+		    (const uint8_t *)src + (y0 + y) * self.rowBytes + x0 * bpp, n);
+	}
+}
+@end
+
+@interface RedwoodMetalHeap : NSObject {
+	RedwoodMetalDevice *_owner;
+	NSString *_label;
+}
+@property (nonatomic) NSUInteger size;
+@property (nonatomic) NSUInteger usedSize;
+@property (nonatomic) MTLStorageMode storageMode;
+@property (nonatomic) MTLCPUCacheMode cpuCacheMode;
+@property (nonatomic) MTLHazardTrackingMode hazardTrackingMode;
+@property (nonatomic) MTLResourceOptions resourceOptions;
+@property (nonatomic) MTLHeapType type;
+- (instancetype)initWithDevice:(RedwoodMetalDevice *)device descriptor:(MTLHeapDescriptor *)hd;
+@end
+
+@implementation RedwoodMetalHeap
+- (instancetype)initWithDevice:(RedwoodMetalDevice *)device descriptor:(MTLHeapDescriptor *)hd
+{
+	self = [super init];
+	if (self) {
+		_owner = device;
+		_size = hd ? hd.size : 0;
+		_storageMode = hd ? hd.storageMode : MTLStorageModeShared;
+		_cpuCacheMode = hd ? hd.cpuCacheMode : MTLCPUCacheModeDefaultCache;
+		_hazardTrackingMode = hd ? hd.hazardTrackingMode : MTLHazardTrackingModeDefault;
+		_resourceOptions = hd ? hd.resourceOptions : 0;
+		_type = MTLHeapTypeAutomatic;
+	}
+	return self;
+}
+- (void)dealloc
+{
+	[_label release];
+	[super dealloc];
+}
+- (id<MTLDevice>)device { return (id<MTLDevice>)_owner; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)l { [l retain]; [_label release]; _label = l; }
+- (NSUInteger)currentAllocatedSize { return _size; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)a
+{
+	(void)a;
+	return _size > _usedSize ? _size - _usedSize : 0;
+}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d
+{
+	_usedSize += rw_layout_tex_size(d, NULL);
+	return [_owner newTextureWithDescriptor:d];
+}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)off
+{
+	(void)off;
+	return [self newTextureWithDescriptor:d];
+}
+- (id)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)o
+{
+	_usedSize += (len + 0x3FFF) & ~(NSUInteger)0x3FFF;
+	return [_owner newBufferWithLength:len options:o];
+}
+- (id)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)o offset:(NSUInteger)off
+{
+	(void)off;
+	return [self newBufferWithLength:len options:o];
+}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)st
+{
+	(void)st;
+	return MTLPurgeableStateNonVolatile;
+}
+@end
+
 @implementation RedwoodMetalDevice
 
 + (void)load
@@ -3655,12 +3860,27 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
 			isHeapOrBufferBacked:(BOOL)backed
 {
-	(void)descriptor;
-	(void)backed;
-	RW_ONCE('W', "RES", "a texture layout was asked for and this driver has none to give; "
-		"CoreAnimation sizes a surface with it before any texture exists, and nil is the "
-		"answer until a boot says nil is not tolerated\n");
-	return nil;
+	if (descriptor == nil) {
+		return nil;
+	}
+	NSUInteger rb = 0;
+	NSUInteger sz = rw_layout_tex_size(descriptor, &rb);
+	RedwoodMetalTextureLayout *layout = [[RedwoodMetalTextureLayout alloc] init];
+	layout.size = sz;
+	layout.alignment = 0x4000;
+	layout.watermark = sz;
+	layout.rowBytes = rb;
+	layout.pf = (NSUInteger)descriptor.pixelFormat;
+	layout.width = descriptor.width;
+	layout.height = descriptor.height;
+	static int nl;
+	if (nl++ < 8) {
+		RW_AGAIN('I', "LAY92", "S21LAY92 layout proc=%s[%d] %lux%lu pf=%lu rb=%lu sz=%lu backed=%d\n",
+		    getprogname() ? getprogname() : "?", (int)getpid(),
+		    (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+		    (unsigned long)descriptor.pixelFormat, (unsigned long)rb, (unsigned long)sz, (int)backed);
+	}
+	return layout;
 }
 
 /*
@@ -4368,18 +4588,30 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 - (NSUInteger)iosurfaceTextureAlignmentBytes         { return 64; }
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 64; }
 
-/* Heaps are suballocation of one big allocation, and nothing here suballocates yet. Metal's
- * contract allows nil and a zero size-and-align, so these decline rather than lie. */
-- (id)newHeapWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
+/* S21HEAP92: Heap support backed by independent allocations (matches SweetMTLHeap). */
+- (id)newHeapWithDescriptor:(id)descriptor
+{
+	MTLHeapDescriptor *hd = (MTLHeapDescriptor *)descriptor;
+	RedwoodMetalHeap *h = [[RedwoodMetalHeap alloc] initWithDevice:self descriptor:hd];
+	static int nh;
+	if (nh++ < 6) {
+		RW_AGAIN('I', "HEAP92", "S21HEAP92 heap proc=%s[%d] size=%lu\n",
+		    getprogname() ? getprogname() : "?", (int)getpid(), (unsigned long)(hd ? hd.size : 0));
+	}
+	return h;
+}
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	(void)length; (void)options;
-	return (MTLSizeAndAlign){ 0, 0 };
+	(void)options;
+	NSUInteger sz = (length + 0x3FFF) & ~(NSUInteger)0x3FFF;
+	if (sz == 0) sz = 0x4000;
+	return (MTLSizeAndAlign){ sz, 0x4000 };
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)descriptor
 {
-	(void)descriptor;
-	return (MTLSizeAndAlign){ 0, 0 };
+	MTLTextureDescriptor *d = (MTLTextureDescriptor *)descriptor;
+	NSUInteger sz = d != nil ? rw_layout_tex_size(d, NULL) : 0x4000;
+	return (MTLSizeAndAlign){ sz, 0x4000 };
 }
 
 /* Everything else the two protocols require and this driver has not built. Each returns the
@@ -4536,11 +4768,25 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		size_t sw = (s != NULL && w2 != NULL) ? w2(s) : 0;
 		size_t sh = (s != NULL && h2 != NULL) ? h2(s) : 0;
 		size_t sr = (s != NULL && row2 != NULL) ? row2(s) : 0;
-		RW_AGAIN('E', "DIAG87", "S21NODRAW87 proc=%s[%d] s=%p p=%lu id=%u surf=%zux%zu/%zu want=%ux%u fmt=%u tc=%d tw=%d: %s\n",
+		void *btf[6];
+		int btn = backtrace(btf, 6);
+		char bts[256] = "";
+		size_t bta = 0;
+		for (int bi = 1; bi < btn && bta < sizeof(bts) - 48; bi++) {
+			Dl_info di;
+			const char *img = "?";
+			uintptr_t off = (uintptr_t)btf[bi];
+			if (dladdr(btf[bi], &di) != 0 && di.dli_fname != NULL) {
+				img = strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
+				off = (uintptr_t)btf[bi] - (uintptr_t)di.dli_fbase;
+			}
+			bta += (size_t)snprintf(bts + bta, sizeof(bts) - bta, " %s+%#lx", img, (unsigned long)off);
+		}
+		RW_AGAIN('E', "DIAG87", "S21NODRAW87 proc=%s[%d] s=%p p=%lu id=%u surf=%zux%zu/%zu want=%ux%u fmt=%u tc=%d tw=%d:%s | %s\n",
 		    getprogname() ? getprogname() : "?", (int)getpid(), s, (unsigned long)p,
 		    s != NULL ? rwd_surface_id(s) : 0, sw, sh, sr,
 		    shape.width, shape.height, shape.pixel_format,
-		    mesa.texture_create != NULL, mesa.texture_write != NULL, why);
+		    mesa.texture_create != NULL, mesa.texture_write != NULL, bts, why);
 		return nil;
 	}
 	RedwoodMetalTexture *made = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
