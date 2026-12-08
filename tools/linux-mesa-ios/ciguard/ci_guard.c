@@ -269,6 +269,53 @@ static void s21_120hz_unlock(void)
         say("S21FPS120: SpringBoard 120Hz unlock fluid=%d anim=%d", mf != NULL, ma != NULL);
     }
 }
+
+static unsigned long s21_trust_state_for_app(id self, SEL cmd, id app)
+{
+    (void)self; (void)cmd; (void)app;
+    return 8UL; /* FBSApplicationTrustStateTrusted */
+}
+
+static unsigned long s21_trust_state_unauth(id self, SEL cmd)
+{
+    (void)self; (void)cmd;
+    return 8UL;
+}
+
+static bool s21_sig_ver_supported(id self, SEL cmd)
+{
+    (void)self; (void)cmd;
+    return true;
+}
+
+static void s21_app_trust_install(void)
+{
+    if (strcmp(getprogname(), "SpringBoard") != 0) return;
+    if (objc_getClass("FBSApplicationTrustFacade") == NULL) {
+        (void)dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_LAZY);
+    }
+    static const struct {
+        const char *cls;
+        const char *sel;
+        IMP rep;
+    } hooks[] = {
+        { "FBSApplicationTrustFacade", "trustStateForApplication:", (IMP)s21_trust_state_for_app },
+        { "FBSSignatureValidationService", "trustStateForApplication:", (IMP)s21_trust_state_for_app },
+        { "FBSLegacySignatureValidationService", "trustStateForApplication:", (IMP)s21_trust_state_for_app },
+        { "FBSApplicationInfo", "unauthoritativeTrustState", (IMP)s21_trust_state_unauth },
+        { "FBSApplicationInfo", "isSignatureVersionSupported", (IMP)s21_sig_ver_supported },
+    };
+    int ok = 0;
+    for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        Class c = objc_getClass(hooks[i].cls);
+        Method m = c ? class_getInstanceMethod(c, sel_registerName(hooks[i].sel)) : NULL;
+        if (m) {
+            poster_replace(c, m, hooks[i].rep);
+            ok++;
+        }
+    }
+    say("S21TRUST102: SpringBoard app trust hooks=%d/5", ok);
+}
 #endif
 
 static void __attribute__((constructor))
@@ -278,6 +325,7 @@ install(void)
 #ifndef S21CI_HOST
 	poster_diag_install();
 	s21_120hz_unlock();
+	s21_app_trust_install();
 #endif
 }
 

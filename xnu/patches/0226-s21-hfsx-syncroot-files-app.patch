@@ -1,0 +1,51 @@
+S21 Ultra (p3s): handle APFS syncroot fsctls on HFSX (from scion-greatlte 12940f4)
+so the iOS Files app ("On My iPhone") enumerates local files on HFS+ volumes.
+
+diff --git a/bsd/sweet_hfs/core/hfs_fsctl.h b/bsd/sweet_hfs/core/hfs_fsctl.h
+index ba11524..e0fe4f3 100644
+--- a/bsd/sweet_hfs/core/hfs_fsctl.h
++++ b/bsd/sweet_hfs/core/hfs_fsctl.h
+@@ -385,6 +385,18 @@ enum {
+ #define APFSIOC_GET_NEAR_LOW_DISK _IOR('J', 18, u_int32_t)
+ #endif /* APFSIOC_GET_NEAR_LOW_DISK */
+ 
++#ifndef APFSIOC_SYNC_ROOT_GET_FLAG
++#define APFSIOC_SYNC_ROOT_GET_FLAG _IOR('J', 72, uint32_t)
++#endif
++
++#ifndef APFSIOC_SYNC_ROOT_SET_FLAG
++#define APFSIOC_SYNC_ROOT_SET_FLAG _IOW('J', 72, uint32_t)
++#endif
++
++#ifndef APFSIOC_GET_PARENT_SYNCROOT
++#define APFSIOC_GET_PARENT_SYNCROOT _IOR('J', 74, uint64_t)
++#endif
++
+ #endif /* __APPLE_API_UNSTABLE */
+ 
+ #endif /* ! _HFS_FSCTL_H_ */
+diff --git a/bsd/sweet_hfs/core/hfs_readwrite.c b/bsd/sweet_hfs/core/hfs_readwrite.c
+index 6a182c4..3499aa9 100644
+--- a/bsd/sweet_hfs/core/hfs_readwrite.c
++++ b/bsd/sweet_hfs/core/hfs_readwrite.c
+@@ -2684,6 +2684,20 @@ fail_change_next_allocation:
+ 		hfsmp->hfs_freespace_notify_nearwarninglimit = *(uint32_t *)ap->a_data;
+ 		break;
+ 
++	case APFSIOC_SYNC_ROOT_GET_FLAG:
++		*(uint32_t *)ap->a_data = 0;
++		break;
++
++	case APFSIOC_SYNC_ROOT_SET_FLAG:
++		if (*(uint32_t *)ap->a_data != 0) {
++			return ENOTSUP;
++		}
++		break;
++
++	case APFSIOC_GET_PARENT_SYNCROOT:
++		*(uint64_t *)ap->a_data = 0;
++		break;
++
+ 	case HFSIOC_GET_DESIRED_DISK:
+ 	    *(uint32_t*)ap->a_data = hfsmp->hfs_freespace_notify_desiredlevel;
+ 	    break;
