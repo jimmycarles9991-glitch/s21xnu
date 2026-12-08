@@ -4536,11 +4536,31 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		size_t sw = (s != NULL && w2 != NULL) ? w2(s) : 0;
 		size_t sh = (s != NULL && h2 != NULL) ? h2(s) : 0;
 		size_t sr = (s != NULL && row2 != NULL) ? row2(s) : 0;
-		RW_AGAIN('E', "DIAG87", "S21NODRAW87 proc=%s[%d] s=%p p=%lu id=%u surf=%zux%zu/%zu want=%ux%u fmt=%u tc=%d tw=%d: %s\n",
+		void *btf[6];
+		int btn = backtrace(btf, 6);
+		char bts[256] = "";
+		size_t bta = 0;
+		for (int bi = 1; bi < btn && bta < sizeof(bts) - 64; bi++) {
+			Dl_info di;
+			const char *img = "?";
+			const char *sym = NULL;
+			uintptr_t off = (uintptr_t)btf[bi];
+			if (dladdr(btf[bi], &di) != 0 && di.dli_fname != NULL) {
+				img = strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
+				off = (uintptr_t)btf[bi] - (uintptr_t)di.dli_fbase;
+				sym = di.dli_sname;
+			}
+			if (sym) {
+				bta += (size_t)snprintf(bts + bta, sizeof(bts) - bta, " %s:%s", img, sym);
+			} else {
+				bta += (size_t)snprintf(bts + bta, sizeof(bts) - bta, " %s+%#lx", img, (unsigned long)off);
+			}
+		}
+		RW_AGAIN('E', "DIAG87", "S21NODRAW87 proc=%s[%d] s=%p p=%lu id=%u surf=%zux%zu/%zu want=%ux%u fmt=%u u=%lu sm=%lu:%s | %s\n",
 		    getprogname() ? getprogname() : "?", (int)getpid(), s, (unsigned long)p,
 		    s != NULL ? rwd_surface_id(s) : 0, sw, sh, sr,
 		    shape.width, shape.height, shape.pixel_format,
-		    mesa.texture_create != NULL, mesa.texture_write != NULL, why);
+		    (unsigned long)[d usage], (unsigned long)[d storageMode], bts, why);
 		return nil;
 	}
 	RedwoodMetalTexture *made = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self

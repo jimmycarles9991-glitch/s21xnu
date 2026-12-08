@@ -5,7 +5,10 @@
 #include <string.h>
 /* Only Aegir. Do not change any other process, the compositor, or GPU capabilities. */
 static inline bool s21_poster_sdr_process(const char *name) {
-    return name && strcmp(name, "AegirPoster") == 0;
+    return name && (strcmp(name, "AegirPoster") == 0 ||
+        strcmp(name, "PridePoster") == 0 ||
+        strcmp(name, "PridePosterExten") == 0 ||
+        strcmp(name, "PridePosterExtension") == 0);
 }
 /* XR uses a biased representation which the current AIR backend does not implement.
  * Preserve ordinary formats including RGBA16Float (115). This is an SDR fallback,
