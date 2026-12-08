@@ -253,7 +253,7 @@ xcrun -sdk macosx clang -O2 -Wall -Werror "$CIG/host_test.c" -lobjc -o "$CIG_HOS
 "$CIG_HOST/host_test" "$CIG_HOST/libs21ci.dylib" "$CIG_HOST/libfakeci.dylib"
 xcrun clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min="$IOS_MIN" \
    -O2 -Wall -Werror -dynamiclib "$CIG/ci_guard.c" -install_name /usr/bin/libs21ci.dylib \
-   -framework IOKit -lobjc -Wl,-undefined,error -o "$OUT_DIR/libs21ci.dylib"
+   -framework IOKit -framework CoreFoundation -lobjc -Wl,-undefined,error -o "$OUT_DIR/libs21ci.dylib"
 codesign -f -s - "$OUT_DIR/libs21ci.dylib"
 
 # One-process GLES smoke test. It prints and writes the clear colour.
