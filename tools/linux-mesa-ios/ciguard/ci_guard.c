@@ -25,9 +25,11 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef S21CI_HOST
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <execinfo.h>
 #include <dlfcn.h>
@@ -203,6 +205,70 @@ static void poster_diag_install(void)
     }
     say("S21DIAG69: %s[%d] dictionary=%d array=%d", getprogname(), getpid(), dict, array);
 }
+typedef struct {
+    float minimum;
+    float maximum;
+    float preferred;
+} s21_fps_range;
+
+static void (*s21_orig_fluid_fps)(id, SEL, s21_fps_range, unsigned);
+static void (*s21_orig_anim_fps)(id, SEL, s21_fps_range, unsigned);
+
+static s21_fps_range s21_raise_fps(s21_fps_range r)
+{
+    if (r.maximum > 0.0f && r.maximum < 120.0f) {
+        r.maximum = 120.0f;
+        r.preferred = 120.0f;
+    }
+    return r;
+}
+
+static void s21_fluid_fps(id self, SEL cmd, s21_fps_range r, unsigned reason)
+{
+    s21_orig_fluid_fps(self, cmd, s21_raise_fps(r), reason);
+}
+
+static void s21_anim_fps(id self, SEL cmd, s21_fps_range r, unsigned reason)
+{
+    s21_orig_anim_fps(self, cmd, s21_raise_fps(r), reason);
+}
+
+static void s21_120hz_unlock(void)
+{
+    char args[1024] = "";
+    size_t sz = sizeof(args) - 1;
+    const char *at;
+    if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) != 0) return;
+    at = strstr(args, "sweet120=1");
+    if (!at || (at != args && at[-1] != ' ')) return;
+
+    /* 1. Unlock 120 Hz in apps via CADisableMinimumFrameDurationOnPhone */
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFDictionaryRef info = bundle ? CFBundleGetInfoDictionary(bundle) : NULL;
+    CFStringRef key = CFSTR("CADisableMinimumFrameDurationOnPhone");
+    if (info && CFDictionaryGetValue(info, key) == NULL &&
+        strcmp(object_getClassName((id)info), "__NSDictionaryM") == 0) {
+        CFDictionarySetValue((CFMutableDictionaryRef)info, key, kCFBooleanTrue);
+    }
+
+    /* 2. Lift SpringBoard's 20-30 fps animation caps to 120 fps */
+    if (strcmp(getprogname(), "SpringBoard") == 0) {
+        SEL sel = sel_registerName("setFrameRateRange:highFrameRateReason:");
+        Class cf = objc_getClass("SBFFluidBehaviorSettings");
+        Class ca = objc_getClass("SBFAnimationSettings");
+        Method mf = cf ? class_getInstanceMethod(cf, sel) : NULL;
+        Method ma = ca ? class_getInstanceMethod(ca, sel) : NULL;
+        if (mf) {
+            s21_orig_fluid_fps = (void (*)(id, SEL, s21_fps_range, unsigned))method_getImplementation(mf);
+            poster_replace(cf, mf, (IMP)s21_fluid_fps);
+        }
+        if (ma) {
+            s21_orig_anim_fps = (void (*)(id, SEL, s21_fps_range, unsigned))method_getImplementation(ma);
+            poster_replace(ca, ma, (IMP)s21_anim_fps);
+        }
+        say("S21FPS120: SpringBoard 120Hz unlock fluid=%d anim=%d", mf != NULL, ma != NULL);
+    }
+}
 #endif
 
 static void __attribute__((constructor))
@@ -211,6 +277,7 @@ install(void)
 	swap("at start");
 #ifndef S21CI_HOST
 	poster_diag_install();
+	s21_120hz_unlock();
 #endif
 }
 

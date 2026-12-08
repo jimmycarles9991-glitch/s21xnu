@@ -40,7 +40,12 @@ jobs:
           for m in S21SDR68 S21AEG88; do
             strings out/libs21metalon.dylib | grep -F "$m"
           done
-          (cd out && shasum -a 256 libs21metalon.dylib RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS)
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror -dynamiclib -I "$RUNNER_TEMP/rwm-inc" tools/linux-mesa-ios/ciguard/ci_guard.c -install_name /usr/bin/libs21ci.dylib -framework CoreFoundation -framework IOKit -lobjc -Wl,-undefined,error -o out/libs21ci.dylib
+          codesign -f -s - out/libs21ci.dylib
+          codesign --verify --strict out/libs21ci.dylib
+          test "$(xcrun lipo out/libs21ci.dylib -archs)" = arm64
+          strings out/libs21ci.dylib | grep -F 'S21FPS120'
+          (cd out && shasum -a 256 libs21ci.dylib libs21metalon.dylib RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: kit87-redwoodmetal
