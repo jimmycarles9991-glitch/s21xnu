@@ -1,0 +1,200 @@
+S21 Ultra (p3s): 120 Hz display mode (boot-arg sweet120=1, default 0 = 60 Hz).
+1. Switches Samsung s6e3had "unbound3" panel to 1440x3200 @ 120 Hz HS via DSIM0
+   (using Samsung's 2-byte point gpara 0xB0 format and unbound3_a3_s0_set_fps_cmdtbl).
+2. Sets AppleCLCD vsync period to 8333 us (120 Hz) and publishes TimingElements
+   with SyncRate = 120 << 16.
+3. Injects CA_HEARTBEAT_RATE=120 into backboardd (bsd/dev/s21_eagl.c) so
+   CoreAnimation paces frames at 120 Hz.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -323,6 +323,7 @@ public:
+ 	uint32_t      fPrevSlot, fPrevGen;
+ 	uint64_t      fPrevTicket;
+ 
++	uint32_t            fVsyncUS;       /* 0221: 16667 (60 Hz) or 8333 (120 Hz when sweet120=1) */
+ 	IOTimerEventSource *fBLTimer;       /* 0208: sends the brightness to the panel, on the work loop */
+ 	volatile uint32_t   fBLTarget;      /* 0208: nits in 16.16 asked for last; 0 = nothing pending */
+ 
+@@ -453,6 +454,99 @@ sweet_bl_send(uint32_t dbv)
+ 	return sweet_dsim_write(key1off, sizeof(key1off)) && ok;
+ }
+ 
++/* 0221: write a DCS packet with Samsung s6e3had 2-byte point gpara (0xB0 ofs_hi ofs_lo reg) */
++static bool
++sweet_dsim_write_ofs(uint16_t ofs, const uint8_t *b, uint32_t n)
++{
++	if (ofs > 0) {
++		const uint8_t gpara[4] = { 0xB0, (uint8_t)(ofs >> 8), (uint8_t)(ofs & 0xFF), b[0] };
++		if (!sweet_dsim_write(gpara, sizeof(gpara))) {
++			return false;
++		}
++	}
++	return sweet_dsim_write(b, n);
++}
++
++/* 0221: switch s6e3had "unbound3" panel to 1440x3200 @ 120 Hz HS (S6E3HAD_VRR_120HS) */
++static bool
++sweet_panel_set_120hz(void)
++{
++	static const uint8_t key1[] = { 0x9F, 0xA5, 0xA5 }, key2[] = { 0xF0, 0x5A, 0x5A };
++	static const uint8_t key2off[] = { 0xF0, 0xA5, 0xA5 }, key1off[] = { 0x9F, 0x5A, 0x5A };
++	static const uint8_t lfd_fsel[] = { 0xBD, 0x00, 0x2C, 0x14, 0x00, 0x01 };
++	static const uint8_t lfd_on1[] = { 0xBD, 0x01 }, lfd_on2[] = { 0xBD, 0x40 };
++	static const uint8_t osc1[] = { 0xF2, 0x00 }, osc2[] = { 0xF2, 0x00 };
++	static const uint8_t te_sel[] = { 0xB9, 0x09, 0x0B, 0xB8, 0x00, 0x18 };
++	static const uint8_t vfp_hs[] = { 0xF2, 0x00, 0x10 }, vfp_ns[] = { 0xF2, 0x00, 0x10 };
++	static const uint8_t aor_off[] = { 0xC7, 0x00 }, gamma_sel[] = { 0xC6, 0x00 };
++	static const uint8_t fps120[] = { 0x60, 0x08, 0x00 }, osc_sel[] = { 0x6A, 0x00 };
++	static const uint8_t update[] = { 0xF7, 0x0F };
++	if (sweet_dsim == NULL) {
++		sweet_dsim = (volatile uint32_t *)ml_io_map((vm_offset_t)SWEET_DSIM0, 0x1000);
++		if (sweet_dsim == NULL) {
++			return false;
++		}
++	}
++	bool ok = sweet_dsim_write(key1, sizeof(key1)) && sweet_dsim_write(key2, sizeof(key2)) &&
++	    sweet_dsim_write_ofs(0x06, lfd_fsel, sizeof(lfd_fsel)) &&
++	    sweet_dsim_write_ofs(0x00, lfd_on1, sizeof(lfd_on1)) &&
++	    sweet_dsim_write_ofs(0x17, lfd_on2, sizeof(lfd_on2)) &&
++	    sweet_dsim_write_ofs(0x03, osc1, sizeof(osc1)) &&
++	    sweet_dsim_write_ofs(0x44, osc2, sizeof(osc2)) &&
++	    sweet_dsim_write_ofs(0x00, te_sel, sizeof(te_sel)) &&
++	    sweet_dsim_write_ofs(0x06, vfp_hs, sizeof(vfp_hs)) &&
++	    sweet_dsim_write_ofs(0x0D, vfp_ns, sizeof(vfp_ns)) &&
++	    sweet_dsim_write_ofs(0x53, aor_off, sizeof(aor_off)) &&
++	    sweet_dsim_write_ofs(0x3E3, gamma_sel, sizeof(gamma_sel)) &&
++	    sweet_dsim_write_ofs(0x00, fps120, sizeof(fps120)) &&
++	    sweet_dsim_write_ofs(0x34, osc_sel, sizeof(osc_sel)) &&
++	    sweet_dsim_write_ofs(0x00, update, sizeof(update));
++	ok = sweet_dsim_write(key2off, sizeof(key2off)) && ok;
++	ok = sweet_dsim_write(key1off, sizeof(key1off)) && ok;
++	char ln[120];
++	snprintf(ln, sizeof(ln), "fb 120hz: s6e3had HS120 sent (ok=%d, FIFO %x)", ok ? 1 : 0, sweet_dsim[0x68 / 4]);
++	sweet_mali_log_str(ln);
++	return ok;
++}
++
++static void
++sweet_fb_set_u32(OSDictionary *d, const char *k, uint64_t v)
++{
++	OSNumber *n = OSNumber::withNumber(v, 32);
++	if (n != NULL) {
++		d->setObject(k, n);
++		n->release();
++	}
++}
++
++static void
++sweet_fb_publish_modes(AppleCLCD *fb, uint32_t hz)
++{
++	OSDictionary *timing = OSDictionary::withCapacity(8), *horiz = OSDictionary::withCapacity(4);
++	OSDictionary *vert = OSDictionary::withCapacity(4), *color = OSDictionary::withCapacity(8);
++	OSArray *timings = OSArray::withCapacity(1), *colors = OSArray::withCapacity(1);
++	uint32_t rate = hz << 16;
++	if (timing && horiz && vert && color && timings && colors) {
++		sweet_fb_set_u32(color, "ID", 1); sweet_fb_set_u32(color, "PixelEncoding", 0);
++		sweet_fb_set_u32(color, "Depth", 8); sweet_fb_set_u32(color, "Colorimetry", 1);
++		sweet_fb_set_u32(color, "EOTF", 1); sweet_fb_set_u32(color, "DynamicRange", 0);
++		sweet_fb_set_u32(color, "Score", 1); color->setObject("IsVirtual", kOSBooleanFalse);
++		colors->setObject(color);
++		sweet_fb_set_u32(horiz, "Active", fb->fLogicalW); sweet_fb_set_u32(horiz, "Total", fb->fLogicalW);
++		sweet_fb_set_u32(horiz, "SyncRate", rate); sweet_fb_set_u32(horiz, "PreciseSyncRate", rate);
++		sweet_fb_set_u32(vert, "Active", fb->fLogicalH); sweet_fb_set_u32(vert, "Total", fb->fLogicalH);
++		sweet_fb_set_u32(vert, "SyncRate", rate); sweet_fb_set_u32(vert, "PreciseSyncRate", rate);
++		sweet_fb_set_u32(timing, "ID", 1); sweet_fb_set_u32(timing, "Score", 1);
++		timing->setObject("IsVirtual", kOSBooleanFalse); timing->setObject("IsOverscanned", kOSBooleanFalse);
++		timing->setObject("HorizontalAttributes", horiz); timing->setObject("VerticalAttributes", vert);
++		timing->setObject("ColorModes", colors); timings->setObject(timing);
++		fb->setProperty("TimingElements", timings);
++		fb->setProperty("ColorElements", colors);
++	}
++	OSSafeReleaseNULL(timings); OSSafeReleaseNULL(colors); OSSafeReleaseNULL(timing);
++	OSSafeReleaseNULL(horiz); OSSafeReleaseNULL(vert); OSSafeReleaseNULL(color);
++}
++
+ class AppleARMBacklight : public IOService {
+ 	OSDeclareDefaultStructors(AppleARMBacklight);
+ public:
+@@ -680,12 +763,16 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	int hz120 = 0;
++	PE_parse_boot_argn("sweet120", &hz120, sizeof(hz120));
++	fVsyncUS = (hz120 == 1) ? 8333u : SWEET_FB_VSYNC_US;
++	if (hz120 == 1) { fFlushTicks = 1; }
+ 	PE_parse_boot_argn("sweetvsync_abs", &sweet_fb_abs, sizeof(sweet_fb_abs));
+ 	PE_parse_boot_argn("sweetfb_gate", &sweet_fb_gate, sizeof(sweet_fb_gate));
+ 	PE_parse_boot_argn("sweetfb_surf", &sweet_fb_surf, sizeof(sweet_fb_surf));
+ 	PE_parse_boot_argn("sweetfb_gate2", &sweet_fb_gate2, sizeof(sweet_fb_gate2));
+ 	PE_parse_boot_argn("sweetfbmark", &sweet_fb_mark, sizeof(sweet_fb_mark));
+-	nanoseconds_to_absolutetime((uint64_t)SWEET_FB_VSYNC_US * 1000ULL, &fPeriod);
++	nanoseconds_to_absolutetime((uint64_t)fVsyncUS * 1000ULL, &fPeriod);
+ 	fKick = IOTimerEventSource::timerEventSource(this, &AppleCLCD::kickFired);
+ 	if (fKick != NULL && fWorkLoop->addEventSource(fKick) != kIOReturnSuccess) {
+ 		fKick->release();
+@@ -694,10 +781,14 @@ AppleCLCD::start(IOService *provider)
+ 	{
+ 		char ln[120];
+ 		snprintf(ln, sizeof(ln), "fb pacing: vsync %s period %u us, present gate %s, kick %s", sweet_fb_abs ? "absolute" : "relative",
+-		    SWEET_FB_VSYNC_US, sweet_fb_gate ? "on" : "off", fKick ? "on" : "none");
++		    fVsyncUS, sweet_fb_gate ? "on" : "off", fKick ? "on" : "none");
+ 		sweet_mali_log_str(ln);
+ 	}
+-	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	if (hz120 == 1) {
++		sweet_panel_set_120hz();
++		sweet_fb_publish_modes(this, 120);
++	}
++	fVsync->setTimeoutUS(fVsyncUS);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -780,7 +871,7 @@ void
+ AppleCLCD::rearm(IOTimerEventSource *sender, uint64_t now)
+ {
+ 	if (!sweet_fb_abs || fPeriod == 0) {
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		sender->setTimeoutUS(fVsyncUS ? fVsyncUS : SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+ 	uint64_t next = fNextVsync ? fNextVsync + fPeriod : now + fPeriod;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5744,9 +5744,9 @@ exec_extract_strings(struct image_params *imgp)
+ 	/* bsd/dev/s21_eagl.c: the Mesa EAGL shim for backboardd. */
+ 	{
+ 		extern int s21_eagl_env(const char *path, int pid, const char **extra, int max);
+-		const char *extra[1];
++		const char *extra[4];
+ 		int n = s21_eagl_env(imgp->ip_strings + strlen(EXECUTABLE_KEY),
+-		    proc_getpid(vfs_context_proc(imgp->ip_vfs_context)), extra, 1);
++		    proc_getpid(vfs_context_proc(imgp->ip_vfs_context)), extra, 4);
+ 		for (int i = 0; i < n; i++) {
+ 			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(extra[i]), UIO_SYSSPACE, TRUE);
+ 			if (error) {
+diff --git a/bsd/dev/s21_eagl.c b/bsd/dev/s21_eagl.c
+--- a/bsd/dev/s21_eagl.c
++++ b/bsd/dev/s21_eagl.c
+@@ -165,9 +165,16 @@ s21_eagl_env(const char *path, int pid, const char **extra, int max)
+ 	vnode_put(vp);
+ 
+ 	s21eagl_pid = pid;
+-	extra[0] = "DYLD_INSERT_LIBRARIES=" S21EAGL_SHIM;
++	int n = 0;
++	extra[n++] = "DYLD_INSERT_LIBRARIES=" S21EAGL_SHIM;
++	int hz120 = 0;
++	PE_parse_boot_argn("sweet120", &hz120, sizeof(hz120));
++	if (hz120 == 1 && n < max) {
++		extra[n++] = "CA_HEARTBEAT_RATE=120";
++		sweet_mali_log_str("S21EAGL-kernel: backboardd gets CA_HEARTBEAT_RATE=120");
++	}
+ 	printf("S21EAGL-kernel: backboardd launch %d (pid %d): injected %s\n",
+ 	    launch, pid, S21EAGL_SHIM);
+-	return 1;
++	return n;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
