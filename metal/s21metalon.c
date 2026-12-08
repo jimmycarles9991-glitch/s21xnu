@@ -23,7 +23,9 @@
 #include <unistd.h>
 
 #include <IOKit/IOKitLib.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -229,11 +231,106 @@ static void aeg88_layer_disp(id layer, SEL cmd)
     orig_layer_disp(layer, cmd);
 }
 
+static void (*orig_layout)(id, SEL);
+static void (*orig_move_win)(id, SEL);
+static void (*orig_add_quad)(id, SEL, id);
+static int aeg88_have_aq;
+static atomic_uint aeg88_kick_log_n;
+static atomic_uint aeg88_kick_n;
+static pthread_mutex_t aeg88_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int aeg88_in_kick;
+
+struct aeg88_qv_state {
+    void *qv;
+    int paused;
+    int quads;
+    int kicked;
+};
+static struct aeg88_qv_state aeg88_qvs[32];
+
+static struct aeg88_qv_state *aeg88_slot_locked(id qv)
+{
+    void *p = (void *)qv;
+    for (int i = 0; i < 32; i++) {
+        if (aeg88_qvs[i].qv == p) return &aeg88_qvs[i];
+    }
+    for (int i = 0; i < 32; i++) {
+        if (aeg88_qvs[i].qv == NULL) {
+            aeg88_qvs[i].qv = p;
+            aeg88_qvs[i].paused = 0;
+            aeg88_qvs[i].quads = 0;
+            aeg88_qvs[i].kicked = 0;
+            return &aeg88_qvs[i];
+        }
+    }
+    return NULL;
+}
+
+static void aeg88_try_kick(id qv, const char *why)
+{
+    if (aeg88_in_kick || orig_rs2 == NULL) return;
+    int paused = 0, quads = 0, kicked = 0;
+    pthread_mutex_lock(&aeg88_mu);
+    struct aeg88_qv_state *st = aeg88_slot_locked(qv);
+    if (st) {
+        paused = st->paused;
+        quads = st->quads;
+        kicked = st->kicked;
+    }
+    pthread_mutex_unlock(&aeg88_mu);
+    if (!paused || kicked) return;
+    id win = ((id (*)(id, SEL))objc_msgSend)(qv, sel_registerName("window"));
+    if (atomic_fetch_add(&aeg88_kick_log_n, 1) < 16)
+        aeg88_log("qv=%04lx %s win=%d q=%d", (unsigned long)((uintptr_t)qv & 0xffff), why, win != NULL, quads);
+    if (win == NULL) return;
+    if (aeg88_have_aq && quads <= 0) return;
+    if (atomic_fetch_add(&aeg88_kick_n, 1) >= 24) return;
+    aeg88_in_kick = 1;
+    BOOL ok = orig_rs2(qv, sel_registerName("renderSynchronouslyWithImageQueueDiscard:inGroup:"), YES, NULL);
+    aeg88_in_kick = 0;
+    aeg88_log("qv=%04lx kick(%s,q=%d)=%d", (unsigned long)((uintptr_t)qv & 0xffff), why, quads, (int)ok);
+    if (ok) {
+        pthread_mutex_lock(&aeg88_mu);
+        st = aeg88_slot_locked(qv);
+        if (st) st->kicked = 1;
+        pthread_mutex_unlock(&aeg88_mu);
+    }
+}
+
 static void aeg88_set_paused(id qv, SEL cmd, BOOL paused)
 {
+    pthread_mutex_lock(&aeg88_mu);
+    struct aeg88_qv_state *st = aeg88_slot_locked(qv);
+    if (st) {
+        st->paused = paused ? 1 : 0;
+        if (!paused) st->kicked = 1;
+    }
+    pthread_mutex_unlock(&aeg88_mu);
     if (atomic_fetch_add(&aeg88_paused_n, 1) < 10)
         aeg88_log("qv=%04lx paused=%d", (unsigned long)((uintptr_t)qv & 0xffff), (int)paused);
     orig_set_paused(qv, cmd, paused);
+}
+
+static void aeg88_layout(id qv, SEL cmd)
+{
+    orig_layout(qv, cmd);
+    aeg88_try_kick(qv, "lo");
+}
+
+static void aeg88_move_win(id qv, SEL cmd)
+{
+    orig_move_win(qv, cmd);
+    aeg88_try_kick(qv, "mw");
+}
+
+static void aeg88_add_quad(id qv, SEL cmd, id quad)
+{
+    orig_add_quad(qv, cmd, quad);
+    pthread_mutex_lock(&aeg88_mu);
+    struct aeg88_qv_state *st = aeg88_slot_locked(qv);
+    if (st) st->quads++;
+    pthread_mutex_unlock(&aeg88_mu);
+    aeg88_try_kick(qv, "aq");
 }
 
 static BOOL aeg88_rs1(id qv, SEL cmd, BOOL discard)
@@ -289,7 +386,7 @@ static void aeg88_install_qv(void)
     Class qv = objc_getClass("CLKUIMetalQuadView");
     if (!qv) qv = objc_getClass("CLKUIQuadView");
     Class nuni = objc_getClass("NUNIAstronomyVistaView");
-    int h_p = 0, h_rs1 = 0, h_rs2 = 0, h_rs3 = 0, h_dc = 0, h_pr = 0, h_di = 0;
+    int h_p = 0, h_rs1 = 0, h_rs2 = 0, h_rs3 = 0, h_lo = 0, h_mw = 0, h_aq = 0;
     if (qv) {
         Method m;
         if ((m = aeg88_method_n(qv, "setPaused:", "v", 3, "Bc", NULL, NULL, NULL))) {
@@ -315,21 +412,34 @@ static void aeg88_install_qv(void)
         if ((m = aeg88_method_n(qv, "_displayAndCheckForDrawable:", "Bc", 3, "Bc", NULL, NULL, NULL))) {
             orig_dchk = (BOOL (*)(id, SEL, BOOL))method_getImplementation(m);
             sdr_replace(qv, m, (IMP)aeg88_dchk);
-            h_dc = 1;
         }
         if ((m = aeg88_method_n(qv, "_prepareAndRenderForTime:inGroup:checkForDrawable:completion:", "Bc", 6, "d", "@", "Bc", "@"))) {
             orig_prep = (BOOL (*)(id, SEL, double, id, BOOL, id))method_getImplementation(m);
             sdr_replace(qv, m, (IMP)aeg88_prep);
-            h_pr = 1;
         }
         if ((m = aeg88_method_n(qv, "discardContents", "v", 2, NULL, NULL, NULL, NULL))) {
             orig_disc = (void (*)(id, SEL))method_getImplementation(m);
             sdr_replace(qv, m, (IMP)aeg88_disc);
-            h_di = 1;
+        }
+        if ((m = aeg88_method_n(qv, "layoutSubviews", "v", 2, NULL, NULL, NULL, NULL))) {
+            orig_layout = (void (*)(id, SEL))method_getImplementation(m);
+            sdr_replace(qv, m, (IMP)aeg88_layout);
+            h_lo = 1;
+        }
+        if ((m = aeg88_method_n(qv, "didMoveToWindow", "v", 2, NULL, NULL, NULL, NULL))) {
+            orig_move_win = (void (*)(id, SEL))method_getImplementation(m);
+            sdr_replace(qv, m, (IMP)aeg88_move_win);
+            h_mw = 1;
+        }
+        if ((m = aeg88_method_n(qv, "addQuad:", "v", 3, "@", NULL, NULL, NULL))) {
+            orig_add_quad = (void (*)(id, SEL, id))method_getImplementation(m);
+            sdr_replace(qv, m, (IMP)aeg88_add_quad);
+            h_aq = 1;
+            aeg88_have_aq = 1;
         }
     }
-    aeg88_log("qv=%d nuni=%d h=p:%d,r1:%d,r2:%d,r3:%d,dc:%d,pr:%d,di:%d",
-              qv != NULL, nuni != NULL, h_p, h_rs1, h_rs2, h_rs3, h_dc, h_pr, h_di);
+    aeg88_log("qv=%d nuni=%d h=p:%d,r1:%d,r2:%d,r3:%d,lo:%d,mw:%d,aq:%d",
+              qv != NULL, nuni != NULL, h_p, h_rs1, h_rs2, h_rs3, h_lo, h_mw, h_aq);
 }
 
 static void sdr_format(id layer, SEL cmd, uintptr_t requested)
