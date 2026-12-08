@@ -1,0 +1,27 @@
+S21 Ultra (p3s): answer APPLE80211_IOC_RSSI_BOUNDS (106) for Wi-Fi auto-join
+(ported from pixel3-ios 0183, MIT). Without this, wifid keeps its +7 dBm
+default RSSI floor and refuses to auto-join saved networks after reboot.
+
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index 72f6a76..0b7d6bc 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -330,6 +330,18 @@ get(struct apple80211req *request)
+ 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
+ 		request->req_val = 1;
+ 		return 0;
++	case 106: {                             /* RSSI_BOUNDS (0224, from pixel3-ios 0183): auto-join floor */
++		/*
++		 * wifid reads RSSI_BOUNDS once at start; when refused it keeps a +7 dBm
++		 * default floor and rejects every known network after boot.
++		 */
++		struct {
++			uint32_t version;
++			int32_t min, max, threshold;
++		} answer = { .version = 1, .min = -100, .max = 0, .threshold = -80 };
++
++		return give(request, &answer, sizeof(answer));
++	}
+ 	case 27:
+ 	case 254: {                             /* the channels the radio may tune to */
+ 		struct apple80211_channels *answer;
