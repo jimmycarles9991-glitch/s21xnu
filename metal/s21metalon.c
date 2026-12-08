@@ -214,10 +214,6 @@ static _Thread_local int aeg88_in_kick;
 
 static void aeg88_set_size(id layer, SEL cmd, s21_cgsize_t sz)
 {
-    if (aeg88_in_kick && sz.width > 512.0 && sz.height > 512.0) {
-        sz.width = (double)((int)(sz.width / 3.0 + 0.5));
-        sz.height = (double)((int)(sz.height / 3.0 + 0.5));
-    }
     if (atomic_fetch_add(&aeg88_size_n, 1) < 10)
         aeg88_log("layer=%04lx size=%.0fx%.0f", (unsigned long)((uintptr_t)layer & 0xffff), sz.width, sz.height);
     orig_set_size(layer, cmd, sz);
