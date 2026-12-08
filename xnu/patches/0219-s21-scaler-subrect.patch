@@ -1,0 +1,250 @@
+0219: support src/dst sub-rects, fast 1:1 copy, targeted dcache clean, and quieter logging in AppleM2ScalerCSCDriver.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -211,7 +211,7 @@
+ }
+ 
+ static int
+-sc_transfer(uint32_t sid, uint32_t did, const char *caller, char *why, size_t whylen)
++sc_transfer(uint32_t sid, uint32_t did, const uint32_t *req, uint32_t req_sz, const char *caller, char *why, size_t whylen)
+ {
+ 	SweetSurface *s = sweet_surface_copy(sid), *d = sweet_surface_copy(did);
+ 	int ret = -1;
+@@ -228,88 +228,121 @@
+ 		snprintf(why, whylen, "plane layout out of range");
+ 	} else {
+ 		sc_dcache((uint8_t *)s->kernelAddress() + slo, slen, true);   /* GPU-written sources (snapshots) */
+-		uint32_t sw = sp[0].w, sh = sp[0].h, dw = dp[0].w, dh = dp[0].h;
++		uint32_t sx0 = 0, sy0 = 0, sw = sp[0].w, sh = sp[0].h;
++		uint32_t dx0 = 0, dy0 = 0, dw = dp[0].w, dh = dp[0].h;
++		if (req != NULL && req_sz >= 0x68) {
++			uint32_t rx = req[0x58 / 4], ry = req[0x5c / 4], rw = req[0x60 / 4], rh = req[0x64 / 4];
++			if (rw > 0 && rh > 0 && rx < dp[0].w && ry < dp[0].h) {
++				dx0 = rx;
++				dy0 = ry;
++				dw = (rx + rw <= dp[0].w) ? rw : (dp[0].w - rx);
++				dh = (ry + rh <= dp[0].h) ? rh : (dp[0].h - ry);
++			}
++			uint32_t srx = req[0x28 / 4] >> 16, sry = req[0x30 / 4] >> 16;
++			uint32_t srw = req[0x38 / 4] >> 16, srh = req[0x40 / 4] >> 16;
++			if (srw > 0 && srh > 0 && srx < sp[0].w && sry < sp[0].h) {
++				sx0 = srx;
++				sy0 = sry;
++				sw = (srx + srw <= sp[0].w) ? srw : (sp[0].w - srx);
++				sh = (sry + srh <= sp[0].h) ? srh : (sp[0].h - sry);
++			}
++		}
+ 		uint32_t xs = (uint32_t)(((uint64_t)sw << 16) / (dw ? dw : 1)), ys = (uint32_t)(((uint64_t)sh << 16) / (dh ? dh : 1));
+ 		struct sc_thumb_grid thumb;
+ 		struct sc_thumb_grid source;
+-		bool probe = sc_thumb_wanted(caller, sk, dk, sp[0], dp[0]);
++		bool probe = (dx0 == 0 && dy0 == 0 && dw == dp[0].w && dh == dp[0].h) &&
++		    sc_thumb_wanted(caller, sk, dk, sp[0], dp[0]);
+ 		if (probe) {
+ 			sc_thumb_sample(sp[0], dw, dh, xs, ys, thumb);
+ 			/* the source itself, at the S21GRID78 points: the digest that names it */
+ 			sc_thumb_sample(sp[0], sp[0].w, sp[0].h, 1U << 16, 1U << 16, source);
+ 		}
+ 		struct sc_mat m;
+-		sc_matrix(sk, sh, &m);
++		sc_matrix(sk, sp[0].h, &m);
+ 		bool dfull = dk == SC_YUV_F;
+-		for (uint32_t y = 0; y < dh; y++) {
+-			uint32_t sy = (uint32_t)(((uint64_t)y * ys) >> 16);
+-			if (sy >= sh) {
+-				sy = sh - 1;
+-			}
+-			const uint8_t *s0 = sp[0].p + (uint64_t)sy * sp[0].bpr;
+-			const uint8_t *s1 = SC_ONE_PLANE(sk) ? NULL : sp[1].p + (uint64_t)(sy >> 1) * sp[1].bpr;
+-			uint8_t *d0 = dp[0].p + (uint64_t)y * dp[0].bpr;
+-			uint8_t *d1 = SC_ONE_PLANE(dk) ? NULL : dp[1].p + (uint64_t)(y >> 1) * dp[1].bpr;
+-			uint32_t fx = 0;
+-			for (uint32_t x = 0; x < dw; x++, fx += xs) {
+-				uint32_t sx = fx >> 16;
+-				if (sx >= sw) {
+-					sx = sw - 1;
+-				}
+-				int R, G, B;
+-				if (sk == SC_W30R && dk == SC_W30R) {
+-					/* the same format: the 32-bit word as it is */
+-					*(uint32_t *)(d0 + (uint64_t)x * 4) = *(const uint32_t *)(s0 + (uint64_t)sx * 4);
+-					continue;
+-				}
+-				if (sk == SC_W30R) {
+-					uint32_t w = *(const uint32_t *)(s0 + (uint64_t)sx * 4);
+-					R = sc_c8((((int)((w >> 20) & 0x3FFU) - 384) * 255 + 255) / 511);
+-					G = sc_c8((((int)((w >> 10) & 0x3FFU) - 384) * 255 + 255) / 511);
+-					B = sc_c8((((int)(w & 0x3FFU) - 384) * 255 + 255) / 511);
+-				} else if (sk == SC_BGRA) {
+-					B = s0[sx * 4];
+-					G = s0[sx * 4 + 1];
+-					R = s0[sx * 4 + 2];
+-				} else if (!SC_ONE_PLANE(dk)) {
+-					/* YCbCr -> YCbCr: planes copied as they are (no matrix change between 420v and 420f) */
+-					d0[x] = s0[sx];
+-					if (d1 && !(y & 1) && !(x & 1)) {
+-						d1[x] = s1[sx & ~1U];
+-						d1[x + 1] = s1[(sx & ~1U) + 1];
+-					}
+-					continue;
+-				} else {
+-					int Y = ((int)s0[sx] - m.yo) * m.ky, U = (int)s1[sx & ~1U] - 128, V = (int)s1[(sx & ~1U) + 1] - 128;
+-					R = (Y + m.crr * V + 128) >> 8;
+-					G = (Y - m.cbg * U - m.crg * V + 128) >> 8;
+-					B = (Y + m.cbb * U + 128) >> 8;
++		if (((sk == SC_BGRA && dk == SC_BGRA) || (sk == SC_W30R && dk == SC_W30R)) && sw == dw && sh == dh) {
++			for (uint32_t y = 0; y < dh; y++) {
++				memcpy(dp[0].p + (uint64_t)(dy0 + y) * dp[0].bpr + (uint64_t)dx0 * 4,
++				    sp[0].p + (uint64_t)(sy0 + y) * sp[0].bpr + (uint64_t)sx0 * 4,
++				    (size_t)dw * 4);
++			}
++		} else {
++			for (uint32_t y = 0; y < dh; y++) {
++				uint32_t dy = dy0 + y;
++				uint32_t sy = sy0 + (uint32_t)(((uint64_t)y * ys) >> 16);
++				if (sy >= sy0 + sh) {
++					sy = sy0 + sh - 1;
+ 				}
+-				if (dk == SC_W30R) {
+-					uint32_t r10 = 384U + ((uint32_t)sc_c8(R) * 511U + 127U) / 255U;
+-					uint32_t g10 = 384U + ((uint32_t)sc_c8(G) * 511U + 127U) / 255U;
+-					uint32_t b10 = 384U + ((uint32_t)sc_c8(B) * 511U + 127U) / 255U;
+-					*(uint32_t *)(d0 + (uint64_t)x * 4) = (r10 << 20) | (g10 << 10) | b10;
+-				} else if (dk == SC_BGRA) {
+-					uint32_t v = 0xFF000000U | ((uint32_t)sc_c8(R) << 16) | ((uint32_t)sc_c8(G) << 8) | sc_c8(B);
+-					if (sk == SC_BGRA) {
+-						v = (v & 0x00FFFFFFU) | ((uint32_t)s0[sx * 4 + 3] << 24);
+-					}
+-					*(uint32_t *)(d0 + (uint64_t)x * 4) = v;
+-				} else {
+-					/* RGB -> YCbCr (BT.601) */
+-					int Yv = dfull ? (77 * R + 150 * G + 29 * B + 128) >> 8 : ((66 * R + 129 * G + 25 * B + 128) >> 8) + 16;
+-					d0[x] = sc_c8(Yv);
+-					if (d1 && !(y & 1) && !(x & 1)) {
+-						int Cb = dfull ? ((-43 * R - 85 * G + 128 * B + 128) >> 8) + 128 : ((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128;
+-						int Cr = dfull ? ((128 * R - 107 * G - 21 * B + 128) >> 8) + 128 : ((112 * R - 94 * G - 18 * B + 128) >> 8) + 128;
+-						d1[x] = sc_c8(Cb);
+-						d1[x + 1] = sc_c8(Cr);
++				const uint8_t *s0 = sp[0].p + (uint64_t)sy * sp[0].bpr;
++				const uint8_t *s1 = SC_ONE_PLANE(sk) ? NULL : sp[1].p + (uint64_t)(sy >> 1) * sp[1].bpr;
++				uint8_t *d0 = dp[0].p + (uint64_t)dy * dp[0].bpr;
++				uint8_t *d1 = SC_ONE_PLANE(dk) ? NULL : dp[1].p + (uint64_t)(dy >> 1) * dp[1].bpr;
++				uint32_t fx = 0;
++				for (uint32_t x = 0; x < dw; x++, fx += xs) {
++					uint32_t dx = dx0 + x;
++					uint32_t sx = sx0 + (fx >> 16);
++					if (sx >= sx0 + sw) {
++						sx = sx0 + sw - 1;
++					}
++					int R, G, B;
++					if (sk == SC_W30R && dk == SC_W30R) {
++						/* the same format: the 32-bit word as it is */
++						*(uint32_t *)(d0 + (uint64_t)dx * 4) = *(const uint32_t *)(s0 + (uint64_t)sx * 4);
++						continue;
++					}
++					if (sk == SC_W30R) {
++						uint32_t w = *(const uint32_t *)(s0 + (uint64_t)sx * 4);
++						R = sc_c8((((int)((w >> 20) & 0x3FFU) - 384) * 255 + 255) / 511);
++						G = sc_c8((((int)((w >> 10) & 0x3FFU) - 384) * 255 + 255) / 511);
++						B = sc_c8((((int)(w & 0x3FFU) - 384) * 255 + 255) / 511);
++					} else if (sk == SC_BGRA) {
++						B = s0[sx * 4];
++						G = s0[sx * 4 + 1];
++						R = s0[sx * 4 + 2];
++					} else if (!SC_ONE_PLANE(dk)) {
++						/* YCbCr -> YCbCr: planes copied as they are (no matrix change between 420v and 420f) */
++						d0[dx] = s0[sx];
++						if (d1 && !(dy & 1) && !(dx & 1)) {
++							d1[dx] = s1[sx & ~1U];
++							d1[dx + 1] = s1[(sx & ~1U) + 1];
++						}
++						continue;
++					} else {
++						int Y = ((int)s0[sx] - m.yo) * m.ky, U = (int)s1[sx & ~1U] - 128, V = (int)s1[(sx & ~1U) + 1] - 128;
++						R = (Y + m.crr * V + 128) >> 8;
++						G = (Y - m.cbg * U - m.crg * V + 128) >> 8;
++						B = (Y + m.cbb * U + 128) >> 8;
++					}
++					if (dk == SC_W30R) {
++						uint32_t r10 = 384U + ((uint32_t)sc_c8(R) * 511U + 127U) / 255U;
++						uint32_t g10 = 384U + ((uint32_t)sc_c8(G) * 511U + 127U) / 255U;
++						uint32_t b10 = 384U + ((uint32_t)sc_c8(B) * 511U + 127U) / 255U;
++						*(uint32_t *)(d0 + (uint64_t)dx * 4) = (r10 << 20) | (g10 << 10) | b10;
++					} else if (dk == SC_BGRA) {
++						uint32_t v = 0xFF000000U | ((uint32_t)sc_c8(R) << 16) | ((uint32_t)sc_c8(G) << 8) | sc_c8(B);
++						if (sk == SC_BGRA) {
++							v = (v & 0x00FFFFFFU) | ((uint32_t)s0[sx * 4 + 3] << 24);
++						}
++						*(uint32_t *)(d0 + (uint64_t)dx * 4) = v;
++					} else {
++						/* RGB -> YCbCr (BT.601) */
++						int Yv = dfull ? (77 * R + 150 * G + 29 * B + 128) >> 8 : ((66 * R + 129 * G + 25 * B + 128) >> 8) + 16;
++						d0[dx] = sc_c8(Yv);
++						if (d1 && !(dy & 1) && !(dx & 1)) {
++							int Cb = dfull ? ((-43 * R - 85 * G + 128 * B + 128) >> 8) + 128 : ((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128;
++							int Cr = dfull ? ((128 * R - 107 * G - 21 * B + 128) >> 8) + 128 : ((112 * R - 94 * G - 18 * B + 128) >> 8) + 128;
++							d1[dx] = sc_c8(Cb);
++							d1[dx + 1] = sc_c8(Cr);
++						}
+ 					}
+ 				}
+ 			}
+ 		}
+-		sc_dcache((uint8_t *)d->kernelAddress() + dlo, dlen, false);
++		if (SC_ONE_PLANE(dk)) {
++			sc_dcache(dp[0].p + (uint64_t)dy0 * dp[0].bpr, (uint64_t)dh * dp[0].bpr, false);
++		} else {
++			sc_dcache((uint8_t *)d->kernelAddress() + dlo, dlen, false);
++		}
+ 		if (probe) {
+ 			sc_thumb_report(caller, sid, did, dp[0], thumb, sp[0], source);
+ 		}
+@@ -330,11 +363,14 @@
+ 		return false;
+ 	}
+ 	fTask = owningTask;
+-	char line[96];
+-	char name[20] = "?";
+-	proc_selfname(name, sizeof(name));   /* the opening process (IOServiceOpen runs in its context) */
+-	snprintf(line, sizeof(line), "fb scaler open by %s type %u", name, (unsigned)type);
+-	sweet_mali_log_str(line);
++	static uint32_t open_logs;
++	if (++open_logs <= 4) {
++		char line[96];
++		char name[20] = "?";
++		proc_selfname(name, sizeof(name));   /* the opening process (IOServiceOpen runs in its context) */
++		snprintf(line, sizeof(line), "fb scaler open by %s type %u", name, (unsigned)type);
++		sweet_mali_log_str(line);
++	}
+ 	return true;
+ }
+ 
+@@ -362,7 +398,7 @@
+ 		uint64_t t0 = mach_absolute_time();
+ 		char pn[20] = "?";
+ 		proc_selfname(pn, sizeof(pn));
+-		int r = sc_transfer(w[0], w[1], pn, why, sizeof(why));
++		int r = sc_transfer(w[0], w[1], w, args->structureInputSize, pn, why, sizeof(why));
+ 		static uint32_t nt, nfail;
+ 		nt++;
+ 		if (r) {
+@@ -383,7 +419,7 @@
+ 				break;
+ 			}
+ 		}
+-		bool say = slot >= 0 && ++pcount[slot] <= 8;
++		bool say = slot >= 0 && ++pcount[slot] <= 2;
+ 		if (say || (r && nfail <= 12) || (nt % 1000) == 0) {
+ 			uint64_t ns = 0;
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+@@ -416,7 +452,7 @@
+ 		}
+ 		return kIOReturnSuccess;
+ 	}
+-	if (n <= 24) {
++	if (n <= 4) {
+ 		/* selector, scalar/struct sizes, first scalars and the first 24 words of the struct input */
+ 		char line[176];
+ 		int L = snprintf(line, sizeof(line), "fb scaler sel %u in %u/%u out %u/%u", selector, args->scalarInputCount,

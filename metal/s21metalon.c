@@ -115,48 +115,23 @@ static void (*original_format)(id, SEL, uintptr_t);
 static void (*original_edr)(id, SEL, BOOL);
 static id (*original_drawable)(id, SEL);
 
-typedef struct {
-    double width;
-    double height;
-} s21_cgsize_t;
-
 static atomic_uint aeg88_messages;
 static atomic_uint aeg88_qv_inited;
-static atomic_uint aeg88_size_n;
-static atomic_uint aeg88_pwt_n;
-static atomic_uint aeg88_disp_n;
-static atomic_uint aeg88_paused_n;
-static atomic_uint aeg88_rs1_n;
-static atomic_uint aeg88_rs2_n;
-static atomic_uint aeg88_rs3_n;
-static atomic_uint aeg88_dchk_n;
-static atomic_uint aeg88_prep_n;
-static atomic_uint aeg88_disc_n;
-
-static void (*orig_set_size)(id, SEL, s21_cgsize_t);
-static void (*orig_set_pwt)(id, SEL, BOOL);
-static void (*orig_layer_disp)(id, SEL);
 static void (*orig_set_paused)(id, SEL, BOOL);
-static BOOL (*orig_rs1)(id, SEL, BOOL);
 static BOOL (*orig_rs2)(id, SEL, BOOL, id);
-static BOOL (*orig_rs3)(id, SEL, BOOL, id, id);
-static BOOL (*orig_dchk)(id, SEL, BOOL);
-static BOOL (*orig_prep)(id, SEL, double, id, BOOL, id);
-static void (*orig_disc)(id, SEL);
+static void (*orig_layout)(id, SEL);
+static void (*orig_move_win)(id, SEL);
+static void (*orig_add_quad)(id, SEL, id);
+static int aeg88_have_aq;
+static atomic_uint aeg88_kick_n;
+static pthread_mutex_t aeg88_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int aeg88_in_kick;
 
 static io_connect_t aeg88_conn = IO_OBJECT_NULL;
 static atomic_int aeg88_conn_tried;
 
-static void aeg88_log(const char *format, ...)
+static void s21_mali_log_line(const char *line)
 {
-    if (atomic_fetch_add(&aeg88_messages, 1) >= 48) return;
-    char body[120];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(body, sizeof(body), format, args);
-    va_end(args);
-    char line[150];
-    snprintf(line, sizeof(line), "S21AEG88[%d]: %s", (int)getpid(), body);
     fprintf(stderr, "%s\n", line);
     if (aeg88_conn == IO_OBJECT_NULL && atomic_exchange(&aeg88_conn_tried, 1) == 0) {
         io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("SweetMali"));
@@ -171,23 +146,28 @@ static void aeg88_log(const char *format, ...)
         IOConnectCallMethod(aeg88_conn, 5, NULL, 0, line, strlen(line), NULL, NULL, NULL, NULL);
 }
 
+static void aeg88_log(const char *format, ...)
+{
+    if (atomic_fetch_add(&aeg88_messages, 1) >= 8) return;
+    char body[120];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(body, sizeof(body), format, args);
+    va_end(args);
+    char line[150];
+    snprintf(line, sizeof(line), "S21AEG88[%d]: %s", (int)getpid(), body);
+    s21_mali_log_line(line);
+}
+
 static void sdr_log(const char *format, ...)
 {
-    if (atomic_fetch_add(&sdr_messages, 1) >= 24) return;
+    if (atomic_fetch_add(&sdr_messages, 1) >= 8) return;
     char line[150];
     va_list args;
     va_start(args, format);
     vsnprintf(line, sizeof(line), format, args);
     va_end(args);
-    fprintf(stderr, "%s\n", line);
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("SweetMali"));
-    if (!service) return;
-    io_connect_t connection = IO_OBJECT_NULL;
-    if (IOServiceOpen(service, mach_task_self(), 0, &connection) == KERN_SUCCESS) {
-        IOConnectCallMethod(connection, 5, NULL, 0, line, strlen(line), NULL, NULL, NULL, NULL);
-        IOServiceClose(connection);
-    }
-    IOObjectRelease(service);
+    s21_mali_log_line(line);
 }
 
 static Method sdr_method(Class c, const char *name, char ret, const char *arg);
@@ -209,37 +189,6 @@ static Method aeg88_method_n(Class c, const char *name, const char *ret_chars, u
     }
     return m;
 }
-
-static _Thread_local int aeg88_in_kick;
-
-static void aeg88_set_size(id layer, SEL cmd, s21_cgsize_t sz)
-{
-    if (atomic_fetch_add(&aeg88_size_n, 1) < 10)
-        aeg88_log("layer=%04lx size=%.0fx%.0f", (unsigned long)((uintptr_t)layer & 0xffff), sz.width, sz.height);
-    orig_set_size(layer, cmd, sz);
-}
-
-static void aeg88_set_pwt(id layer, SEL cmd, BOOL pwt)
-{
-    if (atomic_fetch_add(&aeg88_pwt_n, 1) < 6)
-        aeg88_log("layer=%04lx pwt=%d", (unsigned long)((uintptr_t)layer & 0xffff), (int)pwt);
-    orig_set_pwt(layer, cmd, pwt);
-}
-
-static void aeg88_layer_disp(id layer, SEL cmd)
-{
-    if (atomic_fetch_add(&aeg88_disp_n, 1) < 6)
-        aeg88_log("layer=%04lx display", (unsigned long)((uintptr_t)layer & 0xffff));
-    orig_layer_disp(layer, cmd);
-}
-
-static void (*orig_layout)(id, SEL);
-static void (*orig_move_win)(id, SEL);
-static void (*orig_add_quad)(id, SEL, id);
-static int aeg88_have_aq;
-static atomic_uint aeg88_kick_log_n;
-static atomic_uint aeg88_kick_n;
-static pthread_mutex_t aeg88_mu = PTHREAD_MUTEX_INITIALIZER;
 
 struct aeg88_qv_state {
     void *qv;
@@ -267,7 +216,7 @@ static struct aeg88_qv_state *aeg88_slot_locked(id qv)
     return NULL;
 }
 
-static void aeg88_try_kick(id qv, const char *why)
+static void aeg88_try_kick(id qv)
 {
     if (aeg88_in_kick || orig_rs2 == NULL) return;
     int paused = 0, quads = 0, kicked = 0;
@@ -281,15 +230,12 @@ static void aeg88_try_kick(id qv, const char *why)
     pthread_mutex_unlock(&aeg88_mu);
     if (!paused || kicked) return;
     id win = ((id (*)(id, SEL))objc_msgSend)(qv, sel_registerName("window"));
-    if (atomic_fetch_add(&aeg88_kick_log_n, 1) < 16)
-        aeg88_log("qv=%04lx %s win=%d q=%d", (unsigned long)((uintptr_t)qv & 0xffff), why, win != NULL, quads);
     if (win == NULL) return;
     if (aeg88_have_aq && quads <= 0) return;
     if (atomic_fetch_add(&aeg88_kick_n, 1) >= 24) return;
     aeg88_in_kick = 1;
     BOOL ok = orig_rs2(qv, sel_registerName("renderSynchronouslyWithImageQueueDiscard:inGroup:"), YES, NULL);
     aeg88_in_kick = 0;
-    aeg88_log("qv=%04lx kick(%s,q=%d)=%d", (unsigned long)((uintptr_t)qv & 0xffff), why, quads, (int)ok);
     if (ok) {
         pthread_mutex_lock(&aeg88_mu);
         st = aeg88_slot_locked(qv);
@@ -307,21 +253,19 @@ static void aeg88_set_paused(id qv, SEL cmd, BOOL paused)
         if (!paused) st->kicked = 1;
     }
     pthread_mutex_unlock(&aeg88_mu);
-    if (atomic_fetch_add(&aeg88_paused_n, 1) < 10)
-        aeg88_log("qv=%04lx paused=%d", (unsigned long)((uintptr_t)qv & 0xffff), (int)paused);
     orig_set_paused(qv, cmd, paused);
 }
 
 static void aeg88_layout(id qv, SEL cmd)
 {
     orig_layout(qv, cmd);
-    aeg88_try_kick(qv, "lo");
+    aeg88_try_kick(qv);
 }
 
 static void aeg88_move_win(id qv, SEL cmd)
 {
     orig_move_win(qv, cmd);
-    aeg88_try_kick(qv, "mw");
+    aeg88_try_kick(qv);
 }
 
 static void aeg88_add_quad(id qv, SEL cmd, id quad)
@@ -331,54 +275,7 @@ static void aeg88_add_quad(id qv, SEL cmd, id quad)
     struct aeg88_qv_state *st = aeg88_slot_locked(qv);
     if (st) st->quads++;
     pthread_mutex_unlock(&aeg88_mu);
-    aeg88_try_kick(qv, "aq");
-}
-
-static BOOL aeg88_rs1(id qv, SEL cmd, BOOL discard)
-{
-    BOOL r = orig_rs1(qv, cmd, discard);
-    if (atomic_fetch_add(&aeg88_rs1_n, 1) < 8)
-        aeg88_log("qv=%04lx rs1(%d)=%d", (unsigned long)((uintptr_t)qv & 0xffff), (int)discard, (int)r);
-    return r;
-}
-
-static BOOL aeg88_rs2(id qv, SEL cmd, BOOL discard, id grp)
-{
-    BOOL r = orig_rs2(qv, cmd, discard, grp);
-    if (atomic_fetch_add(&aeg88_rs2_n, 1) < 8)
-        aeg88_log("qv=%04lx rs2(%d,g=%d)=%d", (unsigned long)((uintptr_t)qv & 0xffff), (int)discard, grp != NULL, (int)r);
-    return r;
-}
-
-static BOOL aeg88_rs3(id qv, SEL cmd, BOOL discard, id grp, id blk)
-{
-    BOOL r = orig_rs3(qv, cmd, discard, grp, blk);
-    if (atomic_fetch_add(&aeg88_rs3_n, 1) < 8)
-        aeg88_log("qv=%04lx rs3(%d,g=%d,b=%d)=%d", (unsigned long)((uintptr_t)qv & 0xffff), (int)discard, grp != NULL, blk != NULL, (int)r);
-    return r;
-}
-
-static BOOL aeg88_dchk(id qv, SEL cmd, BOOL check)
-{
-    BOOL r = orig_dchk(qv, cmd, check);
-    if (atomic_fetch_add(&aeg88_dchk_n, 1) < 8)
-        aeg88_log("qv=%04lx dchk(%d)=%d", (unsigned long)((uintptr_t)qv & 0xffff), (int)check, (int)r);
-    return r;
-}
-
-static BOOL aeg88_prep(id qv, SEL cmd, double t, id grp, BOOL check, id blk)
-{
-    BOOL r = orig_prep(qv, cmd, t, grp, check, blk);
-    if (atomic_fetch_add(&aeg88_prep_n, 1) < 8)
-        aeg88_log("qv=%04lx prep(t=%.1f,chk=%d)=%d", (unsigned long)((uintptr_t)qv & 0xffff), t, (int)check, (int)r);
-    return r;
-}
-
-static void aeg88_disc(id qv, SEL cmd)
-{
-    if (atomic_fetch_add(&aeg88_disc_n, 1) < 6)
-        aeg88_log("qv=%04lx discardContents", (unsigned long)((uintptr_t)qv & 0xffff));
-    orig_disc(qv, cmd);
+    aeg88_try_kick(qv);
 }
 
 static void aeg88_install_qv(void)
@@ -386,8 +283,7 @@ static void aeg88_install_qv(void)
     if (atomic_exchange(&aeg88_qv_inited, 1) != 0) return;
     Class qv = objc_getClass("CLKUIMetalQuadView");
     if (!qv) qv = objc_getClass("CLKUIQuadView");
-    Class nuni = objc_getClass("NUNIAstronomyVistaView");
-    int h_p = 0, h_rs1 = 0, h_rs2 = 0, h_rs3 = 0, h_lo = 0, h_mw = 0, h_aq = 0;
+    int h_p = 0, h_rs2 = 0, h_lo = 0, h_mw = 0, h_aq = 0;
     if (qv) {
         Method m;
         if ((m = aeg88_method_n(qv, "setPaused:", "v", 3, "Bc", NULL, NULL, NULL))) {
@@ -395,32 +291,9 @@ static void aeg88_install_qv(void)
             sdr_replace(qv, m, (IMP)aeg88_set_paused);
             h_p = 1;
         }
-        if ((m = aeg88_method_n(qv, "renderSynchronouslyWithImageQueueDiscard:", "Bc", 3, "Bc", NULL, NULL, NULL))) {
-            orig_rs1 = (BOOL (*)(id, SEL, BOOL))method_getImplementation(m);
-            sdr_replace(qv, m, (IMP)aeg88_rs1);
-            h_rs1 = 1;
-        }
         if ((m = aeg88_method_n(qv, "renderSynchronouslyWithImageQueueDiscard:inGroup:", "Bc", 4, "Bc", "@", NULL, NULL))) {
             orig_rs2 = (BOOL (*)(id, SEL, BOOL, id))method_getImplementation(m);
-            sdr_replace(qv, m, (IMP)aeg88_rs2);
             h_rs2 = 1;
-        }
-        if ((m = aeg88_method_n(qv, "renderSynchronouslyWithImageQueueDiscard:inGroup:completion:", "Bc", 5, "Bc", "@", "@", NULL))) {
-            orig_rs3 = (BOOL (*)(id, SEL, BOOL, id, id))method_getImplementation(m);
-            sdr_replace(qv, m, (IMP)aeg88_rs3);
-            h_rs3 = 1;
-        }
-        if ((m = aeg88_method_n(qv, "_displayAndCheckForDrawable:", "Bc", 3, "Bc", NULL, NULL, NULL))) {
-            orig_dchk = (BOOL (*)(id, SEL, BOOL))method_getImplementation(m);
-            sdr_replace(qv, m, (IMP)aeg88_dchk);
-        }
-        if ((m = aeg88_method_n(qv, "_prepareAndRenderForTime:inGroup:checkForDrawable:completion:", "Bc", 6, "d", "@", "Bc", "@"))) {
-            orig_prep = (BOOL (*)(id, SEL, double, id, BOOL, id))method_getImplementation(m);
-            sdr_replace(qv, m, (IMP)aeg88_prep);
-        }
-        if ((m = aeg88_method_n(qv, "discardContents", "v", 2, NULL, NULL, NULL, NULL))) {
-            orig_disc = (void (*)(id, SEL))method_getImplementation(m);
-            sdr_replace(qv, m, (IMP)aeg88_disc);
         }
         if ((m = aeg88_method_n(qv, "layoutSubviews", "v", 2, NULL, NULL, NULL, NULL))) {
             orig_layout = (void (*)(id, SEL))method_getImplementation(m);
@@ -439,26 +312,24 @@ static void aeg88_install_qv(void)
             aeg88_have_aq = 1;
         }
     }
-    aeg88_log("qv=%d nuni=%d h=p:%d,r1:%d,r2:%d,r3:%d,lo:%d,mw:%d,aq:%d",
-              qv != NULL, nuni != NULL, h_p, h_rs1, h_rs2, h_rs3, h_lo, h_mw, h_aq);
+    aeg88_log("qv=%d h=p:%d,r2:%d,lo:%d,mw:%d,aq:%d", qv != NULL, h_p, h_rs2, h_lo, h_mw, h_aq);
 }
 
 static void sdr_format(id layer, SEL cmd, uintptr_t requested)
 {
     aeg88_install_qv();
     uintptr_t effective = s21_poster_sdr_format(requested);
-    sdr_log("S21SDR68: pixelFormat %lu -> %lu", (unsigned long)requested, (unsigned long)effective);
     original_format(layer, cmd, effective);
 }
 static void sdr_edr(id layer, SEL cmd, BOOL requested)
 {
-    sdr_log("S21SDR68: extended range %d -> 0", (int)requested);
+    (void)requested;
     original_edr(layer, cmd, NO);
 }
 static id sdr_drawable(id layer, SEL cmd)
 {
     id result = original_drawable(layer, cmd);
-    sdr_log("S21SDR68: nextDrawable %s", result ? "non-nil" : "nil");
+    if (!result) sdr_log("S21SDR68: nextDrawable nil");
     return result;
 }
 /* Validate the method type, and add an override if it was inherited. Never modify
@@ -490,22 +361,9 @@ static void sdr_install(void)
     Method f = sdr_method(c, "setPixelFormat:", 'v', "Q");
     Method e = sdr_method(c, "setWantsExtendedDynamicRangeContent:", 'v', "Bc");
     Method d = sdr_method(c, "nextDrawable", '@', NULL);
-    Method sz = aeg88_method_n(c, "setDrawableSize:", "v", 3, "{", NULL, NULL, NULL);
-    Method pw = sdr_method(c, "setPresentsWithTransaction:", 'v', "Bc");
-    Method dp = sdr_method(c, "display", 'v', NULL);
     if (f) { original_format = (void (*)(id, SEL, uintptr_t))method_getImplementation(f); sdr_replace(c, f, (IMP)sdr_format); }
     if (e) { original_edr = (void (*)(id, SEL, BOOL))method_getImplementation(e); sdr_replace(c, e, (IMP)sdr_edr); }
     if (d) { original_drawable = (id (*)(id, SEL))method_getImplementation(d); sdr_replace(c, d, (IMP)sdr_drawable); }
-    if (sz) {
-        char enc[64];
-        method_getArgumentType(sz, 2, enc, sizeof(enc));
-        if (strstr(enc, "=dd}") != NULL) {
-            orig_set_size = (void (*)(id, SEL, s21_cgsize_t))method_getImplementation(sz);
-            sdr_replace(c, sz, (IMP)aeg88_set_size);
-        }
-    }
-    if (pw) { orig_set_pwt = (void (*)(id, SEL, BOOL))method_getImplementation(pw); sdr_replace(c, pw, (IMP)aeg88_set_pwt); }
-    if (dp) { orig_layer_disp = (void (*)(id, SEL))method_getImplementation(dp); sdr_replace(c, dp, (IMP)aeg88_layer_disp); }
     sdr_log("S21SDR68: Aegir hooks format=%d edr=%d drawable=%d", f != NULL, e != NULL, d != NULL);
 }
 
