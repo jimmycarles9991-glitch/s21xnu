@@ -53,7 +53,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 diff --git a/bsd/dev/s21_eagl.c b/bsd/dev/s21_eagl.c
 --- a/bsd/dev/s21_eagl.c
 +++ b/bsd/dev/s21_eagl.c
-@@ -64,6 +64,7 @@
+@@ -64,7 +64,8 @@
  	"/GradientPosterExtension.appex/",
  	"/PhotosPosterProvider.appex/",
  	"/EmojiPosterExtension.appex/",
