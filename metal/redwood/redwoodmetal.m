@@ -3500,7 +3500,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	    initWithRedwoodDevice:self render:render info:&info descriptor:descriptor];
 
 #ifdef S21
-	if (made != nil && s21_poster_sdr_process(getprogname()) &&
+	if (0 && made != nil && s21_poster_sdr_process(getprogname()) &&
 	    [[vertex name] isEqualToString:@"aegir_pass_vsh"] &&
 	    [[fragment name] isEqualToString:@"aegir_starfield_fsh"]) {
 		/* Keep the real vertex module, constants and fixed pipeline state. The
