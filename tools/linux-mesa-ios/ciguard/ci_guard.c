@@ -136,9 +136,11 @@ static bool poster_diag_report(const char *kind, uintptr_t index, uintptr_t coun
 
 static id poster_dict(id self, SEL cmd, const id *objects, const id *keys, uintptr_t n)
 {
-    if (objects && keys && n <= 64) {
+    if (objects && keys && n > 0 && n <= 64) {
+        bool has_nil = false;
         for (uintptr_t i = 0; i < n; i++) {
             if (!objects[i] || !keys[i]) {
+                has_nil = true;
                 if (poster_diag_report(!objects[i] ? "dictionary value" : "dictionary key", i, n)
                     && keys[i]) {
                     say("S21DIAG69: %s key class %.60s", getprogname(), object_getClassName(keys[i]));
@@ -154,6 +156,38 @@ static id poster_dict(id self, SEL cmd, const id *objects, const id *keys, uintp
                     }
                 }
                 break;
+            }
+        }
+        /* S21PBD108: PosterBoard builds @{ kCARendererColorSpace, kCARendererMetalCommandQueue: nil,
+         * kCARendererFlags } when Metal is absent and crashes with NSInvalidArgumentException (sig 6),
+         * killing all poster extensions with sig 15. Strip the nil kCARendererMetalCommandQueue pair
+         * so CARenderer falls back cleanly to non-Metal snapshotting. */
+        if (has_nil && strcmp(getprogname(), "PosterBoard") == 0) {
+            id f_objs[64], f_keys[64];
+            uintptr_t fn = 0;
+            bool stripped_mcq = false;
+            SEL utf8 = sel_registerName("UTF8String");
+            for (uintptr_t k = 0; k < n; k++) {
+                if (objects[k] && keys[k]) {
+                    f_objs[fn] = objects[k];
+                    f_keys[fn] = keys[k];
+                    fn++;
+                } else if (!objects[k] && keys[k] &&
+                           strcmp(object_getClassName(keys[k]), "__NSCFConstantString") == 0) {
+                    IMP imp = class_getMethodImplementation(object_getClass(keys[k]), utf8);
+                    const char *kn = imp ? ((const char *(*)(id, SEL))imp)(keys[k], utf8) : NULL;
+                    if (kn && strcmp(kn, "kCARendererMetalCommandQueue") == 0) {
+                        stripped_mcq = true;
+                    }
+                }
+            }
+            if (stripped_mcq) {
+                static int strip_logged;
+                if (strip_logged++ < 8) {
+                    say("S21PBD108: PosterBoard stripped nil kCARendererMetalCommandQueue (%lu->%lu)",
+                        (unsigned long)n, (unsigned long)fn);
+                }
+                return poster_dict_orig(self, cmd, f_objs, f_keys, fn);
             }
         }
     }

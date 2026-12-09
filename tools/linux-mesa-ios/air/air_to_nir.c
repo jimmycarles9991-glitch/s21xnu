@@ -2649,6 +2649,16 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return false;
       if (!*slot) {
          /* a field of an undef aggregate */
+         if (in->base.type && (in->base.type->kind == AIR_TYPE_STRUCT ||
+                               in->base.type->kind == AIR_TYPE_ARRAY)) {
+            struct air_constant u = { .base = { .kind = AIR_VALUE_CONSTANT, .type = in->base.type },
+                                      .ckind = AIR_CONST_UNDEF };
+            struct air_val *uv = air_constant_val(c, &u);
+            if (!uv)
+               return false;
+            air_set(c, &in->base, uv);
+            return true;
+         }
          air_set(c, &in->base,
                  air_val_ssa(c, nir_undef(&c->b, air_nir_components(in->base.type),
                                           air_nir_bit_size(c, in->base.type))));
@@ -2786,6 +2796,160 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/* S21AIR108: recursive flattening of aggregate (struct / array) callee return types
+ * into leaf NIR out-parameters, so module helpers returning structs containing arrays
+ * (e.g. PridePosterExtension's setup compute shader) pass every element cleanly. */
+#define S21_RET_MAX_ARRAY 64u
+#define S21_RET_MAX_LEAVES 256u
+
+static unsigned
+count_ret_leaves(const struct air_type *t)
+{
+   if (!t)
+      return 0;
+   if (ret_member_is_number(t))
+      return 1;
+   if (t->kind == AIR_TYPE_STRUCT) {
+      unsigned sum = 0;
+      for (unsigned i = 0; i < t->num_members; i++) {
+         unsigned k = count_ret_leaves(t->members[i]);
+         if (sum + k > S21_RET_MAX_LEAVES)
+            return S21_RET_MAX_LEAVES + 1;
+         sum += k;
+      }
+      return sum;
+   }
+   if (t->kind == AIR_TYPE_ARRAY && t->count <= S21_RET_MAX_ARRAY) {
+      unsigned elem = count_ret_leaves(t->elem);
+      if (elem == 0)
+         return 0;
+      if ((uint64_t)t->count * elem > S21_RET_MAX_LEAVES)
+         return S21_RET_MAX_LEAVES + 1;
+      return (unsigned)(t->count * elem);
+   }
+   return 0;
+}
+
+static void
+emit_ret_params(struct air_ctx *c, const struct air_type *t, nir_function *fn, unsigned *idx)
+{
+   if (!t)
+      return;
+   if (ret_member_is_number(t)) {
+      fn->params[(*idx)++] = (nir_parameter){
+         .num_components = 1, .bit_size = 32,
+         .is_return = true,
+         .mode = nir_var_function_temp,
+         .type = param_glsl_type(c, t),
+      };
+      return;
+   }
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++)
+         emit_ret_params(c, t->members[i], fn, idx);
+   } else if (t->kind == AIR_TYPE_ARRAY && t->count <= S21_RET_MAX_ARRAY) {
+      for (unsigned i = 0; i < t->count; i++)
+         emit_ret_params(c, t->elem, fn, idx);
+   }
+}
+
+static void
+bind_ret_derefs(struct air_ctx *c, const struct air_type *t, nir_deref_instr **out, unsigned *pidx)
+{
+   if (!t)
+      return;
+   if (ret_member_is_number(t)) {
+      unsigned p = (*pidx)++;
+      out[p] = nir_build_deref_cast(&c->b, nir_load_param(&c->b, p),
+                                    nir_var_function_temp, param_glsl_type(c, t), 0);
+      return;
+   }
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++)
+         bind_ret_derefs(c, t->members[i], out, pidx);
+   } else if (t->kind == AIR_TYPE_ARRAY && t->count <= S21_RET_MAX_ARRAY) {
+      for (unsigned i = 0; i < t->count; i++)
+         bind_ret_derefs(c, t->elem, out, pidx);
+   }
+}
+
+static bool
+store_ret_leaves(struct air_ctx *c, const struct air_type *t, const struct air_val *v,
+                 nir_deref_instr **derefs, unsigned *pidx)
+{
+   if (!t)
+      return true;
+   if (ret_member_is_number(t)) {
+      unsigned p = (*pidx)++;
+      if (!v)
+         return true;
+      if (v->kind != AIR_VAL_SSA)
+         return air_error(c, "S21AIR108 instruction: leaf %u of returned aggregate is not a number", p);
+      nir_store_deref(&c->b, derefs[p], v->def, nir_component_mask(v->def->num_components));
+      return true;
+   }
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++) {
+         const struct air_val *ch = (v && v->kind == AIR_VAL_AGG && i < v->num_elems) ? v->elems[i] : NULL;
+         if (!store_ret_leaves(c, t->members[i], ch, derefs, pidx))
+            return false;
+      }
+      return true;
+   }
+   if (t->kind == AIR_TYPE_ARRAY && t->count <= S21_RET_MAX_ARRAY) {
+      for (unsigned i = 0; i < t->count; i++) {
+         const struct air_val *ch = (v && v->kind == AIR_VAL_AGG && i < v->num_elems) ? v->elems[i] : NULL;
+         if (!store_ret_leaves(c, t->elem, ch, derefs, pidx))
+            return false;
+      }
+      return true;
+   }
+   return true;
+}
+
+static void
+alloc_ret_vars(struct air_ctx *c, const struct air_type *t, nir_call_instr *call,
+               nir_variable **vars, unsigned *vidx, unsigned *pidx)
+{
+   if (!t)
+      return;
+   if (ret_member_is_number(t)) {
+      nir_variable *v = nir_local_variable_create(c->b.impl, param_glsl_type(c, t), "callret");
+      vars[(*vidx)++] = v;
+      call->params[(*pidx)++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, v)->def);
+      return;
+   }
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++)
+         alloc_ret_vars(c, t->members[i], call, vars, vidx, pidx);
+   } else if (t->kind == AIR_TYPE_ARRAY && t->count <= S21_RET_MAX_ARRAY) {
+      for (unsigned i = 0; i < t->count; i++)
+         alloc_ret_vars(c, t->elem, call, vars, vidx, pidx);
+   }
+}
+
+static struct air_val *
+load_ret_leaves(struct air_ctx *c, const struct air_type *t, nir_variable **vars, unsigned *vidx)
+{
+   if (!t)
+      return NULL;
+   if (ret_member_is_number(t))
+      return air_val_ssa(c, nir_load_var(&c->b, vars[(*vidx)++]));
+   if (t->kind == AIR_TYPE_STRUCT) {
+      struct air_val *agg = air_val_agg(c, t->num_members);
+      for (unsigned i = 0; i < t->num_members; i++)
+         agg->elems[i] = load_ret_leaves(c, t->members[i], vars, vidx);
+      return agg;
+   }
+   if (t->kind == AIR_TYPE_ARRAY && t->count <= S21_RET_MAX_ARRAY) {
+      struct air_val *agg = air_val_agg(c, t->count);
+      for (unsigned i = 0; i < t->count; i++)
+         agg->elems[i] = load_ret_leaves(c, t->elem, vars, vidx);
+      return agg;
+   }
+   return NULL;
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -2799,29 +2963,12 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
     * caller passed, because a NIR call has no destination. The entry point
     * has no such parameter and its return is its render targets, below.
     */
-   if (c->num_ret_fields) {
-      /* A callee returning a struct: one out-parameter per member, because a
-       * NIR parameter carries a number and a struct here is a tree of values.
-       * The members with no parameter are the ones nothing can read (see
-       * ret_fields in air_private.h), and a member the callee left out of its
-       * insertvalue chain is undef -- Metal's own vertex-output structs leave
-       * their padding field exactly that way, so this is the normal case and
-       * not a defect.
-       */
-      if (v->kind != AIR_VAL_AGG || v->num_elems != c->num_ret_fields)
-         return air_error(c, "instruction: a returned struct that was never built, "
+   if (c->ret_agg_type) {
+      if (v->kind != AIR_VAL_AGG)
+         return air_error(c, "instruction: a returned aggregate that was never built, "
                              "from a function called in the module");
-      for (unsigned i = 0; i < v->num_elems; i++) {
-         if (!c->ret_fields[i] || !v->elems[i])
-            continue;
-         if (v->elems[i]->kind != AIR_VAL_SSA)
-            return air_error(c, "instruction: field %u of a returned struct is not a "
-                                "number, from a function called in the module", i);
-         nir_def *d = v->elems[i]->def;
-         nir_store_deref(&c->b, c->ret_fields[i], d,
-                         nir_component_mask(d->num_components));
-      }
-      return true;
+      unsigned pidx = 0;
+      return store_ret_leaves(c, c->ret_agg_type, v, c->ret_fields, &pidx);
    }
    if (c->ret_deref) {
       nir_def *d = air_get_ssa(c, in->operands[0]);
@@ -2991,18 +3138,16 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
 
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
-   /* A struct return takes one out-parameter per member rather than one for the
-    * whole value. Four of QuartzCore's vertex shaders are nothing but a wrapper
-    * around such a function -- `tail call fastcc`, then extractvalue of each
-    * field -- and before this they stopped at the call with "an aggregate where
-    * a number belongs", which was emit_return inside the callee asking for the
-    * returned struct as a register.
-    */
-   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
+   /* A struct or array return takes one out-parameter per numeric leaf (recursively
+    * flattening structs and arrays up to S21_RET_MAX_LEAVES). */
+   bool ret_agg = has_ret && (rt->kind == AIR_TYPE_STRUCT || rt->kind == AIR_TYPE_ARRAY);
    unsigned nret = 0;
-   if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++)
-         nret += ret_member_is_number(rt->members[i]);
+   if (ret_agg) {
+      nret = count_ret_leaves(rt);
+      if (nret > S21_RET_MAX_LEAVES) {
+         air_error(c, "S21AIR108 instruction: returned aggregate has too many leaf fields");
+         return NULL;
+      }
    } else if (has_ret) {
       nret = 1;
    }
@@ -3014,17 +3159,8 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
 
    unsigned idx = 0;
    const struct glsl_type *ret_glsl = NULL;
-   if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
-         fn->params[idx++] = (nir_parameter){
-            .num_components = 1, .bit_size = 32,
-            .is_return = true,
-            .mode = nir_var_function_temp,
-            .type = param_glsl_type(c, rt->members[i]),
-         };
-      }
+   if (ret_agg) {
+      emit_ret_params(c, rt, fn, &idx);
    } else if (has_ret) {
       ret_glsl = param_glsl_type(c, rt);
       fn->params[idx++] = (nir_parameter){
@@ -3061,6 +3197,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    struct hash_table *sv = c->values, *sb = c->blocks,
                      *sp = c->phi_cursors, *sr = c->phi_regs;
    nir_deref_instr *saved_ret = c->ret_deref;
+   const struct air_type *saved_ret_agg_type = c->ret_agg_type;
    nir_deref_instr **saved_ret_fields = c->ret_fields;
    unsigned saved_num_ret_fields = c->num_ret_fields;
    /* a constant of the caller is a def of the caller's impl, so the place
@@ -3081,6 +3218,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->b.impl->structured = false;
    c->const_cursor = nir_before_impl(c->b.impl);
    c->ret_deref = NULL;
+   c->ret_agg_type = NULL;
    c->ret_fields = NULL;
    c->num_ret_fields = 0;
 
@@ -3092,19 +3230,12 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * is the convention nir_functions.c documents: load_param is replaced by the
     * call's source at inline time and nir_opt_deref removes the cast afterwards.
     */
-   if (ret_struct) {
-      c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *,
-                                    MAX2(rt->num_members, 1));
-      c->num_ret_fields = rt->num_members;
+   if (ret_agg) {
+      c->ret_agg_type = rt;
+      c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *, MAX2(nret, 1));
+      c->num_ret_fields = nret;
       unsigned p = 0;
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
-         c->ret_fields[i] =
-            nir_build_deref_cast(&c->b, nir_load_param(&c->b, p++),
-                                 nir_var_function_temp,
-                                 param_glsl_type(c, rt->members[i]), 0);
-      }
+      bind_ret_derefs(c, rt, c->ret_fields, &p);
    } else if (has_ret) {
       c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
                                           nir_var_function_temp, ret_glsl, 0);
@@ -3137,6 +3268,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->phi_regs = sr;
    c->const_cursor = saved_consts;
    c->ret_deref = saved_ret;
+   c->ret_agg_type = saved_ret_agg_type;
    c->ret_fields = saved_ret_fields;
    c->num_ret_fields = saved_num_ret_fields;
    return ok ? fn : NULL;
@@ -3188,28 +3320,17 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
 
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
-   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
+   bool ret_agg = has_ret && (rt->kind == AIR_TYPE_STRUCT || rt->kind == AIR_TYPE_ARRAY);
+   unsigned nret_leaves = ret_agg ? count_ret_leaves(rt) : 0;
 
    nir_variable *tmp = NULL;
-   /* One local per member for a struct return, in the member order
-    * translate_callee made its parameters from; the ones with no parameter stay
-    * NULL and the aggregate's element for them stays NULL too, which is the
-    * same thing an extractvalue of an undef field already reads.
-    */
-   nir_variable **fields = ret_struct ?
-      rzalloc_array(c->mem_ctx, nir_variable *, MAX2(rt->num_members, 1)) : NULL;
+   nir_variable **fields = ret_agg ?
+      rzalloc_array(c->mem_ctx, nir_variable *, MAX2(nret_leaves, 1)) : NULL;
    nir_call_instr *call = nir_call_instr_create(c->nir, fn);
    unsigned idx = 0;
-   if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
-         fields[i] = nir_local_variable_create(c->b.impl,
-                                               param_glsl_type(c, rt->members[i]),
-                                               "callret");
-         call->params[idx++] =
-            nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
-      }
+   if (ret_agg) {
+      unsigned vidx = 0;
+      alloc_ret_vars(c, rt, call, fields, &vidx, &idx);
    } else if (has_ret) {
       tmp = nir_local_variable_create(c->b.impl, param_glsl_type(c, rt), "callret");
       call->params[idx++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, tmp)->def);
@@ -3230,11 +3351,9 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    }
    nir_builder_instr_insert(&c->b, &call->instr);
 
-   if (ret_struct) {
-      struct air_val *agg = air_val_agg(c, rt->num_members);
-      for (unsigned i = 0; i < rt->num_members; i++)
-         if (fields[i])
-            agg->elems[i] = air_val_ssa(c, nir_load_var(&c->b, fields[i]));
+   if (ret_agg) {
+      unsigned vidx = 0;
+      struct air_val *agg = load_ret_leaves(c, rt, fields, &vidx);
       air_set(c, &in->base, agg);
    } else if (has_ret) {
       air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));

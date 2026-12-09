@@ -1,0 +1,49 @@
+S21 Ultra (p3s):
+1) Unconditionally install PE_halt_restart = s21_halt_restart (base XNU already
+   populated it non-NULL, skipping 0225/0229), and clear INFORM3 before PS_HOLD low.
+2) Retain bt:, haptic:, and s21 halt: lines in mali_keep_poster so early boot
+   Bluetooth (S21BT107) and CS40L25A haptics (S21HAP107) diagnostics never roll off.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d7b5739..0a92b54 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -590,7 +590,9 @@ s21_halt_restart(unsigned int type)
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 		for (;;) { __asm__ volatile ("wfi"); }
+ 	}
+-	if (type == 0 || type == 3) { /* kPEHaltCPU: Exynos 2100 PMU PS_HOLD_CONTROL (0x30c) bit 8 = 0 */
++	if (type == 0 || type == 3) { /* kPEHaltCPU: clear INFORM3 + Exynos 2100 PMU PS_HOLD_CONTROL (0x30c) bit 8 = 0 */
++		s21_halt_pmu[0x80c / 4] = 0U;
++		__asm__ volatile ("dsb sy" ::: "memory");
+ 		s21_halt_pmu[0x30c / 4] &= ~0x100U;
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 		for (;;) { __asm__ volatile ("wfi"); }
+@@ -604,10 +606,8 @@ s21_halt_arm(void)
+ 	if (s21_halt_pmu == NULL) {
+ 		s21_halt_pmu = (volatile uint32_t *)ml_io_map(0x15860000U, 0x4000);
+ 	}
+-	if (PE_halt_restart == NULL) {
+-		PE_halt_restart = s21_halt_restart;
+-		sweet_mali_log_str("s21 halt: PE_halt_restart armed (restart->One UI, halt->PSCI off)");
+-	}
++	PE_halt_restart = s21_halt_restart;
++	sweet_mali_log_str("s21 halt: S21HALT108 PE_halt_restart forced (halt->PS_HOLD low, restart->SWRESET)");
+ }
+ 
+ /* slider 0..65536 -> nits in 16.16: 2 + 498 s^2 */
+diff --git a/bsd/dev/sweet_mali.c b/bsd/dev/sweet_mali.c
+--- a/bsd/dev/sweet_mali.c
++++ b/bsd/dev/sweet_mali.c
+@@ -140,7 +140,10 @@
+ 	s21_plog(line);
+ 	/* job failures/timeouts are also kept for the replay before a recovery reboot (sweet_mali_keep_dump) */
+ 	/* ... and the clock settings and present-copy timings, which the 128 KiB ring loses by the end of a run (run164) */
+-	if (!strncmp(line, "S21POSTER:", 10)) {
++	if (!strncmp(line, "S21POSTER:", 10) ||
++	    !strncmp(line, "bt:", 3) ||
++	    !strncmp(line, "haptic:", 7) ||
++	    !strncmp(line, "s21 halt:", 9)) {
+ 		uint32_t n = (uint32_t)strlen(line);
+ 		uint32_t at = (uint32_t)OSAddAtomic((SInt32)(n + 1), (volatile SInt32 *)&mali_keep_poster_len);
+ 		if (at + n + 1 <= sizeof(mali_keep_poster)) {

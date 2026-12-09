@@ -4250,6 +4250,11 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
 
          if (!member) {
             if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
+               if (r->kind == AIR_RESOURCE_CONSTANT_BUFFER) {
+                  /* S21AIR108: PridePosterExtension's ribbonFragment leaves constant buffer 0
+                   * unbound; bind_stage serves a zero-padded UBO rather than failing the draw. */
+                  break;
+               }
                say(why, why_size, "%s reads buffer %u and %u buffer%s bound", name,
                    r->index, bindings->buffer_count,
                    bindings->buffer_count == 1 ? " was" : "s were");
@@ -4542,10 +4547,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          switch (r->kind) {
          case AIR_RESOURCE_DEVICE_BUFFER:
          case AIR_RESOURCE_CONSTANT_BUFFER:
-            b = bindings->buffers[r->index];
+            b = (r->index < bindings->buffer_count) ? bindings->buffers[r->index] : NULL;
             /* and Metal's own offset on it, which check_bindings has already judged */
-            if (direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
-                                     why_size) != 0)
+            if (b != NULL && direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
+                                                  why_size) != 0)
                return -1;
             break;
          case AIR_RESOURCE_TEXTURE:
@@ -4590,7 +4595,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                 (unsigned)PIPE_MAX_CONSTANT_BUFFERS);
             return -1;
          }
-         size_t left = b->size - MIN2(b->size, boffset);
+         size_t left = b ? (b->size - MIN2(b->size, boffset)) : 0;
          /*
           * AN OFFSET THIS GPU CANNOT FETCH FROM, served rather than refused.
           *
@@ -4643,7 +4648,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                padded_size[stage][r->index] = *p ? can_read : 0;
             }
             if (*p) {
-               memcpy(*p, (const char *)b->map + boffset, left);
+               if (b && left > 0)
+                  memcpy(*p, (const char *)b->map + boffset, left);
                memset(*p + left, 0, can_read - left);
                p_atomic_inc(&rwa_ubo_copied);
                p_atomic_add(&rwa_ubo_copied_bytes, (uint64_t)can_read);
@@ -4654,6 +4660,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                pipe->set_constant_buffer(pipe, stage, r->index, S21_TAKE_OWNERSHIP &cb);
                break;
             }
+         }
+         if (!b) {
+            say(why, why_size, "S21AIR108 %s unbound constant buffer %u fallback alloc failed", name, r->index);
+            return -1;
          }
          /*
           * Slot 0 needs a user buffer: Panfrost may push any constant-offset read of UBO 0 into

@@ -168,6 +168,7 @@ struct air_ctx {
     * non-zero only while such a callee is being translated, and that is how
     * emit_return tells this case from the scalar one.
     */
+   const struct air_type *ret_agg_type;
    nir_deref_instr **ret_fields;
    unsigned num_ret_fields;
 
