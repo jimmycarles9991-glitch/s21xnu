@@ -2658,6 +2658,7 @@ rw_fc_collect(id function, struct rwa_function_constant *out, unsigned max, NSMu
 	float clearColors[8][4]; /* and its clear colour */
 	BOOL clearOnly;          /* a pass with a load action of Clear and no draw */
 	BOOL (^blit)(char *why, size_t size);   /* a blit encoder's command (copied; released below) */
+	id blitDest;             /* S21BLIT109: destination texture of resolve/blit for IOSurface write-back */
 	BOOL retained;           /* the objects below are retained (-redwoodRetainReferences) */
 	char *note;              /* (rwm_trace) what a blit does, in words */
 	unsigned pass;           /* (rwm_trace) which render pass recorded it */
@@ -5929,6 +5930,7 @@ rw_work_objects(RedwoodMetalWork *w, void (^each)(id *))
 {
 	each((id *)&w->pipeline);
 	each((id *)&w->render);
+	each(&w->blitDest);
 	for (unsigned i = 0; i < 8; i++) {
 		each(&w->color[i]);
 	}
@@ -6975,6 +6977,12 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	NSMutableArray *writeBacks = nil;
 	for (RedwoodMetalWork *w in _work) {
 		if (w->blit != nil) {
+			id t = w->blitDest;
+			if ([t isKindOfClass:[RedwoodMetalTexture class]] && [t redwoodIsCopy]) {
+				if (writeBacks == nil) writeBacks = [NSMutableArray array];
+				if (![writeBacks containsObject:t]) [writeBacks addObject:t];
+				RW_ONCE('I', "SURF", "S21BLIT109 write-back queued for blit/resolve target\n");
+			}
 			continue;
 		}
 		if (w->render != nil || w->clearOnly) {
@@ -9696,6 +9704,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		});
 		work->note = strdup("multisample resolve");
 		work->pass = _pass;
+		work->blitDest = to;
 		[_commandBuffer recordWork:work];
 		[work release];
 	}
@@ -9728,15 +9737,21 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 
 - (void)record:(BOOL (^)(char *why, size_t size))step
 {
-	[self record:step note:NULL];
+	[self record:step note:NULL dest:nil];
 }
 
 - (void)record:(BOOL (^)(char *why, size_t size))step note:(const char *)note
+{
+	[self record:step note:note dest:nil];
+}
+
+- (void)record:(BOOL (^)(char *why, size_t size))step note:(const char *)note dest:(id)dest
 {
 	RedwoodMetalWork *work = [[RedwoodMetalWork alloc] init];
 
 	work->note = note != NULL ? strdup(note) : NULL;
 	work->blit = Block_copy(step);
+	work->blitDest = dest;
 	[_commandBuffer recordWork:work];
 	[work release];
 }
@@ -9771,7 +9786,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		return mesa.texture_copy([destination mesaTexture], (unsigned)destinationLevel,
 		    (unsigned)destinationSlice, to, [source mesaTexture], (unsigned)sourceLevel,
 		    (unsigned)sourceSlice, from, extent, why, size) == 0;
-	} note:note];
+	} note:note dest:destination];
 }
 
 - (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sourceSlice
@@ -9838,7 +9853,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		return mesa.texture_write([destination mesaTexture], (unsigned)destinationLevel,
 		    (unsigned)destinationSlice, to, extent,
 		    (const char *)[source contents] + sourceOffset, sourceBytesPerRow, why, n) == 0;
-	} note:"buffer to texture"];
+	} note:"buffer to texture" dest:destination];
 }
 
 - (void)copyFromBuffer:(id)source sourceOffset:(NSUInteger)sourceOffset

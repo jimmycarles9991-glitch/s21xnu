@@ -1,0 +1,62 @@
+S21 Ultra (p3s):
+1) Add UnityPosterExtension to scoped Metal allowlist (s21metal=2) for Black Unity
+   wallpapers (Unity Lights / Unity Mosaic clock rendering).
+2) Add SweetMaliUserClient selector kSMHapticPulse (17) calling s21_cs40_pulse()
+   before acquiring sm_lock (lock-free w.r.t. GPU) so UIKit haptic feedback works
+   from SpringBoard and sandboxed apps via libs21ci (S21HAP109).
+
+diff --git a/bsd/dev/s21_eagl.c b/bsd/dev/s21_eagl.c
+--- a/bsd/dev/s21_eagl.c
++++ b/bsd/dev/s21_eagl.c
+@@ -66,6 +66,7 @@ static const char *const s21metal_targets[] = {
+ 	"/EmojiPosterExtension.appex/",
+ 	"/AegirPoster.appex/", /* mode 2 only */
+ 	"/PridePosterExtension.appex/", /* mode 2 only (S21AIR107) */
++	"/UnityPosterExtension.appex/", /* mode 2 only (S21UNITY109) */
+ };
+ 
+ static int
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3689,7 +3689,8 @@ sweet_metal_poster_client(IORegistryEntry *entry, char who[32])
+ 	       !strcmp(who, "GradientPosterEx") || !strcmp(who, "GradientPosterExtension") ||
+ 	       !strcmp(who, "PhotosPosterProv") || !strcmp(who, "PhotosPosterProvider") ||
+ 	       !strcmp(who, "EmojiPosterExten") || !strcmp(who, "EmojiPosterExtension") ||
+-	       !strcmp(who, "PridePosterExten") || !strcmp(who, "PridePosterExtension");
++	       !strcmp(who, "PridePosterExten") || !strcmp(who, "PridePosterExtension") ||
++	       !strcmp(who, "UnityPosterExten") || !strcmp(who, "UnityPosterExtension");
+ }
+ 
+ static const char *
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -45,5 +45,6 @@ uint32_t sweet_mali_submit(int id, uint32_t slot, uint64_t jc_va, uint32_t timeo
+ void sweet_mali_set_asflush(int on);
+ void sweet_mali_log_str(const char *s);
++int s21_cs40_pulse(uint32_t dur_ms, uint32_t level_pct);
+ }
+ 
+ #define SM_MAX_BO        1024             /* V21: 512 (256 filled with live BOs); 0196: 1024, the kernel has 4 GiB */
+@@ -69,6 +70,7 @@ enum {
+ 	                         * 3 tag [ticket, IOSurface ids...] (surface gate) */
+ 	kSMFBStats = 15,        /* framebuffer pacing counters (SweetFramebuffer.cpp sweet_fb_stats), 16 scalars */
+ 	kSMWebWin = 16,         /* web video test window flag for every process's Metal plug-in: in [op] 0 off, 1 on, 2 query; out [flag] */
++	kSMHapticPulse = 17,    /* S21HAP109: trigger CS40L25A haptic pulse (dur_ms, level_pct) */
+ };
+ 
+ /*
+@@ -1506,6 +1508,12 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		args->scalarOutputCount = outs < 1 ? outs : 1;
+ 		return kIOReturnSuccess;
+ 	}
++	if (selector == kSMHapticPulse) {
++		uint32_t dur = (args->scalarInputCount >= 1) ? (uint32_t)args->scalarInput[0] : 15u;
++		uint32_t pct = (args->scalarInputCount >= 2) ? (uint32_t)args->scalarInput[1] : 75u;
++		(void)s21_cs40_pulse(dur, pct);
++		return kIOReturnSuccess;
++	}
+ 	if (selector == kSMFBStats) {
+ 		uint64_t st[16];
+ 		sweet_fb_stats(st);

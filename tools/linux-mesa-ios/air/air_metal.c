@@ -1730,6 +1730,13 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * non-multisample texture is zero samples to both the query and resource_create,
     * and a multisample one is its own count to both.
     */
+   /* S21AIR109: Mali-G78 Panfrost supports 4x MSAA (not 2x). Promote 2 -> 4 consistently
+    * across texture creation and pipeline creation when 2x is unsupported and 4x is supported. */
+   if (samples == 2 &&
+       !device->screen->is_format_supported(device->screen, fmt->pipe, target, 2, 2, bind) &&
+       device->screen->is_format_supported(device->screen, fmt->pipe, target, 4, 4, bind)) {
+      samples = 4;
+   }
    unsigned query_samples = samples > 1 ? samples : 0;
 
    /* Asked before it is allocated, so that a format the driver does not do for this
@@ -1761,6 +1768,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    }
    texture->device = device;
    texture->shape = *shape;
+   texture->shape.sample_count = samples;
    texture->format_name = fmt->name;
    texture->layers = array_size;
    texture->shader_read = read;
@@ -7554,13 +7562,20 @@ rwa_render_create(struct rwa_device *device,
              fmt->name);
          return NULL;
       }
+      if (samples == 2 &&
+          !device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D,
+                                               2, 2, PIPE_BIND_DEPTH_STENCIL) &&
+          device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D,
+                                              4, 4, PIPE_BIND_DEPTH_STENCIL)) {
+         samples = 4;
+      }
       unsigned q = samples > 1 ? samples : 0;
       if (!device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D,
                                                q, q, PIPE_BIND_DEPTH_STENCIL)) {
          char ms[48] = "";
          if (q)
             snprintf(ms, sizeof(ms), " of %u samples per pixel", q);
-         say(why, why_size, "%s cannot use %s%s as a depth/stencil attachment",
+         say(why, why_size, "S21AIR109 %s cannot use %s%s as a depth/stencil attachment",
              rwa_device_name(device), fmt->name, ms);
          return NULL;
       }
@@ -7591,6 +7606,13 @@ rwa_render_create(struct rwa_device *device,
                             "the colours", i, fmt->name);
          return NULL;
       }
+      if (samples == 2 &&
+          !device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D,
+                                               2, 2, PIPE_BIND_RENDER_TARGET) &&
+          device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D,
+                                              4, 4, PIPE_BIND_RENDER_TARGET)) {
+         samples = 4;
+      }
       unsigned q = samples > 1 ? samples : 0;
       if (!device->screen->is_format_supported(device->screen, fmt->pipe,
                                                PIPE_TEXTURE_2D, q, q,
@@ -7612,6 +7634,7 @@ rwa_render_create(struct rwa_device *device,
    render->device = device;
    render->mem_ctx = ralloc_context(NULL);
    render->shape = *shape;
+   render->shape.sample_count = samples;
    /* the caller's arrays: read during creation only, never kept */
    render->shape.vertex_constants = render->shape.fragment_constants = NULL;
    render->shape.vertex_constant_count = render->shape.fragment_constant_count = 0;

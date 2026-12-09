@@ -350,6 +350,108 @@ static void s21_app_trust_install(void)
     }
     say("S21TRUST102: SpringBoard app trust hooks=%d/5", ok);
 }
+
+#define S21_HAPTIC_PULSE 17     /* SweetMali kSMHapticPulse -> s21_cs40_pulse() (0235) */
+
+static io_connect_t s21_hap_conn = IO_OBJECT_NULL;
+static atomic_int s21_hap_init;
+static atomic_int s21_hap_logged;
+
+static void (*s21_orig_impact)(id, SEL);
+static void (*s21_orig_impact_int)(id, SEL, double);
+static void (*s21_orig_selection)(id, SEL);
+static void (*s21_orig_notif)(id, SEL, long);
+
+static void s21_fire_haptic(uint64_t dur_ms, uint64_t level_pct)
+{
+    if (atomic_load(&s21_hap_init) == 0 && atomic_exchange(&s21_hap_init, 1) == 0) {
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("SweetMali"));
+        if (svc != IO_OBJECT_NULL) {
+            io_connect_t c = IO_OBJECT_NULL;
+            if (IOServiceOpen(svc, mach_task_self(), 0, &c) == KERN_SUCCESS) {
+                s21_hap_conn = c;
+            }
+            IOObjectRelease(svc);
+        }
+    }
+    if (s21_hap_conn != IO_OBJECT_NULL) {
+        uint64_t in[2] = { dur_ms, level_pct };
+        kern_return_t rc = IOConnectCallScalarMethod(s21_hap_conn, S21_HAPTIC_PULSE, in, 2, NULL, NULL);
+        if (atomic_exchange(&s21_hap_logged, 1) == 0) {
+            say("S21HAP109: %s first haptic pulse rc=0x%x", getprogname(), (unsigned)rc);
+        }
+    }
+}
+
+static void s21_impact_occurred(id self, SEL cmd)
+{
+    if (s21_orig_impact) s21_orig_impact(self, cmd);
+    s21_fire_haptic(15, 75);
+}
+
+static void s21_impact_intensity(id self, SEL cmd, double intensity)
+{
+    if (s21_orig_impact_int) s21_orig_impact_int(self, cmd, intensity);
+    if (intensity > 0.0) {
+        uint64_t pct = (uint64_t)(intensity * 100.0);
+        if (pct < 25) pct = 25;
+        if (pct > 100) pct = 100;
+        s21_fire_haptic(15, pct);
+    }
+}
+
+static void s21_selection_changed(id self, SEL cmd)
+{
+    if (s21_orig_selection) s21_orig_selection(self, cmd);
+    s21_fire_haptic(10, 45);
+}
+
+static void s21_notif_occurred(id self, SEL cmd, long type)
+{
+    if (s21_orig_notif) s21_orig_notif(self, cmd, type);
+    s21_fire_haptic(22, 90);
+}
+
+static void s21_haptics_install(void)
+{
+    int ok = 0;
+    Class ci = objc_getClass("UIImpactFeedbackGenerator");
+    if (ci) {
+        Method m1 = class_getInstanceMethod(ci, sel_registerName("impactOccurred"));
+        if (m1) {
+            s21_orig_impact = (void (*)(id, SEL))method_getImplementation(m1);
+            poster_replace(ci, m1, (IMP)s21_impact_occurred);
+            ok++;
+        }
+        Method m2 = class_getInstanceMethod(ci, sel_registerName("impactOccurredWithIntensity:"));
+        if (m2) {
+            s21_orig_impact_int = (void (*)(id, SEL, double))method_getImplementation(m2);
+            poster_replace(ci, m2, (IMP)s21_impact_intensity);
+            ok++;
+        }
+    }
+    Class cs = objc_getClass("UISelectionFeedbackGenerator");
+    if (cs) {
+        Method m3 = class_getInstanceMethod(cs, sel_registerName("selectionChanged"));
+        if (m3) {
+            s21_orig_selection = (void (*)(id, SEL))method_getImplementation(m3);
+            poster_replace(cs, m3, (IMP)s21_selection_changed);
+            ok++;
+        }
+    }
+    Class cn = objc_getClass("UINotificationFeedbackGenerator");
+    if (cn) {
+        Method m4 = class_getInstanceMethod(cn, sel_registerName("notificationOccurred:"));
+        if (m4) {
+            s21_orig_notif = (void (*)(id, SEL, long))method_getImplementation(m4);
+            poster_replace(cn, m4, (IMP)s21_notif_occurred);
+            ok++;
+        }
+    }
+    if (strcmp(getprogname(), "SpringBoard") == 0) {
+        say("S21HAP109: SpringBoard UIKit haptics wired hooks=%d/4", ok);
+    }
+}
 #endif
 
 static void __attribute__((constructor))
@@ -360,6 +462,7 @@ install(void)
 	poster_diag_install();
 	s21_120hz_unlock();
 	s21_app_trust_install();
+	s21_haptics_install();
 #endif
 }
 
