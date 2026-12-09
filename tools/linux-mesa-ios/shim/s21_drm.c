@@ -43,9 +43,7 @@
 #define S21_VA_BASE     0x30000000ULL
 #define S21_VA_LIMIT    0x70000000ULL
 #define S21_MAX_CHUNKS  128
-#define S21_MAX_BO      1024             /* V48: the kernel's table since 0196 (log 49: backboardd at 512 live slots
-                                          * with imports; a refused BO left Mesa's upload buffer NULL and
-                                          * st_update_array memcpy'd into it: sig 11, far 0) */
+#define S21_MAX_BO      2048             /* V48: 1024 (0196); Kit 110: 2048 (log 118: PridePosterExtension hit 1024 handles) */
 #define S21_MAX_RANGES  256              /* the kernel's flush-range cap (was S21_MAX_BO / 2 when that was 512) */
 #define S21_PRIME_BASE  0x50000000        /* synthetic dma-buf fds; never passed to dup()/close() */
 #define S21_SMALL_PAGES 16                /* kernel always flushes BOs this small */

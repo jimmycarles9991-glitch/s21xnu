@@ -1,0 +1,1272 @@
+S21 Ultra (p3s): Full Broadcom BCM4389 Bluetooth stack for iOS bluetoothd (sweetbt=2)
+and 2048 GPU BO handles (SM_MAX_BO 1024 -> 2048).
+
+- bsd/dev/s21_bt.c (new): Exynos 2100 UART1 (0x10840000, 26 MHz OSCCLK, exact 1 Mbaud
+  0.000% clock error) HCI driver adapted from z3sios redwood_exynos_bt.c (MIT). Loads
+  /usr/bin/bcm4389.hcd from mounted root, uploads patchram (0xfc2e/0xfc4c/0xfc4e),
+  sets 1 Mbaud + no-sleep + BD_ADDR, registers kern_control "com.apple.uart.bluetooth"
+  with single-UFSTAT TX fix and whole-packet ACL pacing, and publishes IOService
+  "bluetooth" (H4).
+- bsd/dev/s21_drop.c: invoke s21_bt_init() after s21_drop_install() finishes dropping
+  /usr/bin/bcm4389.hcd and /usr/bin/libs21ci.dylib into root.
+- bsd/dev/s21_eagl.c: inject /usr/bin/libs21ci.dylib into /usr/sbin/BlueTool when
+  sweetbt>=2 so the in-process S21BT110 XPC stub answers bluetoothd cleanly without
+  touching /System/Library or flashing iPhone firmware.
+- iokit/Kernel/arm/SweetKeyStore.cpp: keep 0232 probe strictly for sweetbt==1 and add
+  S21Bluetooth IOService publisher s21_bluetooth_publish().
+- iokit/Kernel/arm/SweetMali.cpp: raise SM_MAX_BO from 1024 to 2048 (log 118 showed
+  PridePosterExtension hitting 1024 handles).
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b691a96..e5b567c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -3,6 +3,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/s21_eagl.c			standard
+ bsd/dev/s21_drop.c			standard
++bsd/dev/s21_bt.c			standard
+ bsd/dev/sweet_touch.c                  standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/s21_bt.c b/bsd/dev/s21_bt.c
+new file mode 100644
+index 0000000..0448c5a
+--- /dev/null
++++ b/bsd/dev/s21_bt.c
+@@ -0,0 +1,1090 @@
++/*
++ * 0236: Galaxy S21 Ultra (p3s, Exynos 2100) Broadcom BCM4389 Bluetooth HCI driver
++ * for iOS bluetoothd (boot-arg sweetbt=2).
++ *
++ * Architecture adapted from N1709/z3sios bsd/dev/redwood_exynos_bt.c (MIT), ported to
++ * verified Exynos 2100 (p3s) hardware registers (0232, verified in xnu-log-117/118):
++ *   CMU_PERIC1    0x10700000: MUX_UART_BT +0x1000 (sel 0 = OSCCLK 26 MHz),
++ *                             DIV_UART_BT +0x1800 (div 0 -> /1 = 26 MHz),
++ *                             gates +0x2008 / +0x203c / +0x2058 (CG_VAL|MANUAL)
++ *   SYSREG_PERIC1 0x10721000: +0x00 = 1 (USI UART mode)
++ *   UART1 (USI2)  0x10840000: 256-byte FIFOs, USI_CON +0xc4, USI_OPTION +0xc8
++ *   UART1 pins    ALIVE 0x15850000 + 0x000 (gpq0-0 RXD, -1 TXD, -2 RTS low, -3 CTS)
++ *   BT_EN         CMGP  0x14E30000 + 0x100 (gpm8-0, active high)
++ *   BT_WAKE       PERIC0 0x10430000 + 0x0e0 (gpp14-0, active high)
++ *
++ * Firmware patchram is read dynamically from /usr/bin/bcm4389.hcd (extracted on-device
++ * from /vendor/firmware/bcm4389C1_semco.hcd via s21drop; no vendor blobs in git).
++ *
++ * On 26 MHz OSCCLK, 1,000,000 baud has 0.000% clock error (div = 26 -> UBRDIV=0, UFRACVAL=10),
++ * and the 256-byte RX FIFO holds 2.56 ms of full-rate traffic.
++ *
++ * Includes both verified A2DP stability fixes from z3sios:
++ *   1) Single-UFSTAT snapshot for UART TX FIFO free-space calculation.
++ *   2) Whole HCI ACL packets (bt_frag=0) with controller credit pacing.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <stdarg.h>
++#include <sys/param.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/mount.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void sweet_mali_log_str(const char *s);
++extern void s21_bluetooth_publish(const uint8_t *address, uint32_t speed);
++
++void s21_bt_init(void);
++
++#define CMU_PERIC1_PHYS     0x10700000U
++#define SW_CONF_PHYS        0x10721000U
++#define UART_PHYS           0x10840000U
++#define PINCTRL_ALIVE_PHYS  0x15850000U
++#define PINCTRL_CMGP_PHYS   0x14E30000U
++#define PINCTRL_PERIC0_PHYS 0x10430000U
++
++#define ULCON               0x00U
++#define UCON                0x04U
++#define UFCON               0x08U
++#define UMCON               0x0cU
++#define UTRSTAT             0x10U
++#define UERSTAT             0x14U
++#define UFSTAT              0x18U
++#define UMSTAT              0x1cU
++#define UTXH                0x20U
++#define URXH                0x24U
++#define UBRDIV              0x28U
++#define UFRACVAL            0x2cU
++#define UINTP               0x30U
++#define UINTM               0x38U
++#define USI_CON             0xc4U
++#define USI_OPTION          0xc8U
++
++#define UFSTAT_RXCOUNT(v)   ((v) & 0xffU)
++#define UFSTAT_RXFULL       (1U << 8)
++#define UFSTAT_TXCOUNT(v)   (((v) >> 16) & 0xffU)
++#define UFSTAT_TXFULL       (1U << 24)
++#define UTRSTAT_TXE         (1U << 2)
++#define FIFO_SIZE           256U
++
++#define BT_SLOW             115200U
++#define BT_DEFAULT_FAST     1000000U /* exact 26 MHz / 26 = 1,000,000 baud (0.000% err) */
++#define BT_UART_CLK_HZ      26000000U
++#define BT_CTL_NAME         "com.apple.uart.bluetooth"
++#define BT_HCD_PATH         "/usr/bin/bcm4389.hcd"
++#define BT_HCD_MAX          (2U << 20)
++#define BT_RING_SIZE        (64U << 10)
++
++#define TIOCGETA_64         0x40487413U
++#define TIOCSETA_64         0x80487414U
++#define TIOCSETAW_64        0x80487415U
++#define TIOCSETAF_64        0x80487416U
++
++static volatile uint8_t *bt_cmu;
++static volatile uint8_t *bt_sw;
++static volatile uint8_t *bt_uart;
++static volatile uint8_t *bt_gpq0;
++static volatile uint8_t *bt_gpm8;
++static volatile uint8_t *bt_gpp14;
++
++static uint32_t bt_fast = BT_DEFAULT_FAST;
++static uint32_t bt_speed = BT_SLOW;
++static uint32_t bt_fake = 1;
++static uint32_t bt_reup = 1;
++static uint32_t bt_frag = 0;
++static uint32_t bt_acl_max_override = 0;
++
++static bool bt_ready;
++static bool bt_had_client;
++static uint8_t bt_address[6] = { 0x02, 0x43, 0x89, 0x99, 0x8b, 0x01 };
++
++static uint8_t *bt_hcd_buf;
++static uint32_t bt_hcd_len;
++
++static LCK_GRP_DECLARE(bt_lck_grp, "s21-bt");
++static LCK_MTX_DECLARE(bt_tx_lock, &bt_lck_grp);
++static LCK_MTX_DECLARE(bt_rx_lock, &bt_lck_grp);
++
++static uint8_t *bt_ring;
++static volatile uint32_t bt_ring_head;
++static volatile uint32_t bt_ring_tail;
++static uint32_t bt_parse_pos;
++static uint64_t bt_rx_bytes, bt_tx_bytes, bt_rx_overruns, bt_rx_dropped;
++static uint64_t bt_last_rx_abs;
++static kern_ctl_ref bt_ctl;
++static volatile uint32_t bt_unit;
++
++static volatile uint32_t bt_acl_max, bt_acl_out, bt_acl_waits, bt_acl_forced;
++static uint32_t bt_acl_len_max;
++
++#define BT_PENDING_MAX 8
++static uint16_t bt_blocked[8] = { 0xfdb9, 0xfd81, 0xfc57 };
++static struct {
++	uint16_t op;
++	uint64_t at;
++} bt_pending[BT_PENDING_MAX];
++static uint32_t bt_faked;
++static uint32_t bt_vendor_said;
++
++static struct {
++	uint8_t state;
++	uint8_t type;
++	uint8_t hdr[4];
++	uint32_t got;
++	uint32_t len;
++} bt_rxp;
++
++#define BT_FRAGQ_SIZE 64
++static uint8_t bt_fragq[BT_FRAGQ_SIZE];
++static volatile uint32_t bt_fragq_head, bt_fragq_tail, bt_frag_done;
++
++static inline uint32_t
++bt_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(bt_uart + off);
++}
++
++static inline void
++bt_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(bt_uart + off) = v;
++}
++
++static void
++bt_msleep(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++static void
++bt_log(const char *fmt, ...) __printflike(1, 2);
++
++static void
++bt_log(const char *fmt, ...)
++{
++	char line[220];
++	va_list ap;
++
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	printf("%s\n", line);
++	sweet_mali_log_str(line);
++}
++
++static void
++bt_gpio_cfg(volatile uint8_t *bank, uint32_t pin, uint32_t func, uint32_t pud)
++{
++	volatile uint32_t *con = (volatile uint32_t *)(bank + 0x00U);
++	volatile uint32_t *p = (volatile uint32_t *)(bank + 0x08U);
++	*con = (*con & ~(0xfU << (pin * 4U))) | ((func & 0xfU) << (pin * 4U));
++	*p = (*p & ~(0x3U << (pin * 2U))) | ((pud & 0x3U) << (pin * 2U));
++}
++
++static void
++bt_gpio_out(volatile uint8_t *bank, uint32_t pin, uint32_t val)
++{
++	volatile uint32_t *con = (volatile uint32_t *)(bank + 0x00U);
++	volatile uint32_t *dat = (volatile uint32_t *)(bank + 0x04U);
++	*dat = (*dat & ~(1U << pin)) | ((val & 1U) << pin);
++	*con = (*con & ~(0xfU << (pin * 4U))) | (1U << (pin * 4U));
++}
++
++static void
++bt_uart_baud(uint32_t baud)
++{
++	uint32_t div = BT_UART_CLK_HZ / baud;
++	if (div < 16U) {
++		div = 16U;
++	}
++	if ((div & 15U) != 15U) {
++		uint32_t rd_baud = BT_UART_CLK_HZ / div;
++		uint32_t ru_baud = BT_UART_CLK_HZ / (div + 1U);
++		uint32_t ed = rd_baud > baud ? rd_baud - baud : baud - rd_baud;
++		uint32_t eu = ru_baud > baud ? ru_baud - baud : baud - ru_baud;
++		if (ed > eu) {
++			div++;
++		}
++	}
++	for (int i = 0; i < 10000 && !(bt_rd(UTRSTAT) & UTRSTAT_TXE); i++) {
++		delay(10);
++	}
++	bt_wr(UBRDIV, (div / 16U) - 1U);
++	bt_wr(UFRACVAL, div & 15U);
++	bt_speed = baud;
++}
++
++static void
++bt_uart_reset_fifos(void)
++{
++	bt_wr(UFCON, bt_rd(UFCON) | (3U << 1));
++	for (int i = 0; i < 1000 && (bt_rd(UFCON) & (3U << 1)); i++) {
++		delay(1);
++	}
++}
++
++static bool
++bt_uart_setup(void)
++{
++	volatile uint8_t *alive, *cmgp, *peric0;
++
++	bt_cmu = (volatile uint8_t *)ml_io_map(CMU_PERIC1_PHYS, 0x4000);
++	bt_sw = (volatile uint8_t *)ml_io_map(SW_CONF_PHYS, 0x1000);
++	bt_uart = (volatile uint8_t *)ml_io_map(UART_PHYS, 0x1000);
++	alive = (volatile uint8_t *)ml_io_map(PINCTRL_ALIVE_PHYS, 0x1000);
++	cmgp = (volatile uint8_t *)ml_io_map(PINCTRL_CMGP_PHYS, 0x1000);
++	peric0 = (volatile uint8_t *)ml_io_map(PINCTRL_PERIC0_PHYS, 0x1000);
++	if (!bt_cmu || !bt_sw || !bt_uart || !alive || !cmgp || !peric0) {
++		bt_log("bt: S21BT110 ml_io_map failed");
++		return false;
++	}
++	bt_gpq0 = alive + 0x000U;
++	bt_gpm8 = cmgp + 0x100U;
++	bt_gpp14 = peric0 + 0x0e0U;
++
++	/* 1) CMU_PERIC1 UART_BT gates on, OSCCLK 26 MHz / 1 */
++	static const uint32_t gates[3] = { 0x2008U, 0x203cU, 0x2058U };
++	for (unsigned i = 0; i < 3; i++) {
++		volatile uint32_t *g = (volatile uint32_t *)(bt_cmu + gates[i]);
++		*g = *g | (1U << 21) | (1U << 20);
++	}
++	*(volatile uint32_t *)(bt_cmu + 0x1000U) &= ~0x3U;
++	for (int i = 0; i < 1000 && (*(volatile uint32_t *)(bt_cmu + 0x1000U) & (1U << 16)); i++) {
++		delay(1);
++	}
++	*(volatile uint32_t *)(bt_cmu + 0x1800U) &= ~0xfU;
++	for (int i = 0; i < 1000 && (*(volatile uint32_t *)(bt_cmu + 0x1800U) & (1U << 16)); i++) {
++		delay(1);
++	}
++
++	/* 2) USI v2 in UART mode with continuous clkreq-on */
++	*(volatile uint32_t *)bt_sw = 1U;
++	bt_wr(USI_CON, 1U);
++	delay(10);
++	bt_wr(USI_CON, 0U);
++	delay(10);
++	bt_wr(USI_OPTION, 1U << 1);
++
++	/* 3) Pins: RXD/TXD/CTS to UART1, RTS held low, BT_WAKE high */
++	bt_gpio_cfg(bt_gpq0, 0, 2, 3);
++	bt_gpio_cfg(bt_gpq0, 1, 2, 0);
++	bt_gpio_out(bt_gpq0, 2, 0);
++	bt_gpio_cfg(bt_gpq0, 3, 2, 3);
++	bt_gpio_out(bt_gpp14, 0, 1);
++
++	/* 4) UART1 8N1, FIFOs, CTS AFC, 115200 */
++	bt_wr(UINTM, 0xfU);
++	bt_wr(UINTP, 0xfU);
++	bt_wr(ULCON, 3U);
++	bt_wr(UCON, (1U << 0) | (1U << 2) | (1U << 6) | (1U << 7) | (1U << 8) | (1U << 9) | (3U << 12));
++	bt_wr(UFCON, (1U << 0) | (4U << 4) | (1U << 8));
++	bt_uart_reset_fifos();
++	bt_wr(UMCON, 1U << 4);
++	bt_uart_baud(BT_SLOW);
++	return true;
++}
++
++static uint32_t
++bt_ring_count(void)
++{
++	return bt_ring_head - bt_ring_tail;
++}
++
++static uint32_t
++bt_uart_drain(void)
++{
++	uint32_t st, n, head, got = 0;
++
++	lck_mtx_lock(&bt_rx_lock);
++	head = bt_ring_head;
++	while ((n = UFSTAT_RXCOUNT(st = bt_rd(UFSTAT))) != 0 || (st & UFSTAT_RXFULL)) {
++		if (n == 0) {
++			n = FIFO_SIZE;
++		}
++		while (n-- > 0) {
++			uint8_t c = (uint8_t)bt_rd(URXH);
++			if (head - bt_ring_tail < BT_RING_SIZE) {
++				bt_ring[head % BT_RING_SIZE] = c;
++				head++;
++			} else {
++				bt_rx_dropped++;
++			}
++			bt_rx_bytes++;
++			got++;
++		}
++	}
++	__asm__ volatile ("dmb ish" ::: "memory");
++	bt_ring_head = head;
++	if (bt_rd(UERSTAT) & 1U) {
++		bt_rx_overruns++;
++	}
++	if (got > 0) {
++		bt_last_rx_abs = mach_absolute_time();
++	}
++	lck_mtx_unlock(&bt_rx_lock);
++	return got;
++}
++
++/* Single-UFSTAT snapshot TX (fixes 256B FIFO corruption when full count wraps to 0). */
++static void
++bt_uart_write(const uint8_t *p, uint32_t n)
++{
++	lck_mtx_lock(&bt_tx_lock);
++	while (n > 0) {
++		uint32_t status = bt_rd(UFSTAT);
++		uint32_t room = (status & UFSTAT_TXFULL) ? 0U : FIFO_SIZE - UFSTAT_TXCOUNT(status);
++		if (room == 0U) {
++			delay(20);
++			continue;
++		}
++		while (room-- > 0 && n > 0) {
++			bt_wr(UTXH, *p++);
++			n--;
++			bt_tx_bytes++;
++		}
++	}
++	lck_mtx_unlock(&bt_tx_lock);
++}
++
++static void
++bt_pending_answered(uint16_t op, uint8_t status, const char *how)
++{
++	for (unsigned i = 0; i < BT_PENDING_MAX; i++) {
++		if (bt_pending[i].op == op && bt_pending[i].at != 0) {
++			bt_pending[i].at = 0;
++			if (status != 0 && bt_vendor_said++ < 20) {
++				bt_log("btv: vendor %#06x status %#x (%s)", op, status, how);
++			}
++			return;
++		}
++	}
++}
++
++static uint32_t
++bt_frags_completed(uint32_t k)
++{
++	uint32_t whole = 0;
++
++	if (bt_fragq_head == bt_fragq_tail) {
++		return k;
++	}
++	bt_frag_done += k;
++	while (bt_fragq_head != bt_fragq_tail &&
++	    bt_frag_done >= bt_fragq[bt_fragq_tail % BT_FRAGQ_SIZE]) {
++		bt_frag_done -= bt_fragq[bt_fragq_tail % BT_FRAGQ_SIZE];
++		bt_fragq_tail++;
++		whole++;
++	}
++	if (bt_fragq_head == bt_fragq_tail) {
++		bt_frag_done = 0;
++	}
++	return whole;
++}
++
++static void
++bt_rx_parse(uint8_t *cp)
++{
++	uint8_t c = *cp;
++
++	switch (bt_rxp.state) {
++	case 0:
++		bt_rxp.type = c;
++		bt_rxp.got = 0;
++		bt_rxp.state = (c == 0x04 || c == 0x02 || c == 0x03) ? 1 : 0;
++		break;
++	case 1: {
++		uint32_t hl = bt_rxp.type == 0x04 ? 2U : (bt_rxp.type == 0x02 ? 4U : 3U);
++		bt_rxp.hdr[bt_rxp.got++] = c;
++		if (bt_rxp.got == hl) {
++			bt_rxp.len = bt_rxp.type == 0x04 ? bt_rxp.hdr[1] :
++			    (bt_rxp.type == 0x02 ? (uint32_t)(bt_rxp.hdr[2] | (bt_rxp.hdr[3] << 8)) :
++			    bt_rxp.hdr[2]);
++			bt_rxp.got = 0;
++			bt_rxp.state = bt_rxp.len != 0 ? 2 : 0;
++		}
++		break;
++	}
++	default:
++		if (bt_rxp.type == 0x04 && bt_rxp.hdr[0] == 0x13) {
++			static uint8_t *lop;
++			if (bt_rxp.got >= 1 && ((bt_rxp.got - 1) % 4) == 2) {
++				lop = cp;
++			} else if (bt_rxp.got >= 1 && ((bt_rxp.got - 1) % 4) == 3 && lop != NULL) {
++				uint32_t done = (uint32_t)(*lop | ((uint32_t)c << 8));
++				uint32_t whole = bt_frags_completed(done);
++				bt_acl_out = bt_acl_out > done ? bt_acl_out - done : 0;
++				*lop = (uint8_t)whole;
++				*cp = (uint8_t)(whole >> 8);
++				thread_wakeup((event_t)&bt_acl_out);
++			}
++		}
++		if (bt_rxp.type == 0x04 && bt_rxp.hdr[0] == 0x0e && bt_rxp.got < 11) {
++			static uint8_t cc[11];
++			cc[bt_rxp.got] = c;
++			if (bt_rxp.got == 10 && cc[1] == 0x05 && cc[2] == 0x10 && cc[3] == 0) {
++				bt_acl_len_max = (uint32_t)(cc[4] | ((uint32_t)cc[5] << 8));
++				bt_acl_max = bt_acl_max_override != 0 ? bt_acl_max_override :
++				    (uint32_t)(cc[7] | ((uint32_t)cc[8] << 8));
++				bt_acl_out = 0;
++				bt_log("bt: S21BT110 ACL buffers %u x %u bytes", bt_acl_max, bt_acl_len_max);
++			}
++		}
++		if (bt_rxp.type == 0x04 && bt_rxp.got < 4) {
++			static uint8_t body[4];
++			body[bt_rxp.got] = c;
++			if (bt_rxp.got == 3) {
++				if (bt_rxp.hdr[0] == 0x0e) {
++					bt_pending_answered((uint16_t)(body[1] | ((uint16_t)body[2] << 8)), body[3], "cc");
++				} else if (bt_rxp.hdr[0] == 0x0f) {
++					bt_pending_answered((uint16_t)(body[2] | ((uint16_t)body[3] << 8)), body[0], "cs");
++				}
++			}
++		}
++		if (++bt_rxp.got >= bt_rxp.len) {
++			bt_rxp.state = 0;
++		}
++		break;
++	}
++}
++
++static void
++bt_pending_check(uint32_t unit)
++{
++	uint64_t now = mach_absolute_time(), limit = 0;
++
++	nanoseconds_to_absolutetime(500ULL * NSEC_PER_MSEC, &limit);
++	for (unsigned i = 0; i < BT_PENDING_MAX; i++) {
++		if (bt_pending[i].at != 0 && now - bt_pending[i].at > limit) {
++			uint16_t op = bt_pending[i].op;
++			bt_pending[i].at = 0;
++			if (bt_fake && unit != 0 && bt_rxp.state == 0) {
++				uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00 };
++				(void)ctl_enqueuedata(bt_ctl, unit, ev, sizeof(ev), 0);
++				bt_faked++;
++				if (bt_faked <= 8) {
++					bt_log("btv: vendor %#06x timed out -> faked ok (#%u)", op, bt_faked);
++				}
++			}
++		}
++	}
++}
++
++static void
++bt_deliver(void)
++{
++	uint32_t unit = bt_unit;
++
++	if (unit != 0) {
++		uint32_t head = bt_ring_head;
++		__asm__ volatile ("dmb ish" ::: "memory");
++		while (bt_parse_pos != head) {
++			bt_rx_parse(&bt_ring[bt_parse_pos % BT_RING_SIZE]);
++			bt_parse_pos++;
++		}
++	}
++	while (unit != 0 && bt_ring_count() > 0 && bt_ring_tail != bt_parse_pos) {
++		uint32_t at = bt_ring_tail % BT_RING_SIZE;
++		uint32_t n = bt_parse_pos - bt_ring_tail;
++		errno_t e;
++
++		if (n > BT_RING_SIZE - at) {
++			n = BT_RING_SIZE - at;
++		}
++		if (n > 4096U) {
++			n = 4096U;
++		}
++		e = ctl_enqueuedata(bt_ctl, unit, bt_ring + at, n, 0);
++		if (e != 0) {
++			break;
++		}
++		bt_ring_tail += n;
++	}
++	bt_pending_check(unit);
++	if (unit == 0 && !bt_ready) {
++		return;
++	}
++	if (unit == 0 && bt_ring_count() > 0) {
++		bt_rx_dropped += bt_ring_count();
++		bt_ring_tail = bt_ring_head;
++	}
++}
++
++static void
++bt_reader(__unused void *arg, __unused wait_result_t wr_)
++{
++	uint64_t hot_win = 0;
++	nanoseconds_to_absolutetime(150ULL * NSEC_PER_MSEC, &hot_win);
++
++	for (;;) {
++		uint32_t got = bt_uart_drain();
++		bt_deliver();
++		if (got > 0 || bt_ring_count() > 0) {
++			bt_msleep(1);
++		} else {
++			uint64_t now = mach_absolute_time();
++			if (bt_unit != 0 && (now - bt_last_rx_abs) < hot_win) {
++				bt_msleep(1);
++			} else {
++				bt_msleep(5);
++			}
++		}
++	}
++}
++
++static bool
++bt_ring_take(uint8_t *to, uint32_t n, uint32_t ms)
++{
++	uint64_t deadline = mach_absolute_time(), span = 0;
++
++	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &span);
++	deadline += span;
++	while (bt_ring_count() < n) {
++		(void)bt_uart_drain();
++		if (bt_ring_count() >= n) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			return false;
++		}
++		delay(100);
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		to[i] = bt_ring[bt_ring_tail % BT_RING_SIZE];
++		bt_ring_tail++;
++	}
++	return true;
++}
++
++static int
++bt_hci_cmd(uint16_t opcode, const uint8_t *params, uint8_t len, uint8_t *reply, uint32_t reply_max, uint32_t ms)
++{
++	uint8_t pkt[4 + 255];
++	uint8_t hdr[2];
++	uint8_t ev[260];
++
++	pkt[0] = 0x01;
++	pkt[1] = (uint8_t)opcode;
++	pkt[2] = (uint8_t)(opcode >> 8);
++	pkt[3] = len;
++	if (len > 0 && params != NULL) {
++		memcpy(pkt + 4, params, len);
++	}
++	bt_uart_write(pkt, 4U + len);
++	for (int tries = 0; tries < 8; tries++) {
++		uint8_t type = 0;
++		if (!bt_ring_take(&type, 1, ms)) {
++			return -1;
++		}
++		if (type != 0x04) {
++			continue;
++		}
++		if (!bt_ring_take(hdr, 2, ms) || !bt_ring_take(ev, hdr[1], ms)) {
++			return -1;
++		}
++		if (hdr[0] == 0x0e && hdr[1] >= 4 && ((uint16_t)ev[1] | ((uint16_t)ev[2] << 8)) == opcode) {
++			if (reply != NULL && reply_max > 0) {
++				uint32_t n = (uint32_t)hdr[1] - 4U;
++				memcpy(reply, ev + 4, n < reply_max ? n : reply_max);
++			}
++			return (int)ev[3];
++		}
++		if (hdr[0] == 0x0f && hdr[1] >= 4 && ((uint16_t)ev[2] | ((uint16_t)ev[3] << 8)) == opcode) {
++			return (int)ev[0];
++		}
++	}
++	return -1;
++}
++
++static bool
++bt_set_speed(uint32_t baud)
++{
++	uint8_t p[6] = {
++		0, 0,
++		(uint8_t)(baud & 0xffU),
++		(uint8_t)((baud >> 8) & 0xffU),
++		(uint8_t)((baud >> 16) & 0xffU),
++		(uint8_t)((baud >> 24) & 0xffU),
++	};
++	int st = bt_hci_cmd(0xfc18, p, sizeof(p), NULL, 0, 500);
++	if (st != 0) {
++		bt_log("bt: S21BT110 0xfc18 (%u baud) failed st=%d", baud, st);
++		return false;
++	}
++	bt_uart_baud(baud);
++	bt_msleep(10);
++	return true;
++}
++
++static int
++bt_hex_nibble(char c)
++{
++	if (c >= '0' && c <= '9') return c - '0';
++	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++
++static void
++bt_parse_addr_arg(void)
++{
++	char a[32];
++	bzero(a, sizeof(a));
++	if (!PE_parse_boot_arg_str("bt_addr", a, sizeof(a))) {
++		return;
++	}
++	uint8_t v[6];
++	int n = 0;
++	const char *p = a;
++	while (*p && n < 6) {
++		int hi = bt_hex_nibble(*p++);
++		int lo = *p ? bt_hex_nibble(*p++) : -1;
++		if (hi < 0 || lo < 0) {
++			return;
++		}
++		v[n++] = (uint8_t)((hi << 4) | lo);
++		if (*p == ':') {
++			p++;
++		}
++	}
++	if (n == 6) {
++		memcpy(bt_address, v, 6);
++	}
++}
++
++static void
++bt_load_hcd_once(void)
++{
++	if (bt_hcd_buf != NULL && bt_hcd_len > 0) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(BT_HCD_PATH, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (err != 0) {
++		bt_log("bt: S21BT110 no %s (err=%d): running ROM firmware only", BT_HCD_PATH, err);
++		return;
++	}
++	uint8_t *buf = kalloc_data(BT_HCD_MAX, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_close(vp, FREAD, ctx);
++		return;
++	}
++	uint32_t total = 0;
++	while (total < BT_HCD_MAX) {
++		int resid = 0;
++		uint32_t chunk = BT_HCD_MAX - total;
++		if (chunk > 65536U) {
++			chunk = 65536U;
++		}
++		err = vn_rdwr(UIO_READ, vp, (caddr_t)(buf + total), (int)chunk, (off_t)total,
++		    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err != 0) {
++			break;
++		}
++		uint32_t got = chunk - (uint32_t)resid;
++		if (got == 0) {
++			break;
++		}
++		total += got;
++	}
++	vnode_close(vp, FREAD, ctx);
++	if (err == 0 && total >= 3U) {
++		bt_hcd_buf = kalloc_data(total, Z_WAITOK);
++		if (bt_hcd_buf != NULL) {
++			memcpy(bt_hcd_buf, buf, total);
++			bt_hcd_len = total;
++			bt_log("bt: S21BT110 loaded %s (%u bytes)", BT_HCD_PATH, total);
++		}
++	} else {
++		bt_log("bt: S21BT110 read %s failed err=%d total=%u", BT_HCD_PATH, err, total);
++	}
++	kfree_data(buf, BT_HCD_MAX);
++}
++
++static bool
++bt_bringup(void)
++{
++	uint8_t reply[64];
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	int st;
++
++	bt_parse_addr_arg();
++	bt_load_hcd_once();
++
++	/* Power-cycle BCM4389 BT_EN (gpm8-0) with BT_WAKE (gpp14-0) high */
++	bt_gpio_out(bt_gpp14, 0, 1);
++	bt_gpio_out(bt_gpm8, 0, 0);
++	bt_msleep(100);
++	bt_uart_baud(BT_SLOW);
++	bt_gpio_out(bt_gpm8, 0, 1);
++	bt_msleep(200);
++	bt_uart_reset_fifos();
++	bt_ring_head = bt_ring_tail = 0;
++
++	st = bt_hci_cmd(0x0c03, NULL, 0, NULL, 0, 1000);
++	if (st != 0) {
++		bt_wr(UMCON, 0U);
++		st = bt_hci_cmd(0x0c03, NULL, 0, NULL, 0, 1000);
++	}
++	if (st != 0) {
++		bt_log("bt: S21BT110 HCI_Reset failed st=%d rx=%llu ufstat=%08x umstat=%02x",
++		    st, bt_rx_bytes, bt_rd(UFSTAT), bt_rd(UMSTAT) & 0xffU);
++		return false;
++	}
++	bzero(reply, sizeof(reply));
++	if (bt_hci_cmd(0x1001, NULL, 0, reply, sizeof(reply), 500) == 0) {
++		bt_log("bt: S21BT110 ROM hci=%u.%04x lmp=%u.%04x mfr=0x%04x",
++		    reply[0], (unsigned)(reply[1] | (reply[2] << 8)),
++		    reply[3], (unsigned)(reply[6] | (reply[7] << 8)),
++		    (unsigned)(reply[4] | (reply[5] << 8)));
++	}
++
++	if (bt_hcd_buf != NULL && bt_hcd_len >= 3U) {
++		uint32_t records = 0, at = 0;
++		if (!bt_set_speed(bt_fast)) {
++			if (bt_fast != 921600U && bt_set_speed(921600U)) {
++				bt_fast = 921600U;
++			} else {
++				bt_log("bt: S21BT110 downloading patchram at %u baud", BT_SLOW);
++			}
++		}
++		if ((st = bt_hci_cmd(0xfc2e, NULL, 0, NULL, 0, 1000)) != 0) {
++			bt_log("bt: S21BT110 0xfc2e minidriver failed st=%d", st);
++			return false;
++		}
++		bt_msleep(50);
++		while (at + 3U <= bt_hcd_len) {
++			uint16_t op = (uint16_t)bt_hcd_buf[at] | ((uint16_t)bt_hcd_buf[at + 1] << 8);
++			uint8_t len = bt_hcd_buf[at + 2];
++			if (at + 3U + len > bt_hcd_len) {
++				break;
++			}
++			st = bt_hci_cmd(op, bt_hcd_buf + at + 3, len, NULL, 0, 1000);
++			if (op == 0xfc4e) {
++				records++;
++				break;
++			}
++			if (st != 0) {
++				bt_log("bt: S21BT110 patchram rec %u op=%04x failed st=%d", records, op, st);
++				return false;
++			}
++			records++;
++			at += 3U + len;
++		}
++		bt_msleep(250);
++		bt_uart_baud(BT_SLOW);
++		bt_uart_reset_fifos();
++		bt_ring_head = bt_ring_tail = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		bt_log("bt: S21BT110 patchram %u records launched (%llu ms)", records, ns / NSEC_PER_MSEC);
++		if ((st = bt_hci_cmd(0x0c03, NULL, 0, NULL, 0, 1000)) != 0) {
++			bt_log("bt: S21BT110 post-patch HCI_Reset failed st=%d", st);
++			return false;
++		}
++	}
++
++	if (!bt_set_speed(bt_fast)) {
++		bt_uart_baud(BT_SLOW);
++	}
++	{
++		uint8_t sleep_off[12];
++		bzero(sleep_off, sizeof(sleep_off));
++		(void)bt_hci_cmd(0xfc27, sleep_off, sizeof(sleep_off), NULL, 0, 500);
++	}
++	{
++		uint8_t a[6];
++		for (int i = 0; i < 6; i++) {
++			a[i] = bt_address[5 - i];
++		}
++		if ((st = bt_hci_cmd(0xfc01, a, 6, NULL, 0, 500)) != 0) {
++			bt_log("bt: S21BT110 0xfc01 BD_ADDR st=%d", st);
++		}
++	}
++	bzero(reply, sizeof(reply));
++	if (bt_hci_cmd(0x1001, NULL, 0, reply, sizeof(reply), 500) == 0) {
++		bt_log("bt: S21BT110 READY hci=%u.%04x lmp=%u.%04x mfr=0x%04x baud=%u",
++		    reply[0], (unsigned)(reply[1] | (reply[2] << 8)),
++		    reply[3], (unsigned)(reply[6] | (reply[7] << 8)),
++		    (unsigned)(reply[4] | (reply[5] << 8)), bt_speed);
++	}
++	bzero(reply, sizeof(reply));
++	if (bt_hci_cmd(0x1009, NULL, 0, reply, sizeof(reply), 500) == 0) {
++		bt_log("bt: S21BT110 BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x",
++		    reply[5], reply[4], reply[3], reply[2], reply[1], reply[0]);
++	}
++	return true;
++}
++
++static errno_t
++bt_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
++{
++	if (bt_unit != 0) {
++		return EBUSY;
++	}
++	*unitinfo = NULL;
++	bt_ring_tail = bt_ring_head;
++	if (bt_had_client && bt_reup) {
++		bool ok;
++		bt_ready = false;
++		ok = bt_bringup();
++		bt_ready = true;
++		bt_ring_tail = bt_ring_head;
++		bt_log("bt: S21BT110 re-bringup for client: %s", ok ? "ok" : "FAILED");
++	}
++	bt_had_client = true;
++	bzero(&bt_rxp, sizeof(bt_rxp));
++	bzero(bt_pending, sizeof(bt_pending));
++	bt_acl_max = bt_acl_out = 0;
++	bt_fragq_head = bt_fragq_tail = bt_frag_done = 0;
++	bt_parse_pos = bt_ring_tail;
++	bt_unit = sac->sc_unit;
++	bt_log("bt: S21BT110 %s client connected (unit %u)", BT_CTL_NAME, sac->sc_unit);
++	return 0;
++}
++
++static errno_t
++bt_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo)
++{
++	if (bt_unit == unit) {
++		bt_unit = 0;
++	}
++	bt_log("bt: S21BT110 client closed (unit %u rx=%llu tx=%llu drop=%llu ovr=%llu)",
++	    unit, bt_rx_bytes, bt_tx_bytes, bt_rx_dropped, bt_rx_overruns);
++	return 0;
++}
++
++static void
++bt_acl_take(void)
++{
++	uint64_t deadline, lim = 0;
++
++	if (bt_acl_max == 0) {
++		return;
++	}
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &lim);
++	deadline = mach_absolute_time() + lim;
++	if (bt_acl_out >= bt_acl_max) {
++		bt_acl_waits++;
++	}
++	while (bt_acl_out >= bt_acl_max) {
++		if (mach_absolute_time() > deadline) {
++			bt_acl_forced++;
++			bt_acl_out = 0;
++			bt_log("btv: ACL buffer timeout (#%u)", bt_acl_forced);
++			break;
++		}
++		assert_wait_timeout((event_t)&bt_acl_out, THREAD_UNINT, 5, NSEC_PER_MSEC);
++		if (bt_acl_out < bt_acl_max) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	bt_acl_out++;
++}
++
++static errno_t
++bt_send(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, mbuf_t m, __unused int flags)
++{
++	if (mbuf_len(m) >= 4 && ((uint8_t *)mbuf_data(m))[0] == 0x01) {
++		uint8_t *h = (uint8_t *)mbuf_data(m);
++		uint16_t op = (uint16_t)(h[1] | ((uint16_t)h[2] << 8));
++
++		if ((op >> 10) == 0x3f) {
++			uint32_t plen = h[3], have = (uint32_t)mbuf_len(m) - 4U;
++
++			for (unsigned i = 0; i < 8; i++) {
++				if (bt_blocked[i] == op && op != 0 && bt_unit != 0) {
++					uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00 };
++					mbuf_freem(m);
++					while (bt_rxp.state != 0) {
++						bt_msleep(1);
++					}
++					(void)ctl_enqueuedata(bt_ctl, bt_unit, ev, sizeof(ev), 0);
++					return 0;
++				}
++			}
++
++			for (unsigned i = 0; i < BT_PENDING_MAX; i++) {
++				if (bt_pending[i].at == 0) {
++					bt_pending[i].op = op;
++					bt_pending[i].at = mach_absolute_time();
++					break;
++				}
++			}
++
++			if (op == 0xfc18 && plen >= 6 && have >= 6) {
++				uint32_t want = (uint32_t)h[6] | ((uint32_t)h[7] << 8) |
++				    ((uint32_t)h[8] << 16) | ((uint32_t)h[9] << 24);
++				h[6] = (uint8_t)(bt_speed & 0xffU);
++				h[7] = (uint8_t)((bt_speed >> 8) & 0xffU);
++				h[8] = (uint8_t)((bt_speed >> 16) & 0xffU);
++				h[9] = (uint8_t)((bt_speed >> 24) & 0xffU);
++				bt_log("bt: S21BT110 bluetoothd asked baud %u -> kept %u", want, bt_speed);
++			} else if (bt_vendor_said++ < 20) {
++				bt_log("btv: vendor cmd %#06x len=%u", op, plen);
++			}
++		}
++	}
++
++	if (mbuf_len(m) >= 5 && ((uint8_t *)mbuf_data(m))[0] == 0x02) {
++		static uint8_t pkt[5 + 1100];
++		uint32_t total = (uint32_t)mbuf_pkthdr_len(m), len, at = 0, nfrag = 0;
++		uint16_t hh;
++
++		if (total > sizeof(pkt)) {
++			total = (uint32_t)sizeof(pkt);
++		}
++		(void)mbuf_copydata(m, 0, total, pkt);
++		mbuf_freem(m);
++		hh = (uint16_t)(pkt[1] | ((uint16_t)pkt[2] << 8));
++		len = (uint32_t)(pkt[3] | ((uint32_t)pkt[4] << 8));
++		if (len + 5U > total) {
++			len = total > 5U ? total - 5U : 0U;
++		}
++		do {
++			uint32_t n = (bt_frag != 0 && len - at > bt_frag) ? bt_frag : len - at;
++			uint16_t h2 = at == 0 ? hh : (uint16_t)((hh & 0xcfffU) | 0x1000U);
++			uint8_t hdr[5] = {
++				0x02, (uint8_t)h2, (uint8_t)(h2 >> 8),
++				(uint8_t)n, (uint8_t)(n >> 8)
++			};
++			bt_acl_take();
++			bt_uart_write(hdr, 5);
++			if (n > 0) {
++				bt_uart_write(pkt + 5 + at, n);
++			}
++			at += n;
++			nfrag++;
++		} while (at < len);
++		if (bt_frag != 0 || bt_fragq_head != bt_fragq_tail) {
++			if (bt_fragq_head - bt_fragq_tail < BT_FRAGQ_SIZE) {
++				bt_fragq[bt_fragq_head % BT_FRAGQ_SIZE] = (uint8_t)nfrag;
++				bt_fragq_head++;
++			}
++		}
++		return 0;
++	}
++
++	for (mbuf_t n = m; n != NULL; n = mbuf_next(n)) {
++		if (mbuf_len(n) > 0) {
++			bt_uart_write((const uint8_t *)mbuf_data(n), (uint32_t)mbuf_len(n));
++		}
++	}
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++bt_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, int opt,
++    __unused void *data, __unused size_t len)
++{
++	uint32_t o = (uint32_t)opt;
++	return (o == TIOCSETA_64 || o == TIOCSETAW_64 || o == TIOCSETAF_64) ? 0 : EINVAL;
++}
++
++static errno_t
++bt_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, int opt,
++    void *data, size_t *len)
++{
++	if ((uint32_t)opt == TIOCGETA_64 && data != NULL && *len >= 72) {
++		uint64_t *t = (uint64_t *)data;
++		bzero(data, 72);
++		t[0] = 0x4ULL;
++		t[1] = 0ULL;
++		t[2] = 0x300ULL | 0x800ULL | 0x8000ULL | 0x10000ULL | 0x20000ULL;
++		t[3] = 0ULL;
++		t[7] = bt_speed;
++		t[8] = bt_speed;
++		*len = 72;
++		return 0;
++	}
++	return EINVAL;
++}
++
++static void
++bt_start(__unused void *arg, __unused wait_result_t w)
++{
++	struct kern_ctl_reg reg;
++	thread_t reader = NULL;
++	errno_t e;
++
++	if (!bt_bringup()) {
++		bt_log("bt: S21BT110 bring-up failed: no Bluetooth");
++		return;
++	}
++	bzero(&reg, sizeof(reg));
++	strlcpy(reg.ctl_name, BT_CTL_NAME, sizeof(reg.ctl_name));
++	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
++	reg.ctl_sendsize = 64 << 10;
++	reg.ctl_recvsize = 256 << 10;
++	reg.ctl_connect = bt_connect;
++	reg.ctl_disconnect = bt_disconnect;
++	reg.ctl_send = bt_send;
++	reg.ctl_setopt = bt_setopt;
++	reg.ctl_getopt = bt_getopt;
++	e = ctl_register(&reg, &bt_ctl);
++	if (e != 0) {
++		bt_log("bt: S21BT110 ctl_register %s failed (%d)", BT_CTL_NAME, e);
++		return;
++	}
++	if (kernel_thread_start(bt_reader, NULL, &reader) != KERN_SUCCESS) {
++		bt_log("bt: S21BT110 reader thread failed");
++		return;
++	}
++	thread_deallocate(reader);
++	bt_ready = true;
++	s21_bluetooth_publish(bt_address, bt_speed);
++	bt_log("bt: S21BT110 ready (%s H4 @ %u baud)", BT_CTL_NAME, bt_speed);
++}
++
++void
++s21_bt_init(void)
++{
++	int mode = 0;
++	thread_t th = NULL;
++	static int started;
++
++	if (started) {
++		return;
++	}
++	(void)PE_parse_boot_argn("sweetbt", &mode, sizeof(mode));
++	if (mode < 2) {
++		return;
++	}
++	started = 1;
++	(void)PE_parse_boot_argn("bt_baud", &bt_fast, sizeof(bt_fast));
++	(void)PE_parse_boot_argn("bt_fake", &bt_fake, sizeof(bt_fake));
++	(void)PE_parse_boot_argn("bt_acl_max", &bt_acl_max_override, sizeof(bt_acl_max_override));
++	(void)PE_parse_boot_argn("bt_frag", &bt_frag, sizeof(bt_frag));
++	if (bt_fast < BT_SLOW || bt_fast > 1625000U) {
++		bt_fast = BT_DEFAULT_FAST;
++	}
++	bt_ring = kalloc_data(BT_RING_SIZE, Z_WAITOK | Z_ZERO);
++	if (bt_ring == NULL || !bt_uart_setup()) {
++		return;
++	}
++	if (kernel_thread_start(bt_start, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/s21_drop.c b/bsd/dev/s21_drop.c
+index f6c18b1..bd107ca 100644
+--- a/bsd/dev/s21_drop.c
++++ b/bsd/dev/s21_drop.c
+@@ -449,6 +449,10 @@ s21_drop_install(void)
+ out:
+ 	s21_clear_mg_cache_once(ctx);
+ 	s21_haptic_dev_register();
++	{
++		extern void s21_bt_init(void);
++		s21_bt_init();
++	}
+ 	if (buf) {
+ 		kfree_data(buf, DROP_CHUNK);
+ 	}
+diff --git a/bsd/dev/s21_eagl.c b/bsd/dev/s21_eagl.c
+index 6d65eef..7c95d8a 100644
+--- a/bsd/dev/s21_eagl.c
++++ b/bsd/dev/s21_eagl.c
+@@ -111,8 +111,16 @@ s21_ci_env(const char *path, int pid, const char **extra)
+ 		s21ci_mode = 1;
+ 		PE_parse_boot_argn("s21ci", &s21ci_mode, sizeof(s21ci_mode));
+ 	}
++	int is_bluetool = 0;
++	if (strcmp(path, "/usr/sbin/BlueTool") == 0) {
++		int bt_mode = 0;
++		PE_parse_boot_argn("sweetbt", &bt_mode, sizeof(bt_mode));
++		if (bt_mode >= 2) {
++			is_bluetool = 1;
++		}
++	}
+ 	if (s21ci_mode == 0 ||
+-	    (strnstr(path, ".app/", MAXPATHLEN) == NULL && strnstr(path, ".appex/", MAXPATHLEN) == NULL)) {
++	    (!is_bluetool && strnstr(path, ".app/", MAXPATHLEN) == NULL && strnstr(path, ".appex/", MAXPATHLEN) == NULL)) {
+ 		return 0;
+ 	}
+ 	if (!s21ci_have) {
+@@ -134,6 +142,12 @@ s21_ci_env(const char *path, int pid, const char **extra)
+ 			sweet_mali_log_str(b);
+ 		}
+ 	}
++	if (is_bluetool) {
++		snprintf(b, sizeof(b), "bt: S21BT110 BlueTool (pid %d) gets %s", pid, S21CI_SHIM);
++		printf("%s\n", b);
++		sweet_mali_log_str(b);
++		return 1;
++	}
+ 	if (++s21ci_count <= S21CI_SAID) {
+ 		name = strrchr(path, '/');
+ 		snprintf(b, sizeof(b), "S21CI-kernel: %s (pid %d) gets %s (%u)", name ? name + 1 : path, pid,
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index c1bb2d1..3b7a342 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -17,8 +17,10 @@
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(SWEET)
++#include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSData.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+@@ -815,6 +817,58 @@ s21_bt_probe_run(thread_call_param_t, thread_call_param_t)
+ 	}
+ }
+ 
++/* 0236: IOService named "bluetooth" for iOS bluetoothd (adapted from z3sios RedwoodWLAN.cpp, MIT). */
++class S21Bluetooth : public IOService {
++	OSDeclareDefaultStructors(S21Bluetooth);
++};
++
++OSDefineMetaClassAndStructors(S21Bluetooth, IOService);
++
++extern "C" void
++s21_bluetooth_publish(const uint8_t *address, uint32_t speed)
++{
++	IOService *platform = IOService::getPlatform();
++	S21Bluetooth *bt = OSTypeAlloc(S21Bluetooth);
++	OSData *data;
++	uint32_t encoding = 1; /* H4 */
++	char line[128];
++
++	if (platform == NULL || bt == NULL || !bt->init()) {
++		OSSafeReleaseNULL(bt);
++		sweet_mali_log_str("bt: S21BT110 IOService bluetooth init failed");
++		return;
++	}
++	if ((data = OSData::withBytes(address, 6)) != NULL) {
++		bt->setProperty("local-mac-address", data);
++		data->release();
++	}
++	if ((data = OSData::withBytes(&encoding, sizeof(encoding))) != NULL) {
++		bt->setProperty("transport-encoding", data);
++		data->release();
++	}
++	if ((data = OSData::withBytes(&speed, sizeof(speed))) != NULL) {
++		bt->setProperty("transport-speed", data);
++		data->release();
++	}
++	bt->setProperty("IOBuiltin", true);
++	if (!bt->attach(platform)) {
++		bt->release();
++		sweet_mali_log_str("bt: S21BT110 IOService bluetooth attach failed");
++		return;
++	}
++	bt->setName("bluetooth");
++	if (!bt->start(platform)) {
++		bt->detach(platform);
++		bt->release();
++		sweet_mali_log_str("bt: S21BT110 IOService bluetooth start failed");
++		return;
++	}
++	bt->registerService();
++	bt->release();
++	snprintf(line, sizeof(line), "bt: S21BT110 IOService \"bluetooth\" published (H4, %u baud)", speed);
++	sweet_mali_log_str(line);
++}
++
+ class AppleKeyStore : public IOService {
+ 	OSDeclareDefaultStructors(AppleKeyStore);
+ 
+@@ -852,7 +906,7 @@ AppleKeyStore::start(IOService *provider)
+ 		}
+ 	}
+ 	(void)PE_parse_boot_argn("sweetbt", &s21_bt_mode, sizeof(s21_bt_mode));
+-	if (s21_bt_mode > 0) {
++	if (s21_bt_mode == 1) {
+ 		s21_bt_tc = thread_call_allocate(s21_bt_probe_run, NULL);
+ 		if (s21_bt_tc != NULL) {
+ 			thread_call_enter(s21_bt_tc);
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index addcd77..d3128f8 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -3,6 +3,6 @@ void sweet_mali_log_str(const char *s);
+ int s21_cs40_pulse(uint32_t dur_ms, uint32_t level_pct);
+ }
+ 
+-#define SM_MAX_BO        1024             /* V21: 512 (256 filled with live BOs); 0196: 1024, the kernel has 4 GiB */
++#define SM_MAX_BO        2048             /* 0196: 1024; 0236: 2048 (log 118: PridePosterExtension hit 1024 handles) */
+ #define SM_MAX_BO_BYTES  (15ULL << 20)     /* BOs >= 16 MiB stalled the system (2026-11 notes) */
+ #define SM_MAX_TOTAL     (1536ULL << 20)   /* 0220: 1.5 GiB with 4 GiB XNU map and 4 MiB (1024-page) Mali PT pool from 0216 */

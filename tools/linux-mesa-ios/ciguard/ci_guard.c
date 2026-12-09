@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <execinfo.h>
 #include <dlfcn.h>
+#include <dispatch/dispatch.h>
 #endif
 
 #define S21_LOG 5               /* SweetMali's log selector (shim/s21_iokit.h) */
@@ -361,6 +362,9 @@ static void (*s21_orig_impact)(id, SEL);
 static void (*s21_orig_impact_int)(id, SEL, double);
 static void (*s21_orig_selection)(id, SEL);
 static void (*s21_orig_notif)(id, SEL, long);
+static void (*s21_orig_taptic)(id, SEL, int);
+static void (*s21_orig_btn_start)(id, SEL);
+static void (*s21_orig_btn_end)(id, SEL);
 
 static void s21_fire_haptic(uint64_t dur_ms, uint64_t level_pct)
 {
@@ -378,7 +382,7 @@ static void s21_fire_haptic(uint64_t dur_ms, uint64_t level_pct)
         uint64_t in[2] = { dur_ms, level_pct };
         kern_return_t rc = IOConnectCallScalarMethod(s21_hap_conn, S21_HAPTIC_PULSE, in, 2, NULL, NULL);
         if (atomic_exchange(&s21_hap_logged, 1) == 0) {
-            say("S21HAP109: %s first haptic pulse rc=0x%x", getprogname(), (unsigned)rc);
+            say("S21HAP110: %s first haptic pulse rc=0x%x", getprogname(), (unsigned)rc);
         }
     }
 }
@@ -410,6 +414,24 @@ static void s21_notif_occurred(id self, SEL cmd, long type)
 {
     if (s21_orig_notif) s21_orig_notif(self, cmd, type);
     s21_fire_haptic(22, 90);
+}
+
+static void s21_taptic_actuate(id self, SEL cmd, int feedback)
+{
+    if (s21_orig_taptic) s21_orig_taptic(self, cmd, feedback);
+    s21_fire_haptic(14, 65);
+}
+
+static void s21_btn_start(id self, SEL cmd)
+{
+    if (s21_orig_btn_start) s21_orig_btn_start(self, cmd);
+    s21_fire_haptic(10, 50);
+}
+
+static void s21_btn_end(id self, SEL cmd)
+{
+    if (s21_orig_btn_end) s21_orig_btn_end(self, cmd);
+    s21_fire_haptic(12, 60);
 }
 
 static void s21_haptics_install(void)
@@ -448,15 +470,137 @@ static void s21_haptics_install(void)
             ok++;
         }
     }
-    if (strcmp(getprogname(), "SpringBoard") == 0) {
-        say("S21HAP109: SpringBoard UIKit haptics wired hooks=%d/4", ok);
+    Class ct = objc_getClass("UITapticEngine");
+    if (ct) {
+        Method m5 = class_getInstanceMethod(ct, sel_registerName("actuateFeedback:"));
+        if (m5) {
+            s21_orig_taptic = (void (*)(id, SEL, int))method_getImplementation(m5);
+            poster_replace(ct, m5, (IMP)s21_taptic_actuate);
+            ok++;
+        }
     }
+    Class cb = objc_getClass("_UIButtonFeedbackGenerator");
+    if (cb) {
+        Method m6 = class_getInstanceMethod(cb, sel_registerName("userInteractionStarted"));
+        if (m6) {
+            s21_orig_btn_start = (void (*)(id, SEL))method_getImplementation(m6);
+            poster_replace(cb, m6, (IMP)s21_btn_start);
+            ok++;
+        }
+        Method m7 = class_getInstanceMethod(cb, sel_registerName("userInteractionEnded"));
+        if (m7) {
+            s21_orig_btn_end = (void (*)(id, SEL))method_getImplementation(m7);
+            poster_replace(cb, m7, (IMP)s21_btn_end);
+            ok++;
+        }
+    }
+    if (strcmp(getprogname(), "SpringBoard") == 0) {
+        say("S21HAP110: SpringBoard UIKit haptics wired hooks=%d/7", ok);
+    }
+}
+
+/* S21BT110: In-process com.apple.BlueTool XPC stub (MIT, adapted from z3sios bluetool_stub.c).
+ * Kernel patch 0236 injects libs21ci.dylib into /usr/sbin/BlueTool when sweetbt>=2.
+ * Taking over the Mach listener before main() prevents Apple's BlueTool from trying to
+ * flash iPhone firmware onto the S21 Ultra's BCM4389 while answering bluetoothd's
+ * RunBuiltinScript/RunCommand XPC requests cleanly with zero changes to /System/Library. */
+typedef void *s21_xpc_object_t;
+typedef s21_xpc_object_t s21_xpc_connection_t;
+typedef const void *s21_xpc_type_t;
+typedef void (^s21_xpc_handler_t)(s21_xpc_object_t);
+
+static void s21_bluetool_stub_if_needed(void)
+{
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "BlueTool") != 0) return;
+
+    s21_xpc_connection_t (*fn_create)(const char *, dispatch_queue_t, uint64_t) =
+        dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
+    void (*fn_set_handler)(s21_xpc_connection_t, s21_xpc_handler_t) =
+        dlsym(RTLD_DEFAULT, "xpc_connection_set_event_handler");
+    void (*fn_resume)(s21_xpc_connection_t) =
+        dlsym(RTLD_DEFAULT, "xpc_connection_resume");
+    void (*fn_send)(s21_xpc_connection_t, s21_xpc_object_t) =
+        dlsym(RTLD_DEFAULT, "xpc_connection_send_message");
+    s21_xpc_type_t (*fn_get_type)(s21_xpc_object_t) =
+        dlsym(RTLD_DEFAULT, "xpc_get_type");
+    s21_xpc_object_t (*fn_create_reply)(s21_xpc_object_t) =
+        dlsym(RTLD_DEFAULT, "xpc_dictionary_create_reply");
+    s21_xpc_object_t (*fn_get_val)(s21_xpc_object_t, const char *) =
+        dlsym(RTLD_DEFAULT, "xpc_dictionary_get_value");
+    const char *(*fn_get_str)(s21_xpc_object_t, const char *) =
+        dlsym(RTLD_DEFAULT, "xpc_dictionary_get_string");
+    s21_xpc_connection_t (*fn_get_remote)(s21_xpc_object_t) =
+        dlsym(RTLD_DEFAULT, "xpc_dictionary_get_remote_connection");
+    void (*fn_set_i64)(s21_xpc_object_t, const char *, int64_t) =
+        dlsym(RTLD_DEFAULT, "xpc_dictionary_set_int64");
+    void (*fn_set_str)(s21_xpc_object_t, const char *, const char *) =
+        dlsym(RTLD_DEFAULT, "xpc_dictionary_set_string");
+    s21_xpc_object_t (*fn_retain)(s21_xpc_object_t) =
+        dlsym(RTLD_DEFAULT, "xpc_retain");
+    void (*fn_release)(s21_xpc_object_t) =
+        dlsym(RTLD_DEFAULT, "xpc_release");
+    s21_xpc_type_t type_conn = dlsym(RTLD_DEFAULT, "_xpc_type_connection");
+    s21_xpc_type_t type_dict = dlsym(RTLD_DEFAULT, "_xpc_type_dictionary");
+    s21_xpc_type_t type_err  = dlsym(RTLD_DEFAULT, "_xpc_type_error");
+
+    if (!fn_create || !fn_set_handler || !fn_resume || !fn_send || !fn_get_type ||
+        !fn_create_reply || !fn_get_val || !fn_get_str || !fn_get_remote ||
+        !fn_set_i64 || !fn_set_str || !fn_retain || !fn_release ||
+        !type_conn || !type_dict || !type_err) {
+        say("bt: S21BT110 BlueTool missing xpc symbols");
+        return;
+    }
+
+    s21_xpc_connection_t listener = fn_create("com.apple.BlueTool",
+        dispatch_get_main_queue(), 1ULL /* XPC_CONNECTION_MACH_SERVICE_LISTENER */);
+    if (!listener) {
+        say("bt: S21BT110 BlueTool mach listener failed");
+        return;
+    }
+    fn_set_handler(listener, ^(s21_xpc_object_t peer) {
+        if (fn_get_type(peer) != type_conn) return;
+        fn_retain(peer);
+        fn_set_handler(peer, ^(s21_xpc_object_t message) {
+            s21_xpc_type_t mt = fn_get_type(message);
+            if (mt == type_dict) {
+                const char *id_str = fn_get_str(message, "kMsgId");
+                s21_xpc_object_t args = fn_get_val(message, "kMsgArgs");
+                const char *script = (args && fn_get_type(args) == type_dict)
+                    ? fn_get_str(args, "script") : NULL;
+                s21_xpc_object_t reply = fn_create_reply(message);
+                say("bt: S21BT110 BlueTool %s%s%s -> ok",
+                    id_str ? id_str : "(none)",
+                    script ? " script=" : "", script ? script : "");
+                if (reply) {
+                    fn_set_i64(reply, "result", 0);
+                    if (id_str && strcmp(id_str, "RunCommand") == 0) {
+                        fn_set_str(reply, "output", "");
+                    } else {
+                        fn_set_i64(reply, "manufacturer", 15);
+                        fn_set_str(reply, "firmware", "BCM4389C1 bcm4389C1_semco.hcd (kernel)");
+                    }
+                    fn_send(fn_get_remote(message), reply);
+                    fn_release(reply);
+                }
+            } else if (mt == type_err) {
+                fn_release(peer);
+            }
+        });
+        fn_resume(peer);
+    });
+    fn_resume(listener);
+    say("bt: S21BT110 BlueTool XPC stub active (pid=%d)", getpid());
+    dispatch_main();
 }
 #endif
 
 static void __attribute__((constructor))
 install(void)
 {
+#ifndef S21CI_HOST
+	s21_bluetool_stub_if_needed();
+#endif
 	swap("at start");
 #ifndef S21CI_HOST
 	poster_diag_install();

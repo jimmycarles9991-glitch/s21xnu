@@ -1738,6 +1738,14 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       samples = 4;
    }
    unsigned query_samples = samples > 1 ? samples : 0;
+   /* S21RES110: MSAA color render targets are resolved via pipe->blit (which samples src);
+    * include PIPE_BIND_SAMPLER_VIEW when supported so Panfrost picks a samplable layout. */
+   if (multisample && !depth_stencil && !(bind & PIPE_BIND_SAMPLER_VIEW) &&
+       device->screen->is_format_supported(device->screen, fmt->pipe, target,
+                                           query_samples, query_samples,
+                                           bind | PIPE_BIND_SAMPLER_VIEW)) {
+      bind |= PIPE_BIND_SAMPLER_VIEW;
+   }
 
    /* Asked before it is allocated, so that a format the driver does not do for this
     * binding is a sentence naming both rather than a NULL from resource_create naming
@@ -1780,7 +1788,8 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    struct pipe_resource templ = {
       .target = target, .format = fmt->pipe,
       .width0 = width, .height0 = height, .depth0 = depth,
-      .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
+      .array_size = array_size, .last_level = mips - 1,
+      .nr_samples = query_samples, .nr_storage_samples = query_samples,
       .bind = bind, .usage = PIPE_USAGE_DEFAULT };
 
    if (import) {
@@ -6374,14 +6383,20 @@ rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_slice
    /* the resources' levels from here (texture_box has put the slices into the boxes) */
    src_level += src->base_level;
    dst_level += dst->base_level;
-   if (f == dst->format && util_format_get_num_planes(f) == 1 &&
+   bool is_msaa_resolve = (src->res->nr_samples > 1 && dst->res->nr_samples <= 1);
+   bool compat_fmt = (f == dst->format ||
+                      util_format_linear(f) == util_format_linear(dst->format));
+   unsigned dst_ss = dst->res->nr_storage_samples ? dst->res->nr_storage_samples : dst->res->nr_samples;
+   unsigned src_ss = src->res->nr_storage_samples ? src->res->nr_storage_samples : src->res->nr_samples;
+   if (compat_fmt && util_format_get_num_planes(f) == 1 &&
        !util_format_is_depth_or_stencil(f) &&
-       screen->is_format_supported(screen, f, dst->res->target, dst->res->nr_samples,
-                                   dst->res->nr_storage_samples, PIPE_BIND_RENDER_TARGET) &&
-       screen->is_format_supported(screen, f, src->res->target, src->res->nr_samples,
-                                   src->res->nr_storage_samples, PIPE_BIND_SAMPLER_VIEW)) {
+       (is_msaa_resolve ||
+        (screen->is_format_supported(screen, dst->format, dst->res->target, dst->res->nr_samples,
+                                     dst_ss, PIPE_BIND_RENDER_TARGET) &&
+         screen->is_format_supported(screen, f, src->res->target, src->res->nr_samples,
+                                     src_ss, PIPE_BIND_SAMPLER_VIEW)))) {
       struct pipe_blit_info blit = {
-         .dst = { .resource = dst->res, .level = dst_level, .box = dbox, .format = f },
+         .dst = { .resource = dst->res, .level = dst_level, .box = dbox, .format = dst->format },
          .src = { .resource = src->res, .level = src_level, .box = sbox, .format = f },
          .mask = PIPE_MASK_RGBA,
          .filter = PIPE_TEX_FILTER_NEAREST,
@@ -6390,7 +6405,7 @@ rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_slice
       return 0;
    }
    if (util_format_get_blocksize(f) != util_format_get_blocksize(dst->format)) {
-      say(why, why_size, "a copy from %s to %s, whose texels are not the same size",
+      say(why, why_size, "S21RES110 a copy from %s to %s, whose texels are not the same size",
           src->format_name, dst->format_name);
       return -1;
    }
