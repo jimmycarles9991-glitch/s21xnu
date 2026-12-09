@@ -1,4 +1,30 @@
-# iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
+# iOS 16 on sweet (Redmi Note 10 Pro, SM7150) & Galaxy S21 Ultra (p3s, Exynos 2100) - working notes
+
+## Kit 108 (2026-12-09, pending device test)
+- Targets the 4 remaining issues observed in `xnu-log-116.txt` (Kit 107):
+  1. `libs21ci.dylib` (`S21PBD108`, `tools/linux-mesa-ios/ciguard/ci_guard.c`): strips `kCARendererMetalCommandQueue = nil` inside `PosterBoard`'s dictionary builder so `PosterBoard` stops aborting with `NSInvalidArgumentException` (`sig 6`) and stops `runningboardd` from terminating poster extensions (`CollectionsPoster`, `PridePoster`, `AegirPoster`) with `sig 15`.
+  2. `libredwoodair.dylib` (`S21AIR108`, `air_metal.c`): supplies zero-padded UBO storage via `padded[stage][index]` when a Metal shader leaves an `AIR_RESOURCE_CONSTANT_BUFFER` unbound (fixes Pride `ribbonFragment reads buffer 0 and 0 buffers were bound`).
+  3. `libredwoodair.dylib` (`S21AIR108`, `air_to_nir.c` + `air_private.h`): recursively flattens struct/array callee return values into leaf NIR out-parameters and handles undef aggregate fallback in `AIR_OP_EXTRACTVAL` (fixes Pride compute kernel `setup`: `an array where a number belongs`).
+  4. `xnu/patches/0234-s21-keep-bt-haptic-and-halt-fix.patch`: installs `PE_halt_restart = s21_halt_restart` unconditionally (removing the `== NULL` guard bypassed by base XNU), clears `PMU_INFORM3` (`0x1586080c`) before dropping `PS_HOLD_CONTROL` (`0x1586030c &= ~0x100U`), and retains `"bt:"`, `"haptic:"`, and `"s21 halt:"` in `mali_keep_poster` so early-boot BT/haptics diagnostics survive pstore rotation.
+
+## Kit 107 / log116 (2026-12-09, hardware tested)
+- `S21AIR107` (`air_intrinsics.c`, `air_to_nir.c`, `air_private.h`): added `sincos`/`sincospi`/`modf`/`frexp` pointer+struct intrinsics before `math_op` plus recursive nested `AIR_CONST_UNDEF` and `agg_slot_insert`. On SM-G998B (`xnu-log-116.txt`), `PridePosterExtension` compiled and ran `ribbonVertex + ribbonFragment` (12.2 ms) and `shadowVertex + shadowFragment` (3.6 ms) on Mali-G78.
+- `0231-s21-collections-restore-and-pride-metal.patch`: restored `CollectionsPoster`/`ExtragalacticPoster` to native CoreAnimation/HEIC and added `PridePosterExtension` to `s21metal=2`.
+- `0232-s21-p3s-bcm4389-bt-probe.patch` (`sweetbt=1`): Exynos 2100 `BCM4389` Bluetooth UART1 (`0x10840000`) probe using verified `CMU_PERIC1` (`0x10700000`), `SYSREG_PERIC1` (`0x10721000`), `ALIVE gpq0` (`0x15850000`), `CMGP gpm8-0` (`BT_EN`), and `PERIC0 gpp14-0` (`BT_WAKE`).
+- `0233-s21-p3s-cs40l25-devnode.patch` (`sweethaptic=3`): silent `CS40L25A` boot arming with `IOLock`-guarded `s21_cs40_pulse()` and `/dev/redwood-haptic` char device (`0666`).
+
+## Kits 98–106 / logs 107–115 (2026-12-08 to 2026-12-09, hardware verified)
+- **Safari / WebKit fixed (Kit 106, `0230-s21-safari-srgb-mg-cache.patch`, `xnu-log-115.txt`):** `adt.bin` `artwork-display-gamut = "sRGB"` paired with one-time `com.apple.MobileGestalt.plist` truncation before `launchd` dropped `'b3a8'` surfaces from 258 → 0; WebKit rendered 572 `BGRA` surfaces up to `3001×3222` and Safari displayed pages cleanly on the phone. Removing `s21previewmetal=1` dropped `S21NODRAW87` to 0.
+- **Persistent Passcode & Keychain (Kits 98–100, `0222` + `0223`, `sweetpasscode=2`, `xnu-log-108`/`109`):** `AppleKeyStore` wrap/unwrap + system keybag persistence verified across reboots (passcode saved and unlocked Lock Screen).
+- **Wi-Fi Auto-Join & Multi-Network (Kits 101–104, `0222` + `0224` + `0228`, `xnu-log-112`/`113`):** `APPLE80211_IOC_RSSI_BOUNDS` + `TKIP`/`WPA1`/`WPA` `CARD_CAPABILITIES` verified connecting to an ESP8266 WPA/TKIP AP, switching back to WPA2 router, and auto-rejoining in 17.9 s after reboot without re-entering credentials.
+- **Haptics bring-up (Kit 103, `0227-s21-p3s-cs40l25-haptics.patch`):** Cirrus Logic `CS40L25A` at I2C `0x40` (`devid = 0x0040A25A`) on `GPIO_PERIC0` `gpp0-0/1` (reset `gpg0-0`) initialized and vibrated on hardware.
+- **Additional upgrades:** `libs21eagl.dylib` expanded from 256 → 2048 IOSurface texture slots (`5bc499764cbe9f59`); `0225` (`BrightnessMilliNits` + `PE_halt_restart` hook); `0226` (HFSX `APFSIOC_SYNC_ROOT_*` fsctls for Files app + `S21TRUST102` FrontBoardServices app trust). See [`docs/tracker-s21u-20261209.md`](docs/tracker-s21u-20261209.md).
+
+## Kits 86–97 / logs 91–105 (2026-12-07 to 2026-12-08, hardware verified)
+- **Native 120 Hz (`1440×3200` HS120, Kits 96–97, `0221-s21-p3s-120hz.patch` + `S21FPS120`, `xnu-log-105.txt`):** `s6e3had` panel switched via DSIM0 to `120.54 Hz` HW TE (`1966 TEs / 16310 ms`), `AppleCLCD` `8333 us` vsync, `CA_HEARTBEAT_RATE=120`, 1500 DPU flips with `0 late` (avg wait `1.66 ms`), `8.44 ms` average GL frame time.
+- **Manual Brightness (`0208` + `sweetbl=1`, `xnu-log-103.txt`):** Control Center slider verified driving `s6e3had` DCS `0x51` (`64 sent, 0 failed`).
+- **Scoped Metal Astronomy gallery (`Kits 89–95`, `s21metal=2`):** Synchronous first-frame render for paused `AegirPoster` views + native `1125×2436` drawable + `0219` scaler sub-rect + `0220` `1536 MiB` Mali BO cap (`SM_MAX_TOTAL`). All 5 Astronomy gallery cards, live wallpaper, and thumbnail render cleanly with `0` crashes and `0` `bo refused`.
+- **Thermals (`0187`, `xnu-log-105.txt`):** 4-step TMU CPU/GPU throttling (78/82/86/92 °C) + S2MPS23 GPADC thermistors + charge capping confirmed cleanly under 120 Hz load. See [`docs/tracker-s21u-20261208.md`](docs/tracker-s21u-20261208.md).
 
 ## Kit85 wallpaper thumbnail scaler trace
 - CI 47812578255 at 45adf34f9e2dc99904ee60d03c3fe7f06c385d1d passed, job 146606520000 and artifact 16057618478. Kernel SHA-256 c1e67de0c551242dc65b2698031e2344c1b38a1958c3a28813a42845beedce85. Rebuilt the prior 17,003,744-byte Kit84 payload byte for byte. New 64 MiB BOOT uses identical shim, ADT, RAM window and 605-byte command line. New payload 17,003,888 bytes, memory layout and lab signature verified offline. BOOT SHA-256 df833cc367798f80c33c880979f6135977e835dda8530fe550481b359dfc4db9. Kit85 ZIP 11636143 bytes, SHA-256 38aa72f6392777ac5849a3aae2e7a403f442f279e3385f117dc4bf2c0c0dc069. Mock Termux validates Kit83 AIR, stages Kit85 and restores Kit84. Device test pending.
