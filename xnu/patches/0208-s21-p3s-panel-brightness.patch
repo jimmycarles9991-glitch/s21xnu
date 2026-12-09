@@ -1,0 +1,291 @@
+S21 Ultra (p3s): the panel's brightness. The Control Center slider did not move (user, log 57): no backlight service
+existed for CoreBrightness. Following Jesvi-iOS (github.com/jesvi-eulah/Jesvi-iOS @ 1b184e5,
+xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp, APSL 2.0; used with the user's consent, 2026-12-05): an
+AppleARMBacklight service under AppleCLCD with "backlight-control" = true and IODisplayParameters, AppleCLCD and the
+backlight take "IOMFBBrightnessLevel" / "brightness" / "brightness-nits", and a work-loop timer sends the level to the
+panel through DSIM0's command FIFO (0x19ec0000) as Samsung's s6e3had "unbound3" wants it: keys 9F A5 A5 / F0 5A 5A,
+DCS 51 (DBV, 0x3FF = the top of the normal range), F7 0F, keys off (Samsung's exynos2100 kernel, panel/s6e3had, read
+as a reference). Boot-arg sweetbl=1 sends; without it the requests are only logged ("bl: ..." lines, the first 24
+keys set). Not tested on the phone yet.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d8c90e9..03269d1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -323,7 +323,13 @@ public:
+ 	uint32_t      fPrevSlot, fPrevGen;
+ 	uint64_t      fPrevTicket;
+ 
++	IOTimerEventSource *fBLTimer;       /* 0208: sends the brightness to the panel, on the work loop */
++	volatile uint32_t   fBLTarget;      /* 0208: nits in 16.16 asked for last; 0 = nothing pending */
++
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;     /* 0208 */
++	void brightnessRequest(uint32_t nits16, const char *from);              /* 0208 */
++	static void blFired(OSObject *owner, IOTimerEventSource *sender);       /* 0208 */
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec, task_t task);
+@@ -332,6 +338,233 @@ public:
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
++
++/*
++ * 0208: the panel's brightness. The S21 Ultra's panel is Samsung's s6e3had "unbound3" (p3): its brightness is DCS
++ * 51 (WRDISBV, 11 bits; 0x3FF the top of the normal range, up to 0x7FF in high brightness), sent between the
++ * level-1/level-2 keys (9F A5 A5, F0 5A 5A ... F0 A5 A5, 9F 5A 5A) and latched by F7 0F (Samsung's exynos2100
++ * kernel, panel/s6e3had/s6e3had_unbound3_a3_s0_panel.h, read as a reference). The commands go through DSIM0's
++ * command FIFO (0x19ec0000; PKTHDR 0x58, PAYLOAD 0x5c, FIFOCTRL 0x68: the same offsets as the Exynos 990's).
++ * How iOS asks, and the shape of this, follow Jesvi-iOS (github.com/jesvi-eulah/Jesvi-iOS, commit 1b184e5,
++ * xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp, APSL 2.0, with the user's consent, 2026-12-05):
++ * CoreBrightness (backboardd) only drives a backlight for a service that conforms to AppleARMBacklight with
++ * "backlight-control" = true, reads its "IODisplayParameters" = { brightness = { min, max, value } }, and then sets
++ * "IOMFBBrightnessLevel" (nits, 16.16) on the framebuffer and "brightness" / "brightness-nits" on that service.
++ * Every key set on either is written to the log (the first 24), and boot-arg sweetbl=1 sends the brightness to the
++ * panel (0, the default: requests are only logged). The slider's value 0..65536 is 2 + 498 s^2 nits.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#define SWEET_BL_MAX        65536u
++#define SWEET_BL_MAX_NITS   500u        /* DBV 0x3FF */
++#define SWEET_BL_DBV_TOP    0x3FFu
++#define SWEET_DSIM0         0x19ec0000ULL
++static int sweet_bl_on = -1;
++static volatile uint32_t *sweet_dsim;
++static uint32_t sweet_bl_said, sweet_bl_sent, sweet_bl_fail, sweet_bl_dbv_last = ~0u;
++
++static void
++sweet_bl_say(const char *what, const char *key, uint64_t value)
++{
++	if (sweet_bl_said++ < 24) {
++		char ln[150];
++		snprintf(ln, sizeof(ln), "bl: %s sets %s = %llu", what, key, value);
++		sweet_mali_log_str(ln);
++	}
++}
++
++/* one DCS write through DSIM0's FIFO; false after 50 ms of a full FIFO */
++static bool
++sweet_dsim_write(const uint8_t *b, uint32_t n)
++{
++	uint64_t t0 = mach_absolute_time(), limit = 0;
++	nanoseconds_to_absolutetime(50ULL * 1000000ULL, &limit);
++	while (sweet_dsim[0x68 / 4] & ((1u << 11) | (1u << 9))) {       /* header or payload FIFO full */
++		if (mach_absolute_time() - t0 > limit) {
++			return false;
++		}
++		IODelay(10);
++	}
++	uint32_t header;
++	if (n > 2) {
++		for (uint32_t i = 0; i < n; i += 4) {
++			uint32_t w = 0;
++			for (uint32_t k = 0; k < 4 && i + k < n; k++) {
++				w |= (uint32_t)b[i + k] << (8 * k);
++			}
++			sweet_dsim[0x5c / 4] = w;
++		}
++		header = 0x39 | (n & 0xff) << 8 | (n >> 8 & 0xff) << 16;                /* DCS long write */
++	} else {
++		header = (n == 2 ? 0x15 : 0x05) | (uint32_t)b[0] << 8 | (uint32_t)(n == 2 ? b[1] : 0) << 16;
++	}
++	sweet_dsim[0x58 / 4] = header;
++	while (!(sweet_dsim[0x68 / 4] & (1u << 10))) {                 /* until the header FIFO is empty again */
++		if (mach_absolute_time() - t0 > limit) {
++			return false;
++		}
++		IODelay(10);
++	}
++	return true;
++}
++
++static bool
++sweet_bl_send(uint32_t dbv)
++{
++	static const uint8_t key1[] = { 0x9f, 0xa5, 0xa5 }, key2[] = { 0xf0, 0x5a, 0x5a };
++	static const uint8_t key2off[] = { 0xf0, 0xa5, 0xa5 }, key1off[] = { 0x9f, 0x5a, 0x5a }, update[] = { 0xf7, 0x0f };
++	const uint8_t level[] = { 0x51, (uint8_t)(dbv >> 8 & 0x07), (uint8_t)(dbv & 0xff) };
++	if (sweet_dsim == NULL) {
++		sweet_dsim = (volatile uint32_t *)ml_io_map((vm_offset_t)SWEET_DSIM0, 0x1000);
++		if (sweet_dsim == NULL) {
++			return false;
++		}
++	}
++	bool ok = sweet_dsim_write(key1, sizeof(key1)) && sweet_dsim_write(key2, sizeof(key2)) &&
++	    sweet_dsim_write(level, sizeof(level)) && sweet_dsim_write(update, sizeof(update));
++	ok = sweet_dsim_write(key2off, sizeof(key2off)) && ok;
++	return sweet_dsim_write(key1off, sizeof(key1off)) && ok;
++}
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++public:
++	AppleCLCD *fFB;
++	uint32_t   fValue;
++	void publishParameters(void);
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++void
++AppleARMBacklight::publishParameters(void)
++{
++	OSDictionary *parameters = OSDictionary::withCapacity(1), *brightness = OSDictionary::withCapacity(3);
++	if (parameters != NULL && brightness != NULL) {
++		OSNumber *n0 = OSNumber::withNumber(0ULL, 32), *n1 = OSNumber::withNumber(SWEET_BL_MAX, 32),
++		    *n2 = OSNumber::withNumber(fValue, 32);
++		if (n0 && n1 && n2) {
++			brightness->setObject("min", n0);
++			brightness->setObject("max", n1);
++			brightness->setObject("value", n2);
++			parameters->setObject("brightness", brightness);
++			setProperty("IODisplayParameters", parameters);
++		}
++		OSSafeReleaseNULL(n0);
++		OSSafeReleaseNULL(n1);
++		OSSafeReleaseNULL(n2);
++	}
++	OSSafeReleaseNULL(brightness);
++	OSSafeReleaseNULL(parameters);
++}
++
++/* slider 0..65536 -> nits in 16.16: 2 + 498 s^2 */
++static uint32_t
++sweet_bl_slider_nits16(uint32_t v)
++{
++	if (v == 0) {
++		return 0;
++	}
++	uint64_t s = v > SWEET_BL_MAX ? SWEET_BL_MAX : v;
++	return (uint32_t)((2ULL << 16) + ((uint64_t)(SWEET_BL_MAX_NITS - 2) * s * s >> 16));
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	if (dict == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSCollectionIterator *keys = OSCollectionIterator::withCollection(dict);
++	const OSSymbol *key;
++	while (keys != NULL && (key = OSDynamicCast(OSSymbol, keys->getNextObject())) != NULL) {
++		OSObject *value = dict->getObject(key);
++		OSNumber *number = OSDynamicCast(OSNumber, value);
++		OSDictionary *sub = OSDynamicCast(OSDictionary, value);
++		if (number == NULL && sub != NULL) {
++			number = OSDynamicCast(OSNumber, sub->getObject("value"));
++		}
++		sweet_bl_say("backlight", key->getCStringNoCopy(), number ? number->unsigned64BitValue() : 0);
++		if (number == NULL || fFB == NULL) {
++			continue;
++		}
++		if (key->isEqualTo("brightness")) {
++			fValue = number->unsigned32BitValue() > SWEET_BL_MAX ? SWEET_BL_MAX : number->unsigned32BitValue();
++			publishParameters();
++			fFB->brightnessRequest(sweet_bl_slider_nits16(fValue), "slider");
++		} else if (key->isEqualTo("brightness-nits")) {
++			setProperty("brightness-nits", number);
++			fFB->brightnessRequest((uint32_t)number->unsigned64BitValue(), "nits");
++		} else {
++			setProperty(key, value);        /* kept, readable back */
++		}
++	}
++	OSSafeReleaseNULL(keys);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleCLCD::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	if (dict == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSCollectionIterator *keys = OSCollectionIterator::withCollection(dict);
++	const OSSymbol *key;
++	while (keys != NULL && (key = OSDynamicCast(OSSymbol, keys->getNextObject())) != NULL) {
++		OSNumber *number = OSDynamicCast(OSNumber, dict->getObject(key));
++		sweet_bl_say("framebuffer", key->getCStringNoCopy(), number ? number->unsigned64BitValue() : 0);
++		if (number != NULL && key->isEqualTo("IOMFBBrightnessLevel")) {
++			brightnessRequest((uint32_t)number->unsigned64BitValue(), "IOMFB");
++		}
++	}
++	OSSafeReleaseNULL(keys);
++	return kIOReturnSuccess;
++}
++
++void
++AppleCLCD::brightnessRequest(uint32_t nits16, const char *from)
++{
++	fBLTarget = nits16 == 0 ? 1 : nits16;           /* 1: off asked (the lowest level, the panel stays on) */
++	if (fBLTimer != NULL) {
++		fBLTimer->setTimeoutUS(1000);
++	}
++}
++
++void
++AppleCLCD::blFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleCLCD *fb = OSDynamicCast(AppleCLCD, owner);
++	if (fb == NULL) {
++		return;
++	}
++	uint32_t target = fb->fBLTarget;
++	if (target == 0) {
++		return;
++	}
++	fb->fBLTarget = 0;
++	uint64_t milli = ((uint64_t)target * 1000) >> 16;
++	uint32_t dbv = (uint32_t)(((uint64_t)target * SWEET_BL_DBV_TOP / SWEET_BL_MAX_NITS) >> 16);
++	dbv = dbv < 1 ? 1 : dbv > SWEET_BL_DBV_TOP ? SWEET_BL_DBV_TOP : dbv;
++	if (dbv == sweet_bl_dbv_last) {
++		return;
++	}
++	bool ok = true;
++	if (sweet_bl_on == 1) {
++		ok = sweet_bl_send(dbv);
++		ok ? sweet_bl_sent++ : sweet_bl_fail++;
++		sweet_bl_dbv_last = ok ? dbv : ~0u;
++	}
++	if (sweet_bl_sent + sweet_bl_fail <= 12 || !ok || (sweet_bl_sent % 64) == 0) {
++		char ln[150];
++		snprintf(ln, sizeof(ln), "bl: %llu.%03llu nits -> DBV %#x%s (sent %u, failed %u, FIFO %x)", milli / 1000, milli % 1000,
++		    dbv, sweet_bl_on == 1 ? (ok ? "" : ": FIFO timeout") : " (not sent: sweetbl=1 sends it)", sweet_bl_sent, sweet_bl_fail,
++		    sweet_dsim != NULL ? sweet_dsim[0x68 / 4] : 0);
++		sweet_mali_log_str(ln);
++	}
++}
+ static AppleCLCD *sweet_fb_main;   /* patch 0137: the kick target */
+ 
+ extern "C" void
+@@ -472,6 +705,28 @@ AppleCLCD::start(IOService *provider)
+ 	 * dictionaries with only the horizontal values stalled CoreAnimation (run232, ~1 commit per 30 s). Without the key both
+ 	 * use their defaults (VideoToolbox: 64). */
+ 	registerService();
++	{
++		/* 0208: the backlight CoreBrightness looks for, and the work-loop timer that sends the brightness */
++		int bl = 0;
++		PE_parse_boot_argn("sweetbl", &bl, sizeof(bl));
++		sweet_bl_on = bl == 1 ? 1 : 0;
++		fBLTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::blFired);
++		if (fBLTimer != NULL && fWorkLoop->addEventSource(fBLTimer) != kIOReturnSuccess) {
++			fBLTimer->release();
++			fBLTimer = NULL;
++		}
++		AppleARMBacklight *backlight = OSTypeAlloc(AppleARMBacklight);
++		if (backlight != NULL && backlight->init(NULL) && backlight->attach(this)) {
++			backlight->fFB = this;
++			backlight->fValue = SWEET_BL_MAX / 2;
++			backlight->setProperty("backlight-control", true);
++			backlight->publishParameters();
++			backlight->registerService();
++			sweet_mali_log_str(sweet_bl_on == 1 ? "bl: AppleARMBacklight published; brightness goes to the panel (DSIM0, DCS 51)" :
++			    "bl: AppleARMBacklight published; brightness requests only logged (sweetbl=1 sends them)");
++		}
++		OSSafeReleaseNULL(backlight);
++	}
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;

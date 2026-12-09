@@ -1,0 +1,106 @@
+S21 Ultra (p3s): publish BrightnessMilliNits on AppleARMBacklight (from pixel3-ios 0260)
+and hook PE_halt_restart for clean iOS Restart (One UI) & Shut Down (PSCI SYSTEM_OFF).
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ab34d61..d6da8a0 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -531,28 +531,87 @@ public:
+ 
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ 
++static uint32_t sweet_bl_slider_nits16(uint32_t v);
++
+ void
+ AppleARMBacklight::publishParameters(void)
+ {
+-	OSDictionary *parameters = OSDictionary::withCapacity(1), *brightness = OSDictionary::withCapacity(3);
+-	if (parameters != NULL && brightness != NULL) {
++	OSDictionary *parameters = OSDictionary::withCapacity(2);
++	OSDictionary *brightness = OSDictionary::withCapacity(3);
++	OSDictionary *mnits = OSDictionary::withCapacity(3);
++	if (parameters != NULL && brightness != NULL && mnits != NULL) {
++		uint32_t cur_mnits = (uint32_t)(((uint64_t)sweet_bl_slider_nits16(fValue) * 1000ULL) >> 16);
+ 		OSNumber *n0 = OSNumber::withNumber(0ULL, 32), *n1 = OSNumber::withNumber(SWEET_BL_MAX, 32),
+ 		    *n2 = OSNumber::withNumber(fValue, 32);
+-		if (n0 && n1 && n2) {
++		OSNumber *m0 = OSNumber::withNumber(2000ULL, 32), *m1 = OSNumber::withNumber(500000ULL, 32),
++		    *m2 = OSNumber::withNumber(cur_mnits, 32);
++		if (n0 && n1 && n2 && m0 && m1 && m2) {
+ 			brightness->setObject("min", n0);
+ 			brightness->setObject("max", n1);
+ 			brightness->setObject("value", n2);
++			mnits->setObject("min", m0);
++			mnits->setObject("max", m1);
++			mnits->setObject("value", m2);
+ 			parameters->setObject("brightness", brightness);
++			parameters->setObject("BrightnessMilliNits", mnits);
+ 			setProperty("IODisplayParameters", parameters);
+ 		}
+ 		OSSafeReleaseNULL(n0);
+ 		OSSafeReleaseNULL(n1);
+ 		OSSafeReleaseNULL(n2);
++		OSSafeReleaseNULL(m0);
++		OSSafeReleaseNULL(m1);
++		OSSafeReleaseNULL(m2);
+ 	}
++	OSSafeReleaseNULL(mnits);
+ 	OSSafeReleaseNULL(brightness);
+ 	OSSafeReleaseNULL(parameters);
+ }
+ 
++/*
++ * 0225: hook PE_halt_restart for clean iOS Restart (One UI normal boot) and
++ * Shut Down (PSCI SYSTEM_OFF) on Exynos 2100 (p3s).
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" int (*PE_halt_restart)(unsigned int type);
++static volatile uint32_t *s21_halt_pmu;
++
++static int
++s21_halt_restart(unsigned int type)
++{
++	if (type == 1) { /* kPERestartCPU: normal warm reset -> Android / One UI */
++		sweet_mali_log_str("s21 halt: iOS restart -> normal boot (One UI)");
++		if (s21_halt_pmu != NULL) {
++			s21_halt_pmu[0x80c / 4] = 0U;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			s21_halt_pmu[0x3c00 / 4] = 0x2U;
++			__asm__ volatile ("dsb sy" ::: "memory");
++		}
++		return -1;
++	}
++	if (type == 0 || type == 3) { /* kPEHaltCPU / kPEUPSDelayHaltCPU -> PSCI SYSTEM_OFF */
++		sweet_mali_log_str("s21 halt: iOS shut down -> PSCI SYSTEM_OFF");
++		register uint64_t x0 __asm__("x0") = 0x84000008ULL;
++		__asm__ volatile ("smc #0" : "+r"(x0) : :
++		    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++		    "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++		return -1;
++	}
++	return -1;
++}
++
++static void
++s21_halt_arm(void)
++{
++	if (s21_halt_pmu == NULL) {
++		s21_halt_pmu = (volatile uint32_t *)ml_io_map(0x15860000U, 0x4000);
++	}
++	if (PE_halt_restart == NULL) {
++		PE_halt_restart = s21_halt_restart;
++		sweet_mali_log_str("s21 halt: PE_halt_restart armed (restart->One UI, halt->PSCI off)");
++	}
++}
++
+ /* slider 0..65536 -> nits in 16.16: 2 + 498 s^2 */
+ static uint32_t
+ sweet_bl_slider_nits16(uint32_t v)
+@@ -830,6 +889,7 @@ AppleCLCD::start(IOService *provider)
+ 		}
+ 		OSSafeReleaseNULL(backlight);
+ 	}
++	s21_halt_arm();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;

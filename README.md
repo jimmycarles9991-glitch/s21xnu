@@ -1,3 +1,52 @@
+# s21xnu — XNU on Samsung Galaxy S21 Ultra (p3s) and S21+ (Exynos 2100)
+
+This fork carries the **Galaxy S21 Ultra (SM-G998B, `p3s`)** work on top of the
+S21+ port (`jimmycarles9991-glitch/s21xnu`, ios-sweet / HakiOS lineage). The
+kit, the iOS root tooling, the dual-boot scripts and the device evidence live
+in [`rguisantos/S21-baremetal`](https://github.com/rguisantos/S21-baremetal).
+
+## Galaxy S21 Ultra status (2026-12-09)
+
+iOS 16.7.16 (`20H392`) boots natively from the `BOOT` partition through stock
+S-Boot on **8 CPU cores** and **4 GiB RAM** mapped to XNU; the iOS root lives in
+the raw tail of `userdata` and Android keeps its data. Hardware verification
+records live in [`docs/tracker-s21u-20261208.md`](docs/tracker-s21u-20261208.md)
+and [`docs/tracker-s21u-20261209.md`](docs/tracker-s21u-20261209.md) (mirrored in
+[`rguisantos/S21-baremetal`](https://github.com/rguisantos/S21-baremetal)).
+
+| Area | State | Details (SM-G998B, `p3s`) |
+| --- | --- | --- |
+| Boot to Home Screen & stability | Works | Native S-Boot → XNU, 8 CPUs + DVFS, 4 GiB RAM, 0 SpringBoard/backboardd crashes and 0 panics across Kits 95–107 |
+| Native 120 Hz display & GPU compositing | Works | Samsung `s6e3had` `1440×3200 @ 120.54 Hz` HS120 (`0221`, `sweet120=1`), DPU HW scaling + double-buffered page flips (`0201`–`0209`, 0 late flips), Mesa 26.2.4 Panfrost GLES on Mali-G78 MP14 (`libs21eagl` 2048 IOSurface slots, `1536 MiB` BO cap `0220`, 4 MiB page-table pool `0216`, `S21FPS120`, ~8.4 ms/frame) |
+| Safari / WebKit rendering | Works | `sRGB` gamut in ADT + one-time `MobileGestalt` cache invalidation (`0230`); `0` `'b3a8'` surfaces, 572 `BGRA` surfaces rendered cleanly (`xnu-log-115.txt`) |
+| Metal acceleration (scoped) | In progress | `RedwoodMetal.bundle` → `libredwoodair.dylib` (AIR→NIR) → Mesa Panfrost (`s21metal=2`); Astronomy (`AegirPoster`) live wallpaper, thumbnail, and all 5 gallery cards render and animate on Mali-G78; `PridePosterExtension` AIR fixes (`S21AIR107`/`S21AIR108`) and `PosterBoard` nil-queue fix (`S21PBD108`) in Kit 108 |
+| Touch, keyboard & buttons | Works | `sec_ts` touch scaled to full panel (`0205`/`0207`), on-screen keyboard, Vol+ + Vol− (3 s) recovery reboot |
+| Wi-Fi (`BCM4389`) | Works | Firmware, scan, WPA2-PSK & WPA/TKIP (`0228`), Keychain credential persistence (`0222`), RSSI-bounds auto-join (`0224`): multi-network switch and 17.9 s auto-join across reboots verified (`xnu-log-112`/`113`) |
+| Passcode & Keychain | Works | `sweetpasscode=2` (`0222` + `0223`): system keybag persists across reboots and unlocks the Lock Screen on hardware (`xnu-log-108`/`109`) |
+| Manual brightness | Works | Control Center slider drives `AppleARMBacklight` → DSIM0 DCS `0x51` (`0208` + `0225`, `sweetbl=1`, 0 failed); auto-brightness pending ALS sensor hub driver (`0213` HID service ready) |
+| Battery, RTC & thermals | Works | Real `MAX77705` battery metrics (`0211`/`0212`), `S2MPS23` RTC (`0169`), 4-step TMU CPU/GPU throttling (78/82/86/92 °C) + GPADC thermistors + charge current capping (`0187`) |
+| Storage & Files app | Works | Mapped UFS writes (`0152`/`0165`), HFSX `APFSIOC_SYNC_ROOT_*` fsctls (`0226`), `S21TRUST102` FrontBoardServices app trust |
+| Haptics (`CS40L25A`) | In progress | Cirrus Logic `CS40L25A` (`0x40`, `devid=0x0040A25A`) probed and vibrated on hardware (`0227`); `/dev/redwood-haptic` char device wired (`0233`, `sweethaptic=3`); iOS HAL Actuator plug-in next |
+| Bluetooth (`BCM4389`) | In progress | Exynos 2100 UART1 (`0x10840000`) + `CMU_PERIC1`/`BT_EN`/`BT_WAKE` HCI probe (`0232`, `sweetbt=1`, pstore keep `0234`) |
+| Shutdown / Restart | In progress | Exynos 2100 `PMU_PS_HOLD_CONTROL` (`0x15860000 + 0x30c`) + `INFORM3` + `SWRESET` wired unconditionally to `PE_halt_restart` (`0225`/`0229`/`0234`) |
+| Audio, camera, cellular | Not implemented | Planned |
+
+### p3s Kernel Patches (`xnu/patches/`)
+
+- **Display, touch & 120 Hz:** `0146`–`0148`, `0151` (initial `p3s` panel/touch), `0184` (TE-gated copy), `0192`–`0195`, `0201`–`0209` (DPU HW scaling, double-buffered page flips, scaled touch, `AppleARMBacklight` DCS `0x51`), `0221` (native `1440×3200 @ 120 Hz` HS120), `0225`/`0229`/`0234` (`BrightnessMilliNits`, forced `PE_halt_restart` via `PS_HOLD_CONTROL`, BT/haptics log keep), `0230` (`MobileGestalt` sRGB cache refresh for Safari).
+- **GPU (SweetMali) & scoped Metal:** `0172`, `0175`–`0176`, `0178`–`0181`, `0183`, `0185`, `0196`–`0198` (Mesa EAGL drop, 1024 BO slots, `CoreImage` guard, preserved crash backtraces), `0210`, `0214`–`0220`, `0231` (per-process Metal allowlist, 4 MiB Mali page-table pool, scaler sub-rect, `1536 MiB` BO cap, `CollectionsPoster`/`PridePoster` routing).
+- **Wi-Fi, Passcode, Storage & Peripherals:** `0149`–`0150`, `0153`–`0155`, `0157`–`0164`, `0166`–`0168`, `0170`–`0171`, `0173`–`0174`, `0177`, `0199`, `0224`, `0228` (`BCM4389` Wi-Fi, RSSI bounds auto-join, WPA/TKIP caps); `0152`, `0165`, `0226` (mapped UFS writes + HFSX Files syncroot); `0169`, `0182`, `0187`–`0191`, `0211`–`0213` (RTC, 4-step TMU thermals, real battery, ALS HID); `0222`–`0223` (AKS Keychain wrap/unwrap & persistent passcode); `0227`, `0233` (`CS40L25A` haptics + `/dev/redwood-haptic`); `0232` (`BCM4389` Bluetooth UART1 probe).
+
+### Userland Graphics Stack (`tools/linux-mesa-ios/` & `metal/`)
+
+- **`libs21drm.dylib` / `libs21eagl.dylib` / `libgallium-26.2.4.dylib`:** Mesa 26.2.4 Panfrost GLES 3.1 + EAGL bridge (`2048` IOSurface texture slots, CoreAnimation vibrancy hooks).
+- **`libs21ci.dylib` (`tools/linux-mesa-ios/ciguard/ci_guard.c`):** `CoreImage` GLES fallback guard (`0197`), `S21FPS120` 120 Hz app/SpringBoard unlock, `S21TRUST102` FrontBoardServices app trust, and `S21PBD108` `PosterBoard` nil-queue crash fix.
+- **`RedwoodMetal.bundle` / `libredwoodair.dylib` / `libs21metalon.dylib`:** Scoped Metal backend (`AIR` → `NIR` → Mesa Panfrost, including `S21AIR107`/`S21AIR108` intrinsics and struct/array return lowering).
+
+The kernel is built by `.github/workflows/xnu.yml`, and the userland Mesa/Metal drop is built by `.github/workflows/kit86-userland.yml`. Detailed per-kit engineering records are in [`NOTES.md`](NOTES.md).
+
+---
+
 # ios-sweet — XNU on Samsung Galaxy S21+ (Exynos 2100)
 
 Experimental work to bring Apple's open-source **XNU kernel (`xnu-8796`, iOS 16 generation)** up on a Samsung Galaxy S21+ using the Exynos 2100 platform. The current target is kernel bring-up and storage access; this is **not yet a bootable iOS phone**.

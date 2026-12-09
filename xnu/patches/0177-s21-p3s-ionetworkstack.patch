@@ -1,0 +1,152 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 1786c7d..3d55762 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -9196,3 +9196,118 @@ sweet_iokit_release_root_busy(unsigned at)
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0177 (S21 p3s): an "IONetworkStack" for configd's InterfaceNamer. Log 18 (kit 35): with the registry root no longer
++ * busy (0173), wifid still sat in __wait_for_IOKit_to_quiesce until ~314 s. InterfaceNamer (configd, Plugins/
++ * InterfaceNamer/ifnamer.c) reports IOKit quiet only once it has an IONetworkStack to IOServiceOpen (stackCallback);
++ * without one its timer runs the whole WAIT_STACK_TIMEOUT_DEFAULT, 300 s, and only then posts *TIMEOUT*. That class
++ * belongs to IONetworkingFamily, which this kernel does not have. This publishes a service of that class whose user
++ * client (type 0) opens; registering an interface through it (IOConnectSetCFProperties, for an IONetworkInterface
++ * without a BSD name) is logged and refused -- en0's RedwoodWLAN already carries its "BSD Name".
++ * Boot-arg sweetnetstack=0 leaves it out.
++ */
++extern "C" int proc_selfpid(void);
++
++class IONetworkStack : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkStack);
++public:
++	virtual IOReturn newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties,
++	    IOUserClient ** handler) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++
++class SweetNetStackUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(SweetNetStackUserClient);
++public:
++	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetNetStackUserClient, IOUserClient);
++
++IOReturn
++SweetNetStackUserClient::setProperties(OSObject * properties)
++{
++	static unsigned said;
++
++	if (said++ < 8) {
++		sweet_mali_log_str("netstack: an interface registration was asked for: refused (no IONetworkingFamily)");
++	}
++	return kIOReturnUnsupported;
++}
++
++IOReturn
++SweetNetStackUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IONetworkStack::newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties,
++    IOUserClient ** handler)
++{
++	SweetNetStackUserClient * uc;
++	char b[96];
++
++	if (type != 0) {
++		return kIOReturnBadArgument;
++	}
++	uc = OSTypeAlloc(SweetNetStackUserClient);
++	if (uc == NULL || !uc->initWithTask(owningTask, securityID, type, properties) || !uc->attach(this) ||
++	    !uc->start(this)) {
++		if (uc != NULL) {
++			uc->detach(this);
++			uc->release();
++		}
++		return kIOReturnNoMemory;
++	}
++	*handler = uc;
++	snprintf(b, sizeof(b), "netstack: opened by pid %d", proc_selfpid());
++	sweet_mali_log_str(b);
++	return kIOReturnSuccess;
++}
++
++extern "C" void sweet_netstack_publish(void);
++
++extern "C" void
++sweet_netstack_publish(void)
++{
++	static bool done;
++	int on = 1;
++	IOService * platform = IOService::getPlatform();
++	IONetworkStack * stack;
++
++	if (done) {
++		return;
++	}
++	done = true;
++	PE_parse_boot_argn("sweetnetstack", &on, sizeof(on));
++	if (!on || platform == NULL) {
++		sweet_mali_log_str(on ? "netstack: no platform service" : "netstack: off (sweetnetstack=0)");
++		return;
++	}
++	stack = OSTypeAlloc(IONetworkStack);
++	if (stack == NULL || !stack->init() || !stack->attach(platform)) {
++		OSSafeReleaseNULL(stack);
++		sweet_mali_log_str("netstack: cannot create the service");
++		return;
++	}
++	stack->setName("IONetworkStack");
++	if (!stack->start(platform)) {
++		stack->detach(platform);
++		stack->release();
++		sweet_mali_log_str("netstack: the service did not start");
++		return;
++	}
++	stack->registerService();
++	stack->release();
++	sweet_mali_log_str("netstack: IONetworkStack published");
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+diff --git a/osfmk/kern/sweet_threadwatch.c b/osfmk/kern/sweet_threadwatch.c
+index b573300..bbb1910 100644
+--- a/osfmk/kern/sweet_threadwatch.c
++++ b/osfmk/kern/sweet_threadwatch.c
+@@ -34,6 +34,7 @@ extern char *proc_best_name(struct proc *p);
+ void sweet_threadwatch_start(void);
+ extern void sweet_iokit_busy_dump(unsigned at);           /* 0173: iokit/Kernel/IOService.cpp */
+ extern void sweet_iokit_release_root_busy(unsigned at);
++extern void sweet_netstack_publish(void);                 /* 0177: iokit/Kernel/IOService.cpp */
+ 
+ #define TW_THREADS      48
+ #define TW_FRAMES       16
+@@ -49,7 +50,7 @@ struct tw_thread {
+ };
+ 
+ static char tw_name[32] = "wifid";
+-static const unsigned tw_at[] = { 30, 45, 100, 180, 260, 330 };   /* 0173: + 30 s and 330 s */
++static const unsigned tw_at[] = { 30, 100 };   /* 0177: two looks are enough now (log 18 lost its start to these) */
+ 
+ static void
+ tw_log(const char *fmt, ...)
+@@ -200,6 +201,7 @@ tw_thread(void *arg, wait_result_t wr)
+ {
+ 	(void)arg;
+ 	(void)wr;
++	sweet_netstack_publish();       /* 0177: as early as this thread runs, before configd */
+ 	for (unsigned i = 0; i < sizeof(tw_at) / sizeof(tw_at[0]); i++) {
+ 		uint64_t deadline;
+ 

@@ -1,0 +1,18 @@
+S21 Ultra (p3s): advertise TKIP, WPA1/WPA and 40 MHz short GI in CARD_CAPABILITIES
+so iOS wifid does not reject mixed WPA/WPA2 or TKIP APs (such as ESP8266 softAPs)
+before sending APPLE80211_IOC_ASSOCIATE.
+
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index 0b7d6bc..18a0b75 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -313,7 +313,8 @@ get(struct apple80211req *request)
+ 		 * for a WPA2 network ("Unable to join").
+ 		 */
+ 		uint8_t bits[13] = { 0 };
+-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
++		/* 0228: include TKIP(1), TKIPMIC(12), WPA1(13), WPA(15), SHORT_GI_40(18) for ESP8266/mixed APs */
++		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 12, 13, 14, 15, 17, 18, 19 };
+ 
+ 		for (unsigned i = 0; i < sizeof(has); i++) {
+ 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));

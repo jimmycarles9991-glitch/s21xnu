@@ -1,0 +1,198 @@
+S21 Ultra (p3s): SweetMali does the VM work of a BO create (wired kernel pages + bzero) and of an IOSurface import
+(prepare() wires the client's pages) before it takes sm_lock. Under memory pressure (an app opening) that work can
+wait for free pages, and under the lock every GPU client waits for it (log 22's S21DRM lock max of 7.1 and 16.8 ms,
+first misread as seconds, is one panel copy, not this stall). The checks under
+the lock are unchanged; what they do not take is released after the unlock. Holds of sm_lock (and VM work) longer
+than 100 ms are logged as "long hold: <what> ..." (at most 32 lines), including the vsync panel copy and client
+close. Boot-arg sweetmalilock=0 restores the old order.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index ce2a48b..b230633 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -242,6 +242,26 @@ sm_civac_page(uint64_t pa)
+ 	}
+ }
+ static int sm_fastflush = 1;    /* boot-arg sweetfastflush=0: per-page flush_dcache64 as before */
++/* 0181: a BO allocation (wired kernel pages + bzero) and an IOSurface import (prepare() wires the client's pages) can
++ * wait for free pages while an app opens, and done under sm_lock every GPU client waits for it (log 22's S21DRM
++ * lock max, 16.8 ms, is one panel copy, not this). Boot-arg sweetmalilock=1 (default) does that VM work before taking
++ * sm_lock; 0 = as before. */
++static int sm_vm_unlocked = 1;
++/* log sm_lock holds (or VM work before the lock) longer than 100 ms, with what held it; at most 32 lines */
++static void
++sm_hold_note(const char *what, uint64_t t0, uint64_t vm_ns)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (ns < 100000000ULL && vm_ns < 100000000ULL) {
++		return;
++	}
++	static int nl;
++	if (nl++ < 32) {
++		sm_log("long hold: %s held sm_lock %llu ms, vm work before the lock %llu ms", what, ns / 1000000ULL,
++		    vm_ns / 1000000ULL);
++	}
++}
+ 
+ extern "C" int sweet_mali_coherent(void);   /* 0111: 2 = GPU snoops the CPU caches, no maintenance needed */
+ /* clean+invalidate pages [p0, p1) of a buffer */
+@@ -528,6 +548,7 @@ SweetMali::start(IOService *provider)
+ 	}
+ 	PE_parse_boot_argn("sweetflushro", &sm_flush_ro, sizeof(sm_flush_ro));
+ 	PE_parse_boot_argn("sweetfastflush", &sm_fastflush, sizeof(sm_fastflush));
++	PE_parse_boot_argn("sweetmalilock", &sm_vm_unlocked, sizeof(sm_vm_unlocked));
+ 	{
+ 		int metal = 0;
+ 		if (PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal)) && metal != 0) {
+@@ -632,6 +653,7 @@ SweetMaliUserClient::clientClose(void)
+ 		sweet_fb_gpu_kick();   /* a frame gated on this task is free to show */
+ 	}
+ 	IOLockLock(sm_lock);
++	uint64_t hold0 = mach_absolute_time();
+ 	for (uint32_t i = 0; i < SM_MAX_BO; i++) {
+ 		freeBo(i);
+ 	}
+@@ -640,6 +662,7 @@ SweetMaliUserClient::clientClose(void)
+ 		fCtx = -1;
+ 	}
+ 	IOLockUnlock(sm_lock);
++	sm_hold_note("client close", hold0, 0);
+ 	terminate();
+ 	return kIOReturnSuccess;
+ }
+@@ -780,6 +803,45 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		args->scalarOutputCount = outs < 16 ? outs : 16;
+ 		return kIOReturnSuccess;
+ 	}
++	/* 0181: the VM work of kSMCreateBO / kSMImportUser, before sm_lock. The checks under the lock stay as they were;
++	 * whatever they do not take is released after the unlock. */
++	IOBufferMemoryDescriptor *pre_bmd = NULL;
++	IOMemoryDescriptor *pre_imd = NULL;
++	bool pre_ro = false, pre_tried = false;
++	uint64_t pre_ns = 0;
++	if (sm_vm_unlocked) {
++		uint64_t v0 = mach_absolute_time();
++		if (selector == kSMCreateBO && ins >= 1 && outs >= 2) {
++			uint64_t size = (args->scalarInput[0] + page_size - 1) & ~((uint64_t)page_size - 1);
++			if (size != 0 && size <= SM_MAX_BO_BYTES) {
++				pre_tried = true;
++				pre_bmd = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, (vm_size_t)size,
++				    page_size);
++				if (pre_bmd != NULL) {
++					bzero(pre_bmd->getBytesNoCopy(), (size_t)size);
++				}
++			}
++		} else if (selector == kSMImportUser && ins >= 3 && outs >= 1) {
++			uint64_t uva = args->scalarInput[0], len = args->scalarInput[1];
++			if (!(uva & 0xFFF) && !(len & 0xFFF) && len != 0 && len <= SM_MAX_BO_BYTES) {
++				pre_tried = true;
++				pre_imd = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)uva, (mach_vm_size_t)len,
++				    kIODirectionInOut, current_task());
++				if (pre_imd != NULL && pre_imd->prepare() != kIOReturnSuccess) {
++					/* read-only client memory: wire it for device reads, as under the lock before */
++					pre_imd->release();
++					pre_imd = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)uva, (mach_vm_size_t)len,
++					    kIODirectionOut, current_task());
++					pre_ro = true;
++					if (pre_imd != NULL && pre_imd->prepare() != kIOReturnSuccess) {
++						pre_imd->release();
++						pre_imd = NULL;
++					}
++				}
++			}
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - v0, &pre_ns);
++	}
+ 	uint64_t lk0 = mach_absolute_time();
+ 	IOLockLock(sm_lock);
+ 	uint64_t lk1 = mach_absolute_time();   /* lock wait (vsync panel copies hold the lock), returned by kSMSubmitRange */
+@@ -817,13 +879,20 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			ret = kIOReturnNoResources;
+ 			break;
+ 		}
+-		IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-		    kIODirectionInOut, (vm_size_t)size, page_size);
++		IOBufferMemoryDescriptor *md;
++		if (pre_tried) {
++			md = pre_bmd;   /* allocated and zeroed before the lock (0181) */
++			pre_bmd = NULL;
++		} else {
++			md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, (vm_size_t)size, page_size);
++			if (md != NULL) {
++				bzero(md->getBytesNoCopy(), (size_t)size);
++			}
++		}
+ 		if (md == NULL) {
+ 			ret = kIOReturnNoMemory;
+ 			break;
+ 		}
+-		bzero(md->getBytesNoCopy(), (size_t)size);
+ 		IOByteCount len = 0;
+ 		addr64_t pa = md->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
+ 		fBo[slot].md = md;
+@@ -1130,13 +1199,29 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			}
+ 		}
+ 		bool ro = false;
+-		IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)uva, (mach_vm_size_t)len,
+-		    kIODirectionInOut, current_task());
++		IOMemoryDescriptor *md;
++		if (pre_tried) {
++			/* wired before the lock (0181) */
++			md = pre_imd;
++			ro = pre_ro;
++			pre_imd = NULL;
++			if (md == NULL) {
++				static int nlp;
++				if (nlp++ < 8) {
++					sm_log("import prepare failed: uva %llx len %llx", uva, len, 0);
++				}
++				ret = kIOReturnVMError;
++				break;
++			}
++		} else {
++			md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)uva, (mach_vm_size_t)len,
++			    kIODirectionInOut, current_task());
++		}
+ 		if (md == NULL) {
+ 			ret = kIOReturnNoMemory;
+ 			break;
+ 		}
+-		if (md->prepare() != kIOReturnSuccess) {
++		if (!pre_tried && md->prepare() != kIOReturnSuccess) {
+ 			/* read-only client memory (decoded images, file mappings) cannot be wired for writing:
+ 			 * the GPU only samples it, so wire it for device reads */
+ 			md->release();
+@@ -1229,6 +1314,15 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		break;
+ 	}
+ 	IOLockUnlock(sm_lock);
++	sm_hold_note(selector == kSMCreateBO ? "create" : selector == kSMImportUser ? "import" :
++	    selector == kSMMapBO ? "map" : selector == kSMDestroyBO ? "destroy" : "submit/other", lk1, pre_ns);
++	if (pre_bmd != NULL) {
++		pre_bmd->release();
++	}
++	if (pre_imd != NULL) {
++		pre_imd->complete();
++		pre_imd->release();
++	}
+ 	return ret;
+ }
+ 
+@@ -1456,6 +1550,7 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 		return -1;
+ 	}
+ 	IOLockLock(sm_lock);
++	uint64_t hold0 = mach_absolute_time();
+ 	int ret = -1;
+ 	uint64_t bt0 = 0, bt1 = 0;
+ 	uint64_t sva = 0, last = srcoff + (uint64_t)(h - 1) * srcbpr + (uint64_t)w * 4;
+@@ -1566,6 +1661,7 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 	}
+ out:
+ 	IOLockUnlock(sm_lock);
++	sm_hold_note("panel copy", hold0, 0);
+ 	return ret;
+ }
+ 

@@ -1,0 +1,383 @@
+/*
+ * libs21metalon: Metal for the processes the kernel inserts this library into, and no others.
+ *
+ * Metal finds its driver through two properties of the IOAcceleratorES service, MetalPluginName
+ * and MetalPluginClassName. Published for every process (SweetMali's sweetmetal=1), every Metal
+ * client in the system would load the driver -- Jesvi-iOS measured that as mediaserverd aborting
+ * at every start. With sweetmetal=2 the kernel publishes the service WITHOUT them, and this
+ * library answers them inside one process only, by interposing the three IORegistry reads Metal
+ * makes. Which processes get it is the kernel's choice (bsd/dev/s21_eagl.c, boot-arg s21metal=1).
+ *
+ * The driver is Jesvi-iOS's RedwoodMetal (metal/redwood, MIT), as a bundle in /usr/bin: Metal
+ * builds /System/Library/Extensions/<name>.bundle, so the name climbs out of there.
+ *
+ * After Jesvi-iOS's tools/maps/apple-maps-metalon.c (MIT, commit 1b184e5), which hooks with
+ * Substrate's MSHookFunction; here dyld's own __interpose section does it, with nothing else
+ * loaded. Ours, MIT.
+ */
+#include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach.h>
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <unistd.h>
+
+#include <IOKit/IOKitLib.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "s21poster_sdr.h"
+
+#define S21_BUNDLE_EXEC "/usr/bin/RedwoodMetal.bundle/RedwoodMetal"
+#define S21_PLUGIN_NAME CFSTR("../../../../usr/bin/RedwoodMetal")
+#define S21_PLUGIN_CLASS CFSTR("RedwoodMetalDevice")
+
+static int s21_have = -1;
+
+static bool
+have_driver(void)
+{
+	if (s21_have < 0)
+		s21_have = access(S21_BUNDLE_EXEC, R_OK) == 0;
+	return s21_have == 1;
+}
+
+static bool
+is_accel(io_registry_entry_t e)
+{
+	return IOObjectConformsTo(e, "IOAcceleratorES") || IOObjectConformsTo(e, "IOAccelerator");
+}
+
+static CFTypeRef
+answer(CFStringRef key)
+{
+	if (key == NULL || CFGetTypeID(key) != CFStringGetTypeID() || !have_driver())
+		return NULL;
+	if (CFEqual(key, CFSTR("MetalPluginName")))
+		return CFRetain(S21_PLUGIN_NAME);
+	if (CFEqual(key, CFSTR("MetalPluginClassName")))
+		return CFRetain(S21_PLUGIN_CLASS);
+	return NULL;
+}
+
+static CFTypeRef
+s21_create(io_registry_entry_t e, CFStringRef key, CFAllocatorRef a, IOOptionBits o)
+{
+	CFTypeRef r = IORegistryEntryCreateCFProperty(e, key, a, o);
+	if (r == NULL && is_accel(e))
+		r = answer(key);
+	return r;
+}
+
+static CFTypeRef
+s21_search(io_registry_entry_t e, const io_name_t plane, CFStringRef key, CFAllocatorRef a, IOOptionBits o)
+{
+	CFTypeRef r = IORegistryEntrySearchCFProperty(e, plane, key, a, o);
+	if (r == NULL && is_accel(e))
+		r = answer(key);
+	return r;
+}
+
+static kern_return_t
+s21_props(io_registry_entry_t e, CFMutableDictionaryRef *p, CFAllocatorRef a, IOOptionBits o)
+{
+	kern_return_t k = IORegistryEntryCreateCFProperties(e, p, a, o);
+	if (k == KERN_SUCCESS && p != NULL && *p != NULL && is_accel(e) && have_driver()) {
+		if (!CFDictionaryContainsKey(*p, CFSTR("MetalPluginName")))
+			CFDictionarySetValue(*p, CFSTR("MetalPluginName"), S21_PLUGIN_NAME);
+		if (!CFDictionaryContainsKey(*p, CFSTR("MetalPluginClassName")))
+			CFDictionarySetValue(*p, CFSTR("MetalPluginClassName"), S21_PLUGIN_CLASS);
+	}
+	return k;
+}
+
+#define S21_INTERPOSE(replacement, replacee)                                                       \
+	__attribute__((used)) static const struct {                                                \
+		const void *r;                                                                     \
+		const void *e;                                                                     \
+	} s21_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = {             \
+		(const void *)(uintptr_t)&replacement, (const void *)(uintptr_t)&replacee          \
+	}
+
+S21_INTERPOSE(s21_create, IORegistryEntryCreateCFProperty);
+S21_INTERPOSE(s21_search, IORegistryEntrySearchCFProperty);
+S21_INTERPOSE(s21_props, IORegistryEntryCreateCFProperties);
+
+/* Kit 68: log 72 reaches RedwoodMetal, then Aegir aborts with CAMetalLayerInvalid
+ * (unsupported extended range format). Restrict SDR layer adaptation to Aegir.
+ * Keep the original layer implementation and ABI; do not lie about Metal families. */
+static atomic_uint sdr_messages;
+static void (*original_format)(id, SEL, uintptr_t);
+static void (*original_edr)(id, SEL, BOOL);
+static id (*original_drawable)(id, SEL);
+
+static atomic_uint aeg88_messages;
+static atomic_uint aeg88_qv_inited;
+static void (*orig_set_paused)(id, SEL, BOOL);
+static BOOL (*orig_rs2)(id, SEL, BOOL, id);
+static void (*orig_layout)(id, SEL);
+static void (*orig_move_win)(id, SEL);
+static void (*orig_add_quad)(id, SEL, id);
+static int aeg88_have_aq;
+static atomic_uint aeg88_kick_n;
+static pthread_mutex_t aeg88_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int aeg88_in_kick;
+
+static io_connect_t aeg88_conn = IO_OBJECT_NULL;
+static atomic_int aeg88_conn_tried;
+
+static void s21_mali_log_line(const char *line)
+{
+    fprintf(stderr, "%s\n", line);
+    if (aeg88_conn == IO_OBJECT_NULL && atomic_exchange(&aeg88_conn_tried, 1) == 0) {
+        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("SweetMali"));
+        if (service) {
+            io_connect_t c = IO_OBJECT_NULL;
+            if (IOServiceOpen(service, mach_task_self(), 0, &c) == KERN_SUCCESS)
+                aeg88_conn = c;
+            IOObjectRelease(service);
+        }
+    }
+    if (aeg88_conn != IO_OBJECT_NULL)
+        IOConnectCallMethod(aeg88_conn, 5, NULL, 0, line, strlen(line), NULL, NULL, NULL, NULL);
+}
+
+static void aeg88_log(const char *format, ...)
+{
+    if (atomic_fetch_add(&aeg88_messages, 1) >= 8) return;
+    char body[120];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(body, sizeof(body), format, args);
+    va_end(args);
+    char line[150];
+    snprintf(line, sizeof(line), "S21AEG88[%d]: %s", (int)getpid(), body);
+    s21_mali_log_line(line);
+}
+
+static void sdr_log(const char *format, ...)
+{
+    if (atomic_fetch_add(&sdr_messages, 1) >= 8) return;
+    char line[150];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    s21_mali_log_line(line);
+}
+
+static Method sdr_method(Class c, const char *name, char ret, const char *arg);
+static void sdr_replace(Class c, Method m, IMP replacement);
+
+static Method aeg88_method_n(Class c, const char *name, const char *ret_chars, unsigned nargs,
+                             const char *a2, const char *a3, const char *a4, const char *a5)
+{
+    Method m = class_getInstanceMethod(c, sel_registerName(name));
+    if (!m || method_getNumberOfArguments(m) != nargs) return NULL;
+    char enc[64];
+    method_getReturnType(m, enc, sizeof(enc));
+    if (!enc[0] || !strchr(ret_chars, enc[0])) return NULL;
+    const char *checks[4] = { a2, a3, a4, a5 };
+    for (unsigned i = 0; i < 4 && (i + 2) < nargs; i++) {
+        if (!checks[i]) continue;
+        method_getArgumentType(m, i + 2, enc, sizeof(enc));
+        if (!enc[0] || !strchr(checks[i], enc[0])) return NULL;
+    }
+    return m;
+}
+
+struct aeg88_qv_state {
+    void *qv;
+    int paused;
+    int quads;
+    int kicked;
+};
+static struct aeg88_qv_state aeg88_qvs[32];
+
+static struct aeg88_qv_state *aeg88_slot_locked(id qv)
+{
+    void *p = (void *)qv;
+    for (int i = 0; i < 32; i++) {
+        if (aeg88_qvs[i].qv == p) return &aeg88_qvs[i];
+    }
+    for (int i = 0; i < 32; i++) {
+        if (aeg88_qvs[i].qv == NULL) {
+            aeg88_qvs[i].qv = p;
+            aeg88_qvs[i].paused = 0;
+            aeg88_qvs[i].quads = 0;
+            aeg88_qvs[i].kicked = 0;
+            return &aeg88_qvs[i];
+        }
+    }
+    return NULL;
+}
+
+static void aeg88_try_kick(id qv)
+{
+    if (aeg88_in_kick || orig_rs2 == NULL) return;
+    int paused = 0, quads = 0, kicked = 0;
+    pthread_mutex_lock(&aeg88_mu);
+    struct aeg88_qv_state *st = aeg88_slot_locked(qv);
+    if (st) {
+        paused = st->paused;
+        quads = st->quads;
+        kicked = st->kicked;
+    }
+    pthread_mutex_unlock(&aeg88_mu);
+    if (!paused || kicked) return;
+    id win = ((id (*)(id, SEL))objc_msgSend)(qv, sel_registerName("window"));
+    if (win == NULL) return;
+    if (aeg88_have_aq && quads <= 0) return;
+    if (atomic_fetch_add(&aeg88_kick_n, 1) >= 24) return;
+    aeg88_in_kick = 1;
+    BOOL ok = orig_rs2(qv, sel_registerName("renderSynchronouslyWithImageQueueDiscard:inGroup:"), YES, NULL);
+    aeg88_in_kick = 0;
+    if (ok) {
+        pthread_mutex_lock(&aeg88_mu);
+        st = aeg88_slot_locked(qv);
+        if (st) st->kicked = 1;
+        pthread_mutex_unlock(&aeg88_mu);
+    }
+}
+
+static void aeg88_set_paused(id qv, SEL cmd, BOOL paused)
+{
+    pthread_mutex_lock(&aeg88_mu);
+    struct aeg88_qv_state *st = aeg88_slot_locked(qv);
+    if (st) {
+        st->paused = paused ? 1 : 0;
+        if (!paused) st->kicked = 1;
+    }
+    pthread_mutex_unlock(&aeg88_mu);
+    orig_set_paused(qv, cmd, paused);
+}
+
+static void aeg88_layout(id qv, SEL cmd)
+{
+    orig_layout(qv, cmd);
+    aeg88_try_kick(qv);
+}
+
+static void aeg88_move_win(id qv, SEL cmd)
+{
+    orig_move_win(qv, cmd);
+    aeg88_try_kick(qv);
+}
+
+static void aeg88_add_quad(id qv, SEL cmd, id quad)
+{
+    orig_add_quad(qv, cmd, quad);
+    pthread_mutex_lock(&aeg88_mu);
+    struct aeg88_qv_state *st = aeg88_slot_locked(qv);
+    if (st) st->quads++;
+    pthread_mutex_unlock(&aeg88_mu);
+    aeg88_try_kick(qv);
+}
+
+static void aeg88_install_qv(void)
+{
+    if (atomic_exchange(&aeg88_qv_inited, 1) != 0) return;
+    Class qv = objc_getClass("CLKUIMetalQuadView");
+    if (!qv) qv = objc_getClass("CLKUIQuadView");
+    int h_p = 0, h_rs2 = 0, h_lo = 0, h_mw = 0, h_aq = 0;
+    if (qv) {
+        Method m;
+        if ((m = aeg88_method_n(qv, "setPaused:", "v", 3, "Bc", NULL, NULL, NULL))) {
+            orig_set_paused = (void (*)(id, SEL, BOOL))method_getImplementation(m);
+            sdr_replace(qv, m, (IMP)aeg88_set_paused);
+            h_p = 1;
+        }
+        if ((m = aeg88_method_n(qv, "renderSynchronouslyWithImageQueueDiscard:inGroup:", "Bc", 4, "Bc", "@", NULL, NULL))) {
+            orig_rs2 = (BOOL (*)(id, SEL, BOOL, id))method_getImplementation(m);
+            h_rs2 = 1;
+        }
+        if ((m = aeg88_method_n(qv, "layoutSubviews", "v", 2, NULL, NULL, NULL, NULL))) {
+            orig_layout = (void (*)(id, SEL))method_getImplementation(m);
+            sdr_replace(qv, m, (IMP)aeg88_layout);
+            h_lo = 1;
+        }
+        if ((m = aeg88_method_n(qv, "didMoveToWindow", "v", 2, NULL, NULL, NULL, NULL))) {
+            orig_move_win = (void (*)(id, SEL))method_getImplementation(m);
+            sdr_replace(qv, m, (IMP)aeg88_move_win);
+            h_mw = 1;
+        }
+        if ((m = aeg88_method_n(qv, "addQuad:", "v", 3, "@", NULL, NULL, NULL))) {
+            orig_add_quad = (void (*)(id, SEL, id))method_getImplementation(m);
+            sdr_replace(qv, m, (IMP)aeg88_add_quad);
+            h_aq = 1;
+            aeg88_have_aq = 1;
+        }
+    }
+    aeg88_log("qv=%d h=p:%d,r2:%d,lo:%d,mw:%d,aq:%d", qv != NULL, h_p, h_rs2, h_lo, h_mw, h_aq);
+}
+
+static void sdr_format(id layer, SEL cmd, uintptr_t requested)
+{
+    aeg88_install_qv();
+    uintptr_t effective = s21_poster_sdr_format(requested);
+    original_format(layer, cmd, effective);
+}
+static void sdr_edr(id layer, SEL cmd, BOOL requested)
+{
+    (void)requested;
+    original_edr(layer, cmd, NO);
+}
+static id sdr_drawable(id layer, SEL cmd)
+{
+    id result = original_drawable(layer, cmd);
+    if (!result) sdr_log("S21SDR68: nextDrawable nil");
+    return result;
+}
+/* Validate the method type, and add an override if it was inherited. Never modify
+ * a superclass implementation shared with other layer classes. */
+static Method sdr_method(Class c, const char *name, char ret, const char *arg)
+{
+    Method m = class_getInstanceMethod(c, sel_registerName(name));
+    if (!m || method_getNumberOfArguments(m) != (arg ? 3u : 2u)) return NULL;
+    char enc[32];
+    method_getReturnType(m, enc, sizeof(enc));
+    if (enc[0] != ret) return NULL;
+    if (arg) {
+        method_getArgumentType(m, 2, enc, sizeof(enc));
+        if (!strchr(arg, enc[0]) || !enc[0]) return NULL;
+    }
+    return m;
+}
+static void sdr_replace(Class c, Method m, IMP replacement)
+{
+    if (!class_addMethod(c, method_getName(m), replacement, method_getTypeEncoding(m)))
+        method_setImplementation(m, replacement);
+}
+static void sdr_install(void)
+{
+    if (!s21_poster_sdr_process(getprogname())) return;
+    (void)dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW | RTLD_LOCAL);
+    Class c = objc_getClass("CAMetalLayer");
+    if (!c) { sdr_log("S21SDR68: CAMetalLayer class unavailable"); return; }
+    Method f = sdr_method(c, "setPixelFormat:", 'v', "Q");
+    Method e = sdr_method(c, "setWantsExtendedDynamicRangeContent:", 'v', "Bc");
+    Method d = sdr_method(c, "nextDrawable", '@', NULL);
+    if (f) { original_format = (void (*)(id, SEL, uintptr_t))method_getImplementation(f); sdr_replace(c, f, (IMP)sdr_format); }
+    if (e) { original_edr = (void (*)(id, SEL, BOOL))method_getImplementation(e); sdr_replace(c, e, (IMP)sdr_edr); }
+    if (d) { original_drawable = (id (*)(id, SEL))method_getImplementation(d); sdr_replace(c, d, (IMP)sdr_drawable); }
+    sdr_log("S21SDR68: Aegir hooks format=%d edr=%d drawable=%d", f != NULL, e != NULL, d != NULL);
+}
+
+__attribute__((constructor)) static void
+s21_metalon_start(void)
+{
+	sdr_install();
+	/* MPS has no kernels for this GPU: its failures become nil instead of an abort, so CoreImage
+	 * falls back to its own Metal kernels (as Jesvi-iOS's metalon does). */
+	void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW | RTLD_GLOBAL);
+	void (*set_mode)(uint64_t, uint32_t) =
+	    metal ? (void (*)(uint64_t, uint32_t))dlsym(metal, "MTLFailureTypeSetErrorModeType") : NULL;
+	if (set_mode != NULL)
+		for (uint64_t t = 0; t < 5; t++)
+			set_mode(t, 4);
+}
+

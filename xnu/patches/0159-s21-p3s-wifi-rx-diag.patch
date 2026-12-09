@@ -1,0 +1,106 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index fcd9d05..7ce9b30 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -313,6 +313,7 @@ static uint32_t htod_mb_addr, dtoh_mb_addr;
+ static uint32_t console_buf, console_size, console_read;
+ static unsigned dma_idx_sz;
+ static uint8_t *idxbuf;
++static uint32_t tcm_d2h_w_ptr, tcm_h2d_r_ptr;        /* 0159: the firmware's own index arrays in TCM */
+ static uint64_t idxbuf_phys;
+ static struct ring rings[RINGS];
+ static uint8_t *ioctl_in;
+@@ -996,6 +997,8 @@ rings_init(void)
+ 	uint16_t max_flow = tcm_r16(ri + 52), max_sub = tcm_r16(ri + 54), max_cmpl = tcm_r16(ri + 56);
+ 	uint32_t step = 4;
+ 
++	tcm_d2h_w_ptr = d2h_w;
++	tcm_h2d_r_ptr = h2d_r;
+ 	if (shared_version < 6) {
+ 		max_sub = max_flow;
+ 		max_flow = (uint16_t)(max_sub - 2);
+@@ -2185,6 +2188,76 @@ buffers(void)
+ 	return true;
+ }
+ 
++/*
++ * 0159: why no frame comes back (kits 21-23: rx complete ring w 0 with the link up). The firmware's own copies of
++ * the indices in TCM (if it keeps those and does not DMA them), the first receive completion item and the WLC
++ * counters (iovar "counters": wl_cnt_info_t, xtlv WL_CNT_XTLV_WLC 0x100 = wl_cnt_wlc_t, uint32 each).
++ */
++static inline uint32_t
++step_tcm(void)
++{
++	return idx_step != 0 ? idx_step : 4;     /* the index size, the same in TCM and in our copy */
++}
++
++static void
++rx_diag(void)
++{
++	static const struct {
++		uint8_t at;
++		const char *name;
++	} cnt[] = {
++		{ 0, "txframe" }, { 3, "txerror" }, { 8, "txnoassoc" }, { 15, "rxframe" }, { 17, "rxerror" },
++		{ 19, "rxnobuf" }, { 20, "rxnondata" }, { 26, "rxnoscb" }, { 27, "rxbadproto" }, { 29, "rxbadda" },
++		{ 30, "rxfilter" }, { 31, "rxoflo" }, { 36, "dmade" }, { 37, "dmada" }, { 38, "dmape" }, { 45, "txfail" },
++		{ 52, "rxfrag" }, { 53, "rxmulti" }, { 56, "rxundec" },
++	};
++	struct ring *rc = &rings[RING_RX_COMPLETE];
++	const uint8_t *it = rc->buf;
++	uint8_t *buf;
++	char line[200] = "";
++	size_t n = 0;
++	int err;
++
++	if (tcm_d2h_w_ptr != 0 && in_ram(tcm_d2h_w_ptr, 3 * 4) && in_ram(tcm_h2d_r_ptr, 2 * 4)) {
++		blog("rx diag: TCM indices: d2h w ctrl %u tx %u rx %u; h2d r ctrl %u rxpost %u",
++		    tcm_r16(tcm_d2h_w_ptr), tcm_r16(tcm_d2h_w_ptr + step_tcm()), tcm_r16(tcm_d2h_w_ptr + 2 * step_tcm()),
++		    tcm_r16(tcm_h2d_r_ptr), tcm_r16(tcm_h2d_r_ptr + step_tcm()));
++	}
++	if (it != NULL) {
++		for (unsigned i = 0; i < 40 && i < rc->item_len; i++) {
++			n += (size_t)snprintf(line + n, sizeof(line) - n, "%02x", it[i]);
++		}
++		blog("rx diag: rx complete item 0: %s", line);
++	}
++	buf = kalloc_data(4096, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return;
++	}
++	err = iovar(false, "counters", buf, 4096);
++	blog("rx diag: counters: %d, version %u, %u bytes", err, buf[0] | buf[1] << 8, buf[2] | buf[3] << 8);
++	for (uint32_t off = 4; err == 0 && off + 4 + 160 <= 4096; off++) {
++		uint16_t id = (uint16_t)(buf[off] | buf[off + 1] << 8), len = (uint16_t)(buf[off + 2] | buf[off + 3] << 8);
++
++		if (id == 0x100 && len >= 4 * 57 && off + 4 + len <= 4096) {
++			const uint8_t *v = buf + off + 4;
++
++			n = 0;
++			for (unsigned i = 0; i < sizeof(cnt) / sizeof(cnt[0]); i++) {
++				const uint8_t *w = v + 4 * cnt[i].at;
++
++				n += (size_t)snprintf(line + n, sizeof(line) - n, "%s %u ", cnt[i].name,
++				    (uint32_t)(w[0] | w[1] << 8 | w[2] << 16 | (uint32_t)w[3] << 24));
++				if (n > 150 || i + 1 == sizeof(cnt) / sizeof(cnt[0])) {
++					blog("rx diag: wlc (xtlv at %u, %u bytes): %s", off, len, line);
++					n = 0;
++				}
++			}
++			break;
++		}
++	}
++	kfree_data(buf, 4096);
++}
++
+ /* an iovar's text, to the log in lines of 200 (newlines made spaces) */
+ static void
+ log_text(const char *name, uint32_t size)
+@@ -2946,6 +3019,7 @@ sta_join(const struct redwood_sta_join *what)
+ 		    idx_read(rings[RING_RXPOST_SUBMIT].r_idx_addr), idx_read(rings[RING_RX_COMPLETE].w_idx_addr),
+ 		    rings[RING_RX_COMPLETE].r_ptr);
+ 		if (result != 0) {
++			rx_diag();
+ 			console_dump("(the handshake failed)");
+ 			flow_delete();
+ 			goto fail;

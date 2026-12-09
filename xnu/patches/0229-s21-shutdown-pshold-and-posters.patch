@@ -1,0 +1,83 @@
+S21 Ultra (p3s):
+1) Fix iOS Shut Down panic by using Exynos 2100 native PMU PS_HOLD_CONTROL
+   (0x15860000 + 0x30c, clear bit 8) instead of smc #0 PSCI_SYSTEM_OFF, and
+   removing unsafe logging in PE_halt_restart when IRQs are disabled.
+2) Enable scoped Metal (mode 2/3) for CollectionsPoster and ExtragalacticPoster.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7df10ac..d7b5739 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -579,23 +579,21 @@ static volatile uint32_t *s21_halt_pmu;
+ static int
+ s21_halt_restart(unsigned int type)
+ {
+-	if (type == 1) { /* kPERestartCPU: normal warm reset -> Android / One UI */
+-		sweet_mali_log_str("s21 halt: iOS restart -> normal boot (One UI)");
+-		if (s21_halt_pmu != NULL) {
+-			s21_halt_pmu[0x80c / 4] = 0U;
+-			__asm__ volatile ("dsb sy" ::: "memory");
+-			s21_halt_pmu[0x3c00 / 4] = 0x2U;
+-			__asm__ volatile ("dsb sy" ::: "memory");
+-		}
++	/* 0229: no logging here (IRQs/CPUs may be halted). Use Exynos 2100 PMU directly. */
++	if (s21_halt_pmu == NULL) {
+ 		return -1;
+ 	}
+-	if (type == 0 || type == 3) { /* kPEHaltCPU / kPEUPSDelayHaltCPU -> PSCI SYSTEM_OFF */
+-		sweet_mali_log_str("s21 halt: iOS shut down -> PSCI SYSTEM_OFF");
+-		register uint64_t x0 __asm__("x0") = 0x84000008ULL;
+-		__asm__ volatile ("smc #0" : "+r"(x0) : :
+-		    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+-		    "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+-		return -1;
++	if (type == 1) { /* kPERestartCPU: normal warm reset -> Android / One UI */
++		s21_halt_pmu[0x80c / 4] = 0U;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		s21_halt_pmu[0x3c00 / 4] = 0x2U;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		for (;;) { __asm__ volatile ("wfi"); }
++	}
++	if (type == 0 || type == 3) { /* kPEHaltCPU: Exynos 2100 PMU PS_HOLD_CONTROL (0x30c) bit 8 = 0 */
++		s21_halt_pmu[0x30c / 4] &= ~0x100U;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		for (;;) { __asm__ volatile ("wfi"); }
+ 	}
+ 	return -1;
+ }
+diff --git a/bsd/dev/s21_eagl.c b/bsd/dev/s21_eagl.c
+index 40ff496..20b2223 100644
+--- a/bsd/dev/s21_eagl.c
++++ b/bsd/dev/s21_eagl.c
+@@ -65,6 +65,8 @@ static const char *const s21metal_targets[] = {
+ 	"/PhotosPosterProvider.appex/",
+ 	"/EmojiPosterExtension.appex/",
+ 	"/AegirPoster.appex/", /* mode 2 only */
++	"/CollectionsPoster.appex/", /* mode 2 only */
++	"/ExtragalacticPoster.appex/", /* mode 2 only */
+ };
+ 
+ static int
+@@ -78,7 +80,7 @@ s21_metal_wanted(const char *path)
+ 		return 0;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(s21metal_targets) / sizeof(s21metal_targets[0]); i++) {
+-		if (i == 3 && s21metal_mode != 2) {
++		if (i >= 3 && s21metal_mode != 2) {
+ 			continue;
+ 		}
+ 		if (strnstr(path, s21metal_targets[i], MAXPATHLEN) != NULL) {
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3688,7 +3688,9 @@ sweet_metal_poster_client(IORegistryEntry *entry, char who[32])
+ 	return !strcmp(who, "AegirPoster") ||
+ 	       !strcmp(who, "GradientPosterEx") || !strcmp(who, "GradientPosterExtension") ||
+ 	       !strcmp(who, "PhotosPosterProv") || !strcmp(who, "PhotosPosterProvider") ||
+-	       !strcmp(who, "EmojiPosterExten") || !strcmp(who, "EmojiPosterExtension");
++	       !strcmp(who, "EmojiPosterExten") || !strcmp(who, "EmojiPosterExtension") ||
++	       !strcmp(who, "CollectionsPoste") || !strcmp(who, "CollectionsPoster") ||
++	       !strcmp(who, "ExtragalacticPos") || !strcmp(who, "ExtragalacticPoster");
+ }
+ 
+ static const char *

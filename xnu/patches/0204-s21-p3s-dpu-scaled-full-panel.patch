@@ -1,0 +1,221 @@
+S21 Ultra (p3s): the whole panel. iOS draws the iPhone X's 1125x2436, shown 1:1 in the middle of the 1440x3200 panel
+with black borders (0147). With boot-arg sweetdpuscale=1 (needs 0201's flips, sweetfbflip=) the Mali panel copy writes
+the layer 1:1 into a 1125x2436 picture (rows of 4608 bytes) at the start of each flip buffer, and the DPU's DPP 1
+scaler stretches it to 1440x3118 in window 2 at y 41 (square pixels, ~41 px of black above and below). The registers
+and their starting values come from 0203's read of what S-Boot left (log 53: DMA channel 1, DPP 1 unscaled, window 2);
+offsets from Samsung's exynos2100 DPU driver (dpu30/cal_2100), read as a reference. The polyphase filters are our own
+Catmull-Rom numbers (sum 512, phase 0 = 512 on the centre tap, which an unscaled DPP already uses). The new sizes go in
+with the base of the first flip in the new layout, at the same DECON shadow update; if the flips stop (three misses)
+S-Boot's values are put back. DPP and DMA error status are written for the first flips (`dpu scale check N`). The
+touch driver's part is 0205 (`sweet_dpu_scaled`).
+Not tested on the phone yet: a black or wrong picture is the risk; the volume keys still go back to recovery.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 2478339..f38e0f5 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -568,7 +568,7 @@ static uint64_t smb_flip_pa;                    /* the second buffer */
+ static volatile uint32_t *smb_idma;             /* the DPU DMA channel's registers */
+ static uint32_t smb_flip_win = 2, smb_front;   /* 0: the DPU reads S-Boot's buffer, 1: the second */
+ static uint64_t smb_flips, smb_flip_waits, smb_flip_wait_ns, smb_flip_late;
+-static uint32_t smb_flip_misses;
++static uint32_t smb_flip_misses, smb_flip_ch = 1;
+ #define SMB_IDMA_BASE      (0x40 / 4)
+ #define SMB_IDMA_BASE_LIVE (0x440 / 4)
+ 
+@@ -587,6 +587,7 @@ smb_flip_on(void)
+ 			smb_idma = (volatile uint32_t *)ml_io_map((vm_offset_t)(0x19cb0000ULL + 0x1000ULL * ch), 0x1000);
+ 			if (smb_idma != NULL) {
+ 				smb_flip_pa = pa;
++				smb_flip_ch = ch;
+ 				smb_flip = 1;
+ 				sm_log("fb flip: on, second buffer %llx, DMA channel %u (base %x, live %x), window %u", pa, ch,
+ 				    smb_idma[SMB_IDMA_BASE], smb_idma[SMB_IDMA_BASE_LIVE], smb_flip_win);
+@@ -734,6 +735,123 @@ smb_flip_prime(uint64_t fbpa, uint64_t fbsize)
+ 	return true;
+ }
+ 
++/*
++ * 0204: the whole panel. iOS draws the iPhone X's 1125x2436, which 0147 shows 1:1 in the middle of the 1440x3200 panel
++ * with black borders. With boot-arg sweetdpuscale=1 (needs 0201's flips) the panel copy writes the layer 1:1 into a
++ * 1125x2436 picture (rows of 4608 bytes, 1152 pixels, like iOS's own layer) at the start of each flip buffer, and the
++ * DPU's DPP scales it to 1440x3118 (square pixels) in a window at y 41, black above and below. Registers (Samsung's
++ * exynos2100 DPU driver, dpu30/cal_2100, read as a reference; 0203 read what S-Boot left, log 53): DMA SRC_SIZE 0x10
++ * (the whole picture, its row length), SRC_OFFSET 0x14, IMG_SIZE 0x18 (the part shown: 1124 wide, an even width);
++ * DPP IMG_SIZE 0x3c, SCALED_IMG_SIZE 0x200, H/V ratio 0x204/0x208 (source << 20 / destination), Y/C phase positions
++ * 0x570-0x57c, polyphase filters at 0x2a0 (8 taps) and 0x210 (4 taps), 9 phases of 16, one copy for Y and one for C
++ * 0x1b0 on; window start/end 0xc/0x10. The filter is our own Catmull-Rom cubic, sums of 512 (phase 0 = 512 on the
++ * centre tap, what an unscaled DPP already uses, so writing it changes nothing on screen). The switch happens with a
++ * flip: the first copy in the new layout goes to the back buffer, and the DPU takes the new sizes with its base at the
++ * same shadow update. If the flips stop (three misses), the registers S-Boot left are put back. sweet_dpu_scaled tells
++ * the touch driver (sweet_touch.c) to map the panel back to the letterboxed coordinates SweetHID expects.
++ */
++#define SMB_SC_LW   1125
++#define SMB_SC_LH   2436
++#define SMB_SC_IW   1124
++#define SMB_SC_BPR  4608
++#define SMB_SC_DW   1440
++#define SMB_SC_DH   3118
++#define SMB_SC_DY   41
++extern "C" {
++int sweet_dpu_scaled;                           /* read by sweet_touch.c */
++}
++static int smb_scale = -1;                      /* -1 not asked yet, 0 off, 1 the DPU scales, 2 from the next flip on */
++static volatile uint32_t *smb_dpp, *smb_win;
++static uint32_t smb_sc_saved[14], smb_sc_checks;
++static const uint16_t smb_sc_reg[14] = { 0x10, 0x14, 0x18, 0x3c, 0x200, 0x204, 0x208, 0x570, 0x574, 0x578, 0x57c,
++	0xc, 0x10, 0 };                       /* 0-2 DMA, 3-10 DPP, 11-12 window */
++static const int16_t smb_sc_coef[9][4] = {      /* Catmull-Rom, phases 0/16 .. 8/16, taps -1 0 +1 +2 */
++	{ 0, 512, 0, 0 }, { -14, 507, 20, -1 }, { -24, 494, 46, -4 }, { -32, 472, 79, -7 }, { -36, 444, 116, -12 },
++	{ -38, 410, 157, -17 }, { -38, 372, 200, -22 }, { -35, 331, 244, -28 }, { -32, 288, 288, -32 },
++};
++
++static volatile uint32_t *
++smb_sc_at(unsigned i)
++{
++	return i < 3 ? &smb_idma[smb_sc_reg[i] / 4] : i < 11 ? &smb_dpp[smb_sc_reg[i] / 4] : &smb_win[smb_sc_reg[i] / 4];
++}
++
++/* lock held: whether the panel copy should write the 1125x2436 layout (asked once, after the flips are set up) */
++static bool
++smb_scale_want(void)
++{
++	if (smb_scale < 0 && smb_flip >= 0) {
++		int v = 0;
++		smb_scale = 0;
++		PE_parse_boot_argn("sweetdpuscale", &v, sizeof(v));
++		if (v != 0 && smb_flip == 1) {
++			smb_dpp = (volatile uint32_t *)ml_io_map((vm_offset_t)(0x19cd0000ULL + 0x1000ULL * smb_flip_ch), 0x1000);
++			smb_win = (volatile uint32_t *)ml_io_map((vm_offset_t)(0x19f10000ULL + 0x1000ULL * smb_flip_win), 0x1000);
++			if (smb_dpp != NULL && smb_win != NULL) {
++				for (unsigned i = 0; i < 13; i++) {
++					smb_sc_saved[i] = *smb_sc_at(i);
++				}
++				for (unsigned c = 0; c < 2; c++) {
++					for (unsigned n = 0; n < 9; n++) {
++						for (unsigned t = 0; t < 8; t++) {
++							int16_t v8 = t >= 2 && t <= 5 ? smb_sc_coef[n][t - 2] : 0;
++							smb_dpp[(0x2a0 + n * 4 + t * 0x24 + c * 0x1b0) / 4] = (uint32_t)v8 & 0x7ff;
++						}
++						for (unsigned t = 0; t < 4; t++) {
++							smb_dpp[(0x210 + n * 4 + t * 0x24 + c * 0x1b0) / 4] = (uint32_t)smb_sc_coef[n][t] & 0x7ff;
++						}
++					}
++				}
++				__asm__ volatile ("dsb sy" ::: "memory");
++				smb_scale = 2;
++				sm_log("dpu scale: wanted; S-Boot's DMA %x %x %x, DPP %x %x %x %x, window %x %x; filters written",
++				    smb_sc_saved[0], smb_sc_saved[1], smb_sc_saved[2], smb_sc_saved[3], smb_sc_saved[4], smb_sc_saved[5],
++				    smb_sc_saved[6], smb_sc_saved[11], smb_sc_saved[12]);
++			} else {
++				sm_log("dpu scale: cannot map the DPP or the window: off");
++			}
++		}
++	}
++	return smb_scale >= 1;
++}
++
++/* lock held, flips on: the new sizes, latched with the next base by the same shadow update */
++static void
++smb_scale_switch(void)
++{
++	uint32_t hr = (uint32_t)(((uint64_t)SMB_SC_IW << 20) / SMB_SC_DW);
++	uint32_t vr = (uint32_t)(((uint64_t)SMB_SC_LH << 20) / SMB_SC_DH);
++	smb_idma[0x10 / 4] = ((uint32_t)SMB_SC_LH << 16) | (SMB_SC_BPR / 4);
++	smb_idma[0x14 / 4] = 0;
++	smb_idma[0x18 / 4] = ((uint32_t)SMB_SC_LH << 16) | SMB_SC_IW;
++	smb_dpp[0x3c / 4] = ((uint32_t)SMB_SC_LH << 16) | SMB_SC_IW;
++	smb_dpp[0x200 / 4] = ((uint32_t)SMB_SC_DH << 16) | SMB_SC_DW;
++	smb_dpp[0x204 / 4] = hr;
++	smb_dpp[0x208 / 4] = vr;
++	smb_dpp[0x570 / 4] = 0;
++	smb_dpp[0x574 / 4] = 0;
++	smb_dpp[0x578 / 4] = 0;
++	smb_dpp[0x57c / 4] = 0;
++	smb_win[0xc / 4] = ((uint32_t)SMB_SC_DY << 16);
++	smb_win[0x10 / 4] = ((uint32_t)(SMB_SC_DY + SMB_SC_DH - 1) << 16) | (SMB_SC_DW - 1);
++	smb_scale = 1;
++	sweet_dpu_scaled = 1;
++	sm_log("dpu scale: on, %ux%u (rows of %u bytes) -> %ux%u at y %u, ratios %x %x", SMB_SC_IW, SMB_SC_LH, SMB_SC_BPR,
++	    SMB_SC_DW, SMB_SC_DH, SMB_SC_DY, hr, vr);
++}
++
++/* lock held: back to what S-Boot left (the flips stopped) */
++static void
++smb_scale_restore(void)
++{
++	for (unsigned i = 0; i < 13; i++) {
++		*smb_sc_at(i) = smb_sc_saved[i];
++	}
++	smb_scale = 0;
++	sweet_dpu_scaled = 0;
++	sm_log("dpu scale: off, S-Boot's sizes back");
++}
++
+ /* lock held: wait (up to 20 ms) until the DPU reads the front buffer, so the back one may be written */
+ static bool
+ smb_flip_settled(uint64_t fbpa)
+@@ -756,6 +874,9 @@ smb_flip_settled(uint64_t fbpa)
+ 	}
+ 	smb_flip_late++;
+ 	if (++smb_flip_misses >= 3) {
++		if (smb_scale >= 1) {
++			smb_scale_restore();
++		}
+ 		smb_idma[SMB_IDMA_BASE] = (uint32_t)fbpa;
+ 		smb_decon[SMB_DECON_SHD_UP_REQ] = smb_decon[SMB_DECON_SHD_UP_REQ] | (1U << 31) | (1U << smb_flip_win);
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+@@ -773,6 +894,9 @@ smb_flip_show(uint64_t fbpa)
+ {
+ 	uint32_t back = smb_front ^ 1;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
++	if (smb_scale == 2) {
++		smb_scale_switch();
++	}
+ 	smb_idma[SMB_IDMA_BASE] = (uint32_t)(back ? smb_flip_pa : fbpa);
+ 	smb_decon[SMB_DECON_SHD_UP_REQ] = smb_decon[SMB_DECON_SHD_UP_REQ] | (1U << 31) | (1U << smb_flip_win);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -2151,8 +2275,29 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 	sm_wait_note("panel copy", wait0, hold0);
+ 	int ret = -1;
+ 	uint64_t bt0 = 0, bt1 = 0;
+-	uint64_t sva = 0, last = srcoff + (uint64_t)(h - 1) * srcbpr + (uint64_t)w * 4;
+-	if (!smb_init(fbpa, fbsize) || dstoff + (uint64_t)(h - 1) * fbbpr + (uint64_t)w * 4 > fbsize ||
++	uint64_t sva = 0, last = 0;
++	if (!smb_init(fbpa, fbsize)) {
++		goto out;
++	}
++	if (smb_flip == 1 && fbbpr >= SMB_SC_LW * 4 && fbsize / fbbpr >= SMB_SC_LH && smb_scale_want()) {
++		/* 0204: from the letterboxed panel to the 1125x2436 picture the DPU scales; clipped to it */
++		int64_t ox = ((int64_t)fbbpr / 4 - SMB_SC_LW) / 2, oy = ((int64_t)(fbsize / fbbpr) - SMB_SC_LH) / 2;
++		int64_t dx = (int64_t)((dstoff % fbbpr) / 4), dy = (int64_t)(dstoff / fbbpr);
++		int64_t x0 = dx > ox ? dx : ox, y0 = dy > oy ? dy : oy;
++		int64_t x1 = dx + w < ox + SMB_SC_LW ? dx + w : ox + SMB_SC_LW, y1 = dy + h < oy + SMB_SC_LH ? dy + h : oy + SMB_SC_LH;
++		if (x1 <= x0 || y1 <= y0) {
++			ret = 0;                /* all of it in the black borders */
++			goto out;
++		}
++		srcoff += (uint64_t)(y0 - dy) * srcbpr + (uint64_t)(x0 - dx) * 4;
++		w = (uint32_t)(x1 - x0);
++		h = (uint32_t)(y1 - y0);
++		dstoff = (uint64_t)(y0 - oy) * SMB_SC_BPR + (uint64_t)(x0 - ox) * 4;
++		fbbpr = SMB_SC_BPR;
++		fbsize = (uint64_t)SMB_SC_BPR * SMB_SC_LH;
++	}
++	last = srcoff + (uint64_t)(h - 1) * srcbpr + (uint64_t)w * 4;
++	if (dstoff + (uint64_t)(h - 1) * fbbpr + (uint64_t)w * 4 > fbsize ||
+ 	    last > srcmd->getLength() || (sva = smb_src_va(srcmd)) == 0) {
+ 		goto out;
+ 	}
+@@ -2231,6 +2376,11 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 			smb_te_unmask();
+ 		} else if (r == 0) {
+ 			smb_flip_show(fbpa);
++			if (smb_scale == 1 && smb_sc_checks < 8 && (++smb_sc_checks <= 4 || smb_sc_checks == 8)) {
++				sm_log("dpu scale check %u: DPP cfg errors %x irq %x op %x, DMA irq %x, live %x, window end %x",
++				    smb_sc_checks, smb_dpp[0x1c / 4], smb_dpp[0x18 / 4], smb_dpp[0x30 / 4], smb_idma[0x4 / 4],
++				    smb_idma[SMB_IDMA_BASE_LIVE], smb_win[0x10 / 4]);
++			}
+ 		}
+ 		if (r == 0) {
+ 			ret = 0;

@@ -1,0 +1,21 @@
+
+# S21 (p3s): libredwoodair, the AIR (Metal shader) frontend's compute/draw library, on the
+# Mali-G78. Appended to src/gallium/drivers/panfrost/meson.build by build-ios-mesa.sh when
+# S21_AIR=1. Adapted from Jesvi-iOS / HakiOS tools/mesa/air-panfrost.patch (MIT, see
+# LICENSE.jesvi-ios and NOTICE.md here): no softpipe (this build has only panfrost) and no
+# redwood-drm (our libdrm stand-in is libs21drm, linked through c_link_args).
+s21_air_includes = [inc_include, inc_src, inc_gallium, inc_gallium_aux,
+                    inc_gallium_winsys, include_directories('../../drivers')]
+s21_air_deps = [dep_m, idep_air, idep_mesautil, idep_xmlconfig, driver_panfrost]
+
+libredwoodair = shared_library(
+  'redwoodair',
+  files('../../../compiler/air/air_metal.c'),
+  include_directories : s21_air_includes,
+  dependencies : s21_air_deps,
+  c_args : ['-DS21_AIR', '-ferror-limit=0'],
+  link_with : [libgallium, libws_null],
+  link_args : ['-Wl,-install_name,@rpath/libredwoodair.dylib'],
+  build_by_default : false,
+  install : false,
+)

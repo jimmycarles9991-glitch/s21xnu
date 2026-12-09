@@ -1,0 +1,119 @@
+S21 Ultra (p3s): the black-band probe looks inside the clock's text box and measures the rectangle. 0186 required all
+of logical x 40-300 on rows 50/66/82 to be black and never fired in log 29, although the user saw the band twice; the
+user describes it as a black rectangle over the clock only (top left), left until the app is closed or the home
+screen comes back. Now 96 points inside the text's box (x 120-210, y 55-85, every 6 px; drawn digits cross them)
+all RGB 0, with the row under the status bar not all black, start an episode, and the line gives the rectangle's
+extent along y 70 and x 165: "fb band: black box over the status-bar clock at present N, S.mmm s: x a-b, y c-d
+(logical px); under it ..". Host-tested on synthetic light and dark status bars (no false start) and a black box.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 73f7184..847ea88 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -57,6 +57,24 @@ static int sweet_fb_band = -1;
+ static bool sweet_fb_band_on;
+ static uint64_t sweet_fb_band_start, sweet_fb_band_count, sweet_fb_band_win;
+ static uint32_t sweet_fb_band_in_win;
++/* 0189: the panel buffer's pixel at logical (lx, ly), for the unscaled panel; false if off the panel */
++static bool
++sweet_fb_px(uint64_t pix, uint32_t rb, uint32_t w, uint32_t h, int32_t offx, int32_t offy, int32_t lx, int32_t ly,
++    uint32_t *out)
++{
++	int32_t x = lx - offx, y = ly - offy;
++	if (x < 0 || y < 0 || x >= (int32_t)w || y >= (int32_t)h) {
++		return false;
++	}
++	*out = *(const volatile uint32_t *)(pix + (uint64_t)y * rb + (uint64_t)x * 4);
++	return true;
++}
++static bool
++sweet_fb_black(uint64_t pix, uint32_t rb, uint32_t w, uint32_t h, int32_t offx, int32_t offy, int32_t lx, int32_t ly)
++{
++	uint32_t px = 0;
++	return sweet_fb_px(pix, rb, w, h, offx, offy, lx, ly, &px) && (px & 0x00FFFFFFu) == 0;
++}
+ static bool
+ sweet_fb_band_budget(void)
+ {
+@@ -1002,32 +1020,29 @@ AppleCLCD::present(const uint8_t *rec)
+ 		sweet_fb_band = v != 0 ? 1 : 0;
+ 	}
+ 	if (sweet_fb_band == 1 && !fScaled && fPixels != 0 && (gpu_layers + cpu_layers) != 0) {
+-		uint32_t left = 0, right = 0, below = 0, n = 0, nb = 0, last_below = 0;
+-		static const int32_t rows[3] = { 50, 66, 82 };
+-		for (int32_t lx = 40; lx <= 300; lx += 20) {
+-			for (int r = 0; r < 4; r++) {
+-				int32_t ly = r < 3 ? rows[r] : 230;
+-				for (int side = 0; side < (r < 3 ? 2 : 1); side++) {
+-					int32_t x = (side ? lx + 800 : lx) - fOffX, y = ly - fOffY;
+-					if (x < 0 || y < 0 || x >= (int32_t)fWidth || y >= (int32_t)fHeight) {
+-						continue;
+-					}
+-					uint32_t px = *(const volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes + (uint64_t)x * 4);
+-					bool black = (px & 0x00FFFFFFu) == 0;
+-					if (r == 3) {
+-						nb++;
+-						below += black;
+-						last_below = px;
+-					} else if (side) {
+-						right += black;
+-					} else {
+-						n++;
+-						left += black;
+-					}
++		/*
++		 * 0189: the band is a black rectangle over the clock's text only, left until the app is closed (the user, log
++		 * 29, where 0186's wider strip never matched). Look inside the text's box (logical x 120-210, y 55-85, every 6
++		 * px: 96 points that the digits' strokes cross when they are drawn); a box all RGB 0 while the row under the
++		 * status bar is not starts an episode, and the line gives the black rectangle's extent along y 70 and x 165.
++		 */
++		uint32_t n = 0, black_n = 0, below = 0, nb = 0, last_below = 0, px = 0;
++		for (int32_t ly = 55; ly <= 85; ly += 6) {
++			for (int32_t lx = 120; lx <= 210; lx += 6) {
++				if (sweet_fb_px(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, lx, ly, &px)) {
++					n++;
++					black_n += (px & 0x00FFFFFFu) == 0;
+ 				}
+ 			}
+ 		}
+-		bool band = n != 0 && left == n && nb != 0 && below < nb;
++		for (int32_t lx = 40; lx <= 300; lx += 20) {
++			if (sweet_fb_px(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, lx, 230, &px)) {
++				nb++;
++				below += (px & 0x00FFFFFFu) == 0;
++				last_below = px;
++			}
++		}
++		bool band = n >= 80 && black_n == n && nb != 0 && below < nb;
+ 		if (band) {
+ 			sweet_fb_band_count++;
+ 		}
+@@ -1039,11 +1054,24 @@ AppleCLCD::present(const uint8_t *rec)
+ 				sweet_fb_band_start = sweet_fb_presents;
+ 			}
+ 			if (sweet_fb_band_budget()) {
+-				char line[192];
++				char line[208];
+ 				if (band) {
+-					snprintf(line, sizeof(line), "fb band: status-bar clock side black at present %llu, %llu.%03llu s: "
+-					    "left %u/%u black, right %u/%u, under it %u/%u (%08x); layers gpu %u cpu %u mask %x",
+-					    sweet_fb_presents, up / 1000000000ULL, (up / 1000000ULL) % 1000ULL, left, n, right, n, below, nb,
++					int32_t x0 = 165, x1 = 165, y0 = 70, y1 = 70;
++					while (x0 > 0 && sweet_fb_black(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, x0 - 2, 70)) {
++						x0 -= 2;
++					}
++					while (x1 < 1123 && sweet_fb_black(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, x1 + 2, 70)) {
++						x1 += 2;
++					}
++					while (y0 > 0 && sweet_fb_black(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 165, y0 - 2)) {
++						y0 -= 2;
++					}
++					while (y1 < 400 && sweet_fb_black(fPixels, fRowBytes, fWidth, fHeight, fOffX, fOffY, 165, y1 + 2)) {
++						y1 += 2;
++					}
++					snprintf(line, sizeof(line), "fb band: black box over the status-bar clock at present %llu, %llu.%03llu s: "
++					    "x %d-%d, y %d-%d (logical px); under it %u/%u black (%08x); layers gpu %u cpu %u mask %x",
++					    sweet_fb_presents, up / 1000000000ULL, (up / 1000000ULL) % 1000ULL, x0, x1, y0, y1, below, nb,
+ 					    last_below, gpu_layers, cpu_layers, mask);
+ 				} else {
+ 					snprintf(line, sizeof(line), "fb band: gone at present %llu, %llu.%03llu s, after %llu presents "

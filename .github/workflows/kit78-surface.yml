@@ -1,0 +1,88 @@
+name: kit78-surface-grid
+
+# Mesa 26.2.4 Panfrost for iOS 16.7.16 on the Mali-G78, from tools/linux-mesa-ios
+# (copied from the S21+ port, see tools/linux-mesa-ios/IMPORTED.md). Produces the
+# userland dylibs and the s21-gpu-test probe as an artifact; it installs nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      air:
+        description: "Also build libredwoodair (Jesvi-iOS's AIR frontend, Metal shaders), never fatal"
+        required: false
+        default: "0"
+  push:
+    branches: [codex/ci-kit78]
+    paths:
+      - tools/linux-mesa-ios/**
+      - metal/redwood/**
+      - .github/workflows/kit78-surface.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build tools
+        run: |
+          set -euo pipefail
+          brew install llvm meson ninja spirv-llvm-translator spirv-tools bison
+          python3 -m pip install --break-system-packages --user mako packaging pyyaml
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+
+      - name: Mesa 26.2.4 Panfrost, libs21drm, libs21eagl
+        env:
+          AIR_INPUT: '1'
+        run: |
+          set -euo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/out/mesa-ios" \
+          WORK_DIR="$RUNNER_TEMP/s21-ios-mesa" \
+          S21_AIR="$AIR_INPUT" \
+            bash tools/linux-mesa-ios/build-ios-mesa.sh
+
+      - name: Verify Aegir heap and AIR build
+        run: |
+          set -euo pipefail
+          M="$RUNNER_TEMP/s21-ios-mesa/mesa"
+          grep -F 'S21HEAP75' "$M/src/gallium/drivers/panfrost/pan_device.c"
+          strings out/mesa-ios/libredwoodair.dylib | grep -F 'S21HEAP75'
+          test -s out/mesa-ios/libredwoodair.dylib
+          nm -gU out/mesa-ios/libredwoodair.dylib | grep -F '_rwa_texture_create_linear'
+          codesign --verify --strict out/mesa-ios/libredwoodair.dylib
+          strings out/mesa-ios/libs21ci.dylib | grep S21DIAG71
+
+      - name: Build RedwoodMetal for iOS
+        run: |
+          set -euo pipefail
+          mkdir -p out/mesa-ios/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc"
+          ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o out/mesa-ios/RedwoodMetal.bundle/RedwoodMetal metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
+          cp metal/redwood/Info.plist out/mesa-ios/RedwoodMetal.bundle/Info.plist
+          codesign -f -s - out/mesa-ios/RedwoodMetal.bundle/RedwoodMetal
+          codesign --verify --strict out/mesa-ios/RedwoodMetal.bundle/RedwoodMetal
+          file out/mesa-ios/RedwoodMetal.bundle/RedwoodMetal
+          strings out/mesa-ios/RedwoodMetal.bundle/RedwoodMetal | grep S21LINEAR76
+          strings out/mesa-ios/RedwoodMetal.bundle/RedwoodMetal | grep S21GRID78
+          strings out/mesa-ios/libs21eagl.dylib | grep S21GRID78
+          codesign --verify --strict out/mesa-ios/libs21eagl.dylib
+
+      - name: Check the artifacts (Mach-O arm64) and list their hashes
+        run: |
+          set -euo pipefail
+          cd out/mesa-ios
+          for f in *; do
+            file "$f"
+          done
+          file ./*.dylib s21-gpu-test | grep -v "Mach-O 64-bit .* arm64" && { echo "::error::not all arm64 Mach-O"; exit 1; } || true
+          find . -type f ! -name SHA256SUMS | sed "s|^./||" | sort | xargs shasum -a 256 | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit78-surface-grid
+          path: out/mesa-ios/
+          if-no-files-found: error

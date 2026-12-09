@@ -1,0 +1,66 @@
+S21 Ultra (p3s): one-time MobileGestalt cache invalidation on boot for sRGB gamut.
+With artwork-display-gamut="sRGB" in adt.bin, iOS still served cached P3 /
+HasExtendedColorDisplay=true from com.apple.MobileGestalt.plist, causing WebKit
+(Safari) to allocate 10-bit b3a8 tiles that rendered blank. Truncating the
+cache once before launchd forces MobileGestalt to re-read adt.bin (sRGB) so
+WebKit draws into BGRA surfaces.
+
+diff --git a/bsd/dev/s21_drop.c b/bsd/dev/s21_drop.c
+index 7322d6f..beedf15 100644
+--- a/bsd/dev/s21_drop.c
++++ b/bsd/dev/s21_drop.c
+@@ -242,6 +242,46 @@ bundle_mkdir(const char *path, size_t len, vfs_context_t ctx)
+ 	return e;
+ }
+ 
++/* 0230: clear stale MobileGestalt cache once so iOS re-reads sRGB gamut from ADT. */
++static void
++s21_clear_mg_cache_once(vfs_context_t ctx)
++{
++	static const char sentinel[] = "/private/var/mobile/.s21_srgb_mg_v1";
++	static const char *const caches[] = {
++		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
++		"/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist",
++	};
++	vnode_t svp = NULLVP;
++
++	if (vnode_lookup(sentinel, 0, &svp, ctx) == 0) {
++		vnode_put(svp);
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(caches) / sizeof(caches[0]); i++) {
++		vnode_t vp = NULLVP;
++		int e = vnode_open(caches[i], FREAD | FWRITE, 0, 0, &vp, ctx);
++		if (e == 0) {
++			int se = vnode_setsize(vp, 0, 0, ctx);
++			int fe = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++			vnode_close(vp, FREAD | FWRITE, ctx);
++			dlog("drop: sRGB MobileGestalt cache cleared: %s (sz=%d fsync=%d, 0230)",
++			    caches[i], se, fe);
++		} else {
++			dlog("drop: sRGB MobileGestalt cache skip %s (err %d)", caches[i], e);
++		}
++	}
++	svp = NULLVP;
++	if (vnode_open(sentinel, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &svp, ctx) == 0) {
++		char tag[] = "sRGB\n";
++		(void)vn_rdwr(UIO_WRITE, svp, (caddr_t)tag,
++		    (int)(sizeof(tag) - 1), 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++		    vfs_context_ucred(ctx), NULL, vfs_context_proc(ctx));
++		(void)VNOP_FSYNC(svp, MNT_WAIT, ctx);
++		vnode_close(svp, FWRITE, ctx);
++		dlog("drop: sRGB MobileGestalt sentinel written (0230)");
++	}
++}
++
+ void
+ s21_drop_install(void)
+ {
+@@ -322,6 +362,7 @@ s21_drop_install(void)
+ 	}
+ 	dlog("drop: done: %u written, %u already there, %u failed", wrote, same, bad);
+ out:
++	s21_clear_mg_cache_once(ctx);
+ 	if (buf) {
+ 		kfree_data(buf, DROP_CHUNK);
+ 	}

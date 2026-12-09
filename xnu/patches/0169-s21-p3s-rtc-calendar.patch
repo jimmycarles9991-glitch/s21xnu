@@ -1,0 +1,140 @@
+diff --git a/bsd/dev/sweet_s21keys.c b/bsd/dev/sweet_s21keys.c
+index 30a9bd9..3b78e7d 100644
+--- a/bsd/dev/sweet_s21keys.c
++++ b/bsd/dev/sweet_s21keys.c
+@@ -15,6 +15,16 @@
+  *   follows acpm_ipc.c __acpm_ipc_send_data / check_response.
+  *
+  * Boot-args: sweets21keys=0 off, sweets21pwr=0 no power key (no ACPM traffic).
++ *
++ * 0169, the clock: the S2MPS23's RTC (Samsung exynos2100 kernel drivers/rtc/rtc-s2mps23.c,
++ * include/linux/mfd/samsung/rtc-s2mp.h without CONFIG_RTC_DRV_S2MP, drivers/mfd/s2mps23_core.c) is ACPM MFD
++ * type 2 (I2C_ADDR_RTC) on the same speedy channel 0. s2m_rtc_read_time(): RTC_UPDATE (0x02) = the kept bits
++ * | RUDR (bit 0), 1 ms, then SEC 0x05, MIN 0x06, HOUR 0x07, WEEK 0x08, DAY 0x09, MON 0x0A, YEAR 0x0B (binary,
++ * 24-hour mode: MODEL24 = RTC_CTRL bit 1; year = 2000 + YEAR & 0x7f). Android keeps it in UTC. Read once at
++ * start, before launchd, into the calendar (clock_set_calendar_microtime(), as settimeofday() does): iOS
++ * otherwise starts every boot in 1970, and with that every TLS certificate is "not yet valid".
++ * Boot-arg sweetrtc=0 leaves the calendar alone. Read only: nothing is written back to the RTC except the
++ * RUDR request that loads its read buffer.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -99,9 +109,9 @@ kq_init(void)
+ 	return -1;
+ }
+ 
+-/* one ACPM MFD read; 0 = ok */
++/* one ACPM MFD command (cmd[1] = FUNC_READ 0, or FUNC_WRITE 1 | value << 8); 0 = ok */
+ static int
+-kq_read(uint32_t type, uint32_t reg, uint8_t *val)
++kq_cmd(uint32_t type, uint32_t reg, uint32_t cmd1, uint8_t *val)
+ {
+ 	if (++kq_seq >= 64) {
+ 		kq_seq = 1;
+@@ -121,7 +131,7 @@ kq_read(uint32_t type, uint32_t reg, uint8_t *val)
+ 	uint32_t base = kq.txb + kq.sz * front;
+ 	SR(base) = cmd0;
+ 	for (uint32_t w = 1; w < kq.sz / 4; w++) {
+-		SR(base + w * 4) = 0;    /* cmd[1] = FUNC_READ */
++		SR(base + w * 4) = w == 1 ? cmd1 : 0;    /* cmd[1]: the function */
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	SR(kq.txf) = next;
+@@ -160,6 +170,78 @@ kq_read(uint32_t type, uint32_t reg, uint8_t *val)
+ 	return -4;   /* no reply */
+ }
+ 
++static int
++kq_read(uint32_t type, uint32_t reg, uint8_t *val)
++{
++	return kq_cmd(type, reg, 0, val);
++}
++
++static int
++kq_write(uint32_t type, uint32_t reg, uint8_t value)
++{
++	uint8_t ignored;
++
++	return kq_cmd(type, reg, 1U | ((uint32_t)value << 8), &ignored);
++}
++
++/* 0169: days since 1970-01-01 of a civil date (H. Hinnant's days_from_civil) */
++static int64_t
++sk_days(int y, unsigned m, unsigned d)
++{
++	y -= m <= 2;
++	int64_t era = (y >= 0 ? y : y - 399) / 400;
++	unsigned yoe = (unsigned)(y - era * 400);
++	unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
++	unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++	return era * 146097 + (int64_t)doe - 719468;
++}
++
++/* 0169: the S2MPS23 RTC into the calendar; 0 = set */
++static int
++sk_rtc(void)
++{
++	static const uint8_t regs[7] = { 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B };
++	uint8_t upd = 0, ctrl = 0, t[7] = { 0 };
++	int r;
++
++	if ((r = kq_read(2, 0x02, &upd)) != 0) {
++		sk_log("rtc: RTC_UPDATE read err %d", r);
++		return -1;
++	}
++	/* rtc-s2mps23 s2m_rtc_init_reg(): the kept bits are UPDATE less WUDR (1), FREEZE (2), RUDR (0), AUDR (4) */
++	if ((r = kq_write(2, 0x02, (uint8_t)((upd & ~0x17U) | 0x01U))) != 0) {
++		sk_log("rtc: RUDR write err %d", r);
++		return -1;
++	}
++	delay(1000);
++	if ((r = kq_read(2, 0x00, &ctrl)) != 0) {
++		sk_log("rtc: RTC_CTRL read err %d", r);
++		return -1;
++	}
++	for (int i = 0; i < 7; i++) {
++		if ((r = kq_read(2, regs[i], &t[i])) != 0) {
++			sk_log("rtc: register %02x read err %d", regs[i], r);
++			return -1;
++		}
++	}
++	unsigned sec = t[0] & 0x7FU, min = t[1] & 0x7FU, hour = t[2] & 0x1FU, day = t[4] & 0x1FU;
++	unsigned mon = t[5] & 0x0FU, year = 2000U + (t[6] & 0x7FU);
++
++	if (!(ctrl & 0x02U)) {   /* 12-hour mode (HOUR_PM bit 6); the Samsung driver sets 24-hour at its init */
++		hour = (hour % 12U) + ((t[2] & 0x40U) ? 12U : 0U);
++	}
++	sk_log("rtc: update %02x ctrl %02x: %04u-%02u-%02u %02u:%02u:%02u (raw %02x %02x %02x %02x %02x %02x %02x)",
++	    upd, ctrl, year, mon, day, hour, min, sec, t[0], t[1], t[2], t[3], t[4], t[5], t[6]);
++	if (sec > 59 || min > 59 || hour > 23 || day < 1 || day > 31 || mon < 1 || mon > 12 || year < 2024) {
++		sk_log("rtc: not a plausible time, the calendar stays");
++		return -1;
++	}
++	int64_t secs = sk_days((int)year, mon, day) * 86400 + hour * 3600 + min * 60 + sec;
++	clock_set_calendar_microtime((clock_sec_t)secs, 0);
++	sk_log("rtc: calendar set to %lld (UTC)", (long long)secs);
++	return 0;
++}
++
+ static void
+ sk_wait(unsigned ms)
+ {
+@@ -282,6 +364,18 @@ sweet_s21keys_start(void)
+ 	}
+ 	sk_log("keys: gpa0 con %08x dat %02x vol %d | acpm ch%u len %u sz %u pwr %d status1 %02x (r %d)",
+ 	    con, dat & 0xFFU, sk_use_vol, SK_CH, kq.len, kq.sz, kq_ok, st, r);
++	{
++		int use_rtc = 1;
++
++		PE_parse_boot_argn("sweetrtc", &use_rtc, sizeof(use_rtc));
++		if (!use_rtc) {
++			sk_log("rtc: off (sweetrtc=0)");
++		} else if (!kq_ok) {
++			sk_log("rtc: no ACPM channel, the calendar stays");
++		} else {
++			(void)sk_rtc();
++		}
++	}
+ 	if (!sk_use_vol && !kq_ok) {
+ 		return -1;
+ 	}

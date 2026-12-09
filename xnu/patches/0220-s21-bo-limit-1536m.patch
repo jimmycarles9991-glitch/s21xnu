@@ -1,0 +1,17 @@
+S21 Ultra (p3s): raise GPU BO total cap SM_MAX_TOTAL from 1024 MiB to 1536 MiB.
+Kit 77 (0216) expanded the Mali page-table pool from 2 MiB (512 pages) to 4 MiB
+(1024 pages, ~2 GiB of 2 MiB L3 leaf tables), while normal wallpaper/gallery use
+in Kit 93 already peaked at 1016 MiB of 1024 MiB. 1536 MiB leaves ~2.5 GiB of
+the 4 GiB XNU RAM map for XNU and iOS while giving ample GPU BO headroom.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -46,6 +46,6 @@
+ #define SM_MAX_BO        1024             /* V21: 512 (256 filled with live BOs); 0196: 1024, the kernel has 4 GiB */
+ #define SM_MAX_BO_BYTES  (15ULL << 20)     /* BOs >= 16 MiB stalled the system (2026-11 notes) */
+-#define SM_MAX_TOTAL     (1024ULL << 20)   /* V21: 768 MiB (512 was reached by BOs plus imports); 0196: 1 GiB with 4 GiB of RAM, the 2 MiB page-table pool (~1 GiB of 2 MiB leaves) is the next limit */
++#define SM_MAX_TOTAL     (1536ULL << 20)   /* 0220: 1.5 GiB with 4 GiB XNU map and 4 MiB (1024-page) Mali PT pool from 0216 */
+ 
+ enum {
+ 	kSMGetInfo = 0,

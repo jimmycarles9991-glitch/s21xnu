@@ -1,0 +1,37 @@
+S21 Ultra (p3s): boot-arg sweetdpuh=N chooses the scaled height with sweetdpuscale=2. 0206's =2 stretches
+iOS's 1125x2436 to the whole 1440x3200 (2.6 % taller than square pixels); =1 keeps square pixels at 1440x3118
+with 41 rows of black above and below. After kit 58 the user asked for something in between ("a little black
+above and below"). N between 3118 and 3200 (even; anything else gives 3200) is centred: (3200 - N) / 2 rows of
+black above and below. The touch driver already follows sweet_dpu_dh/dy (0207). Without sweetdpuh, =2 is as
+before.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 378a61c..47dd86e 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -758,6 +758,8 @@ smb_flip_prime(uint64_t fbpa, uint64_t fbsize)
+ /*
+  * 0206: sweetdpuscale=2 fills the panel's height too: 1440x3200, 2.6 % taller than square pixels (iOS's 0.462 against
+  * the panel's 0.45), no black bands; =1 stays 1440x3118 at y 41. sweet_dpu_dh/dy say which to the touch driver.
++ * 0209: with =2, boot-arg sweetdpuh=N (3118..3200, even) picks the height in between, centred: e.g. 3160 leaves
++ * 20 rows of black above and below and stretches 1.3 % instead of 2.6 %.
+  */
+ extern "C" {
+ int sweet_dpu_scaled;                           /* read by sweet_touch.c */
+@@ -790,8 +792,14 @@ smb_scale_want(void)
+ 		smb_scale = 0;
+ 		PE_parse_boot_argn("sweetdpuscale", &v, sizeof(v));
+ 		if (v == 2) {
+-			sweet_dpu_dh = 3200;    /* 0206: the whole height, slightly stretched */
+-			sweet_dpu_dy = 0;
++			int h = 3200;           /* 0206: the whole height, slightly stretched */
++			PE_parse_boot_argn("sweetdpuh", &h, sizeof(h));
++			if (h < 3118 || h > 3200) {
++				h = 3200;       /* 0209: only between square pixels and the whole panel */
++			}
++			h &= ~1;
++			sweet_dpu_dh = h;       /* 0209: sweetdpuh=N, N rows in the middle, (3200 - N) / 2 black above and below */
++			sweet_dpu_dy = (3200 - h) / 2;
+ 		}
+ 		if (v != 0 && smb_flip == 1) {
+ 			smb_dpp = (volatile uint32_t *)ml_io_map((vm_offset_t)(0x19cd0000ULL + 0x1000ULL * smb_flip_ch), 0x1000);

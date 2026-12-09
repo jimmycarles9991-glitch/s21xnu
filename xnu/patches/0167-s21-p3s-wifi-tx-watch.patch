@@ -1,0 +1,63 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 8e2f879..6950a9a 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -331,6 +331,7 @@ static struct ring rings[RINGS];
+ static uint8_t *ioctl_in;
+ static uint64_t ioctl_in_phys;
+ static uint8_t *ext_trap;               /* 0166 */
++static uint64_t last_tx_at;             /* 0167: mach_absolute_time() of the last frame put on the flow ring */
+ static uint64_t ext_trap_phys;
+ static uint8_t *ctl_buf[CTL_BUFS], *rx_buf[RX_BUFS];
+ static uint64_t ctl_phys[CTL_BUFS], rx_phys[RX_BUFS];
+@@ -3218,10 +3219,42 @@ sta_join(const struct redwood_sta_join *what)
+ 		lck_mtx_unlock(&ring_lock);
+ 		result = ETIMEDOUT;
+ 		clock_interval_to_deadline(10000, NSEC_PER_MSEC, &deadline);
++		/*
++		 * 0167: when the firmware traps, against the transmit. Kits 28-30 only saw the trap at the first
++		 * ioctl after this wait (the counters), so whether message 2 or that ioctl set it off was unknown.
++		 * Watched here: the flow ring's read index (the firmware took the frame), the transmit completion
++		 * ring's write index (it answered for it) and the shared area's TRAP flag, each with the time since
++		 * the last transmit.
++		 */
++		uint32_t fr_seen = idx_read(flow.r_idx_addr), txc_seen = idx_read(rings[RING_TX_COMPLETE].w_idx_addr);
++
++		blog("tx watch: start: flow ring w %u device r %u, tx complete w %u", flow.w_ptr, fr_seen, txc_seen);
+ 		while (mach_absolute_time() < deadline) {
++			uint32_t fr, txc;
++			uint64_t ns = 0;
++
+ 			if (bcm_poll() == 0) {
+ 				delay(2000);
+ 			}
++			fr = idx_read(flow.r_idx_addr);
++			txc = idx_read(rings[RING_TX_COMPLETE].w_idx_addr);
++			if (last_tx_at != 0) {
++				absolutetime_to_nanoseconds(mach_absolute_time() - last_tx_at, &ns);
++			}
++			if (fr != fr_seen || txc != txc_seen) {
++				blog("tx watch: +%llu ms after the last transmit: flow ring device r %u, tx complete w %u",
++				    ns / 1000000ULL, fr, txc);
++				fr_seen = fr;
++				txc_seen = txc;
++			}
++			if (!fw_trapped && (tcm_r32(shared_addr) & SH_TRAP)) {
++				blog("tx watch: +%llu ms after the last transmit: the firmware TRAPPED (flow ring device r %u, "
++				    "tx complete w %u)", ns / 1000000ULL, fr, txc);
++				fw_trapped = true;
++				console_dump("(a trap in the handshake)");
++				trap_decode();
++				break;
++			}
+ 			if (wpa_done) {
+ 				result = 0;
+ 				break;
+@@ -3368,6 +3401,7 @@ tx_raw(const uint8_t *frame, size_t length, unsigned *slot_out)
+ 		}
+ 		ring_commit(&flow);
+ 		lck_mtx_unlock(&ring_lock);
++		last_tx_at = mach_absolute_time();
+ 		blog("tx: item w %u: %s", flow.w_ptr, hex);
+ 	}
+ 	*slot_out = slot;

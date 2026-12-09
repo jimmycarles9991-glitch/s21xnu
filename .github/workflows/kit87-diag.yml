@@ -1,0 +1,53 @@
+name: kit87-diag-redwoodmetal
+on:
+  push:
+    branches: [codex/ci-kit87]
+    paths:
+      - metal/redwood/**
+      - metal/s21metalon.c
+      - .github/workflows/kit87-diag.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and verify RedwoodMetal and libs21metalon (Kit 87/88 diag)
+        run: |
+          set -euo pipefail
+          mkdir -p out/RedwoodMetal.bundle "$RUNNER_TEMP/rwm-inc"
+          ln -sfn "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/IOKit.framework/Headers" "$RUNNER_TEMP/rwm-inc/IOKit"
+          raw="$RUNNER_TEMP/RedwoodMetal"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -fno-objc-arc -DS21 -I metal/redwood -I "$RUNNER_TEMP/rwm-inc" -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -Wl,-undefined,dynamic_lookup -o "$raw" metal/redwood/redwoodmetal.m metal/redwood/redwooddrawable.m
+          codesign -f -s - "$raw"
+          codesign --verify --strict "$raw"
+          test "$(xcrun lipo "$raw" -archs)" = arm64
+          file "$raw"
+          for m in S21NODRAW87 S21AEG87 S21SHR86 S21DRAW86 S21SURF72 S21COPY74 S21LINEAR76 S21GRID78 S21COVER82; do
+            strings "$raw" | grep -F "$m"
+          done
+          cp "$raw" out/RedwoodMetal.bundle/RedwoodMetal
+          cp metal/redwood/Info.plist out/RedwoodMetal.bundle/Info.plist
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror -dynamiclib -I "$RUNNER_TEMP/rwm-inc" metal/s21metalon.c -install_name /usr/bin/libs21metalon.dylib -framework CoreFoundation -framework IOKit -lobjc -Wl,-undefined,error -o out/libs21metalon.dylib
+          codesign -f -s - out/libs21metalon.dylib
+          codesign --verify --strict out/libs21metalon.dylib
+          test "$(xcrun lipo out/libs21metalon.dylib -archs)" = arm64
+          for m in S21SDR68 S21AEG88; do
+            strings out/libs21metalon.dylib | grep -F "$m"
+          done
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror -dynamiclib -I "$RUNNER_TEMP/rwm-inc" tools/linux-mesa-ios/ciguard/ci_guard.c -install_name /usr/bin/libs21ci.dylib -framework CoreFoundation -framework IOKit -lobjc -Wl,-undefined,error -o out/libs21ci.dylib
+          codesign -f -s - out/libs21ci.dylib
+          codesign --verify --strict out/libs21ci.dylib
+          test "$(xcrun lipo out/libs21ci.dylib -archs)" = arm64
+          strings out/libs21ci.dylib | grep -F 'S21FPS120'
+          (cd out && shasum -a 256 libs21ci.dylib libs21metalon.dylib RedwoodMetal.bundle/RedwoodMetal RedwoodMetal.bundle/Info.plist > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit87-redwoodmetal
+          path: out/
+          if-no-files-found: error

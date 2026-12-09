@@ -1,0 +1,87 @@
+S21 Ultra (p3s): 0201's priming of the second framebuffer panicked the kit 53 boot (photo, ~10 s):
+kmem_alloc(io_submap, 18432000, 0x100021) failed with 3 (KERN_NO_SPACE) at vm_kern.c:178. ml_io_map goes through
+io_map into io_submap, which is 8 MiB on arm and whose entries are permanent (KMA_PERMANENT | KMA_NOFAIL), so a
+1440x3200 buffer (18 MB) never fits, and a failure is a panic, not a NULL. The copy now maps 1 MiB of each buffer at a
+time with ml_io_map_unmappable (kernel_map, KMA_DATA, as video_console maps the boot framebuffer) and unmaps the piece
+after copying it. The DPU/GPU part of 0201 is unchanged and still untested on the phone.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index 0e4172d..5979965 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -29,6 +29,9 @@
+ #include <kern/thread_call.h>
+ #include <kern/clock.h>
+ #include <stdarg.h>
++__BEGIN_DECLS
++#include <vm/memory_types.h>
++__END_DECLS
+ 
+ extern "C" {
+ void sweet_mali_boot(void);
+@@ -593,24 +596,54 @@ smb_flip_on(void)
+ 	return smb_flip == 1;
+ }
+ 
+-/* lock held: the second buffer gets the first's pixels (its borders stay right), through uncached kernel mappings */
++/*
++ * lock held: the second buffer gets the first's pixels (its borders stay right), through uncached kernel mappings.
++ * 0202: 1 MiB at a time, in kernel_map, unmapped after each piece. ml_io_map goes to io_submap, only 8 MiB on arm, and
++ * cannot be undone: the two 18 MB maps of 0201 panicked the kit 53 boot in kmem_alloc (NOFAIL, KERN_NO_SPACE).
++ */
++#define SMB_PRIME_PIECE (1ULL << 20)
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++
+ static bool
+ smb_flip_prime(uint64_t fbpa, uint64_t fbsize)
+ {
+-	volatile uint64_t *a = (volatile uint64_t *)ml_io_map((vm_offset_t)fbpa, (vm_size_t)fbsize);
+-	volatile uint64_t *b = (volatile uint64_t *)ml_io_map((vm_offset_t)smb_flip_pa, (vm_size_t)fbsize);
+-	if (a == NULL || b == NULL) {
+-		sm_log("fb flip: cannot map the buffers (%p %p): off", (void *)(uintptr_t)a, (void *)(uintptr_t)b);
++	if ((fbpa | smb_flip_pa | fbsize) & PAGE_MASK) {
++		sm_log("fb flip: buffers not page aligned (%llx %llx %llx): off", fbpa, smb_flip_pa, fbsize);
+ 		return false;
+ 	}
+-	uint64_t t0 = mach_absolute_time(), ns = 0;
+-	for (uint64_t i = 0; i < fbsize / 8; i++) {
+-		b[i] = a[i];
++	uint64_t t0 = mach_absolute_time(), ns = 0, w0 = 0, wm = 0;
++	for (uint64_t off = 0; off < fbsize; off += SMB_PRIME_PIECE) {
++		vm_size_t n = (vm_size_t)(fbsize - off < SMB_PRIME_PIECE ? fbsize - off : SMB_PRIME_PIECE);
++		vm_offset_t va = ml_io_map_unmappable((vm_offset_t)(fbpa + off), n, VM_WIMG_IO);
++		vm_offset_t vb = ml_io_map_unmappable((vm_offset_t)(smb_flip_pa + off), n, VM_WIMG_IO);
++		if (va == 0 || vb == 0) {
++			if (va != 0) {
++				ml_io_unmap(va, n);
++			}
++			if (vb != 0) {
++				ml_io_unmap(vb, n);
++			}
++			sm_log("fb flip: cannot map a piece at %llu KB: off", off >> 10);
++			return false;
++		}
++		volatile uint64_t *a = (volatile uint64_t *)va, *b = (volatile uint64_t *)vb;
++		for (vm_size_t i = 0; i < n / 8; i++) {
++			b[i] = a[i];
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		if (off == 0) {
++			w0 = b[0];
++		}
++		if (off <= fbsize / 2 && fbsize / 2 < off + n) {
++			wm = b[(fbsize / 2 - off) / 8];
++		}
++		ml_io_unmap(va, n);
++		ml_io_unmap(vb, n);
+ 	}
+-	__asm__ volatile ("dsb sy" ::: "memory");
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	sm_log("fb flip: second buffer primed from the first, %llu KB in %llu ms; first words %llx %llx", fbsize >> 10,
+-	    ns / 1000000ULL, (unsigned long long)b[0], (unsigned long long)b[fbsize / 16]);
++	sm_log("fb flip: second buffer primed from the first, %llu KB in %llu ms, 1 MiB pieces; first words %llx %llx",
++	    fbsize >> 10, ns / 1000000ULL, (unsigned long long)w0, (unsigned long long)wm);
+ 	return true;
+ }
+ 

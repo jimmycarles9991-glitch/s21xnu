@@ -1,0 +1,274 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -466,6 +466,6 @@
+-#if defined(SWEET)
++#if defined(SWEET) && defined(SWEET_EARLY_VERBOSE)
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+ 	MOV64	x0, (0xfa000000 + 2368 * 4320)
+ 	mov		w1, #-1
+ 	mov		x2, #32
+ 	mov		x4, #4320
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -124,6 +124,13 @@
+ void
+ sweet_early_mark(unsigned int stage, const char *label)
+ {
++#if !defined(SWEET_EARLY_VERBOSE)
++	/* Routine progress bars are not panic diagnostics. Avoid touching the
++	 * inherited framebuffer geometry until the real display driver starts. */
++	(void)stage;
++	(void)label;
++	return;
++#else
+ 	if (early_disabled || stage > 20) {
+ 		return;
+ 	}
+@@ -142,6 +149,7 @@
+ 	sweet_early_string(": ");
+ 	sweet_early_string(label);
+ 	sweet_early_putc('\n');
++#endif
+ }
+ 
+ void
+diff --git a/bsd/dev/sweet_max77705.c b/bsd/dev/sweet_max77705.c
+--- a/bsd/dev/sweet_max77705.c
++++ b/bsd/dev/sweet_max77705.c
+@@ -144,7 +144,16 @@
+ static vm_offset_t mx_bank;
+ static struct sweet_batt_info mx_info;
+ static volatile UInt32 mx_busy;
+-static int mx_write_ok = 1, mx_started;
++static int mx_write_ok = 1, mx_started, mx_invert_current;
++static unsigned mx_fast_ticks;
++#define MX_FULL_POLL_TICKS 10U
++static int
++mx_current_ma(uint16_t value)
++{
++	int raw = (value & 0x8000) ? (int)value - 65536 : (int)value;
++	int ma = raw * 15625 * 2 / 100000;
++	return mx_invert_current ? -ma : ma;
++}
+ static uint32_t mx_cc_ma = 1500, mx_ilim_ma = 1200, mx_errs, mx_polls;   /* ilim 1200 mA by default (runs 177-197) */
+ /* 0211: the empty-battery guard (see mx_poll): unplugged at or below mx_low_pct %, or under 3300 mV, two polls in a
+  * row -> the logged reset into the recovery. Boot-arg sweetbatt_low=<pct> (0 = off). */
+@@ -447,17 +456,16 @@
+ 	unsigned s = ((unsigned)(soc >> 8) * 100U + (unsigned)(soc & 0xFF) * 100U / 256U) / 10U;
+ 	unsigned mv = (unsigned)(((uint64_t)(vc & 0xFFF) * 78125ULL) / 1000000ULL) +
+ 	    ((unsigned)((((uint64_t)((vc & 0xF000) >> 4)) * 78125ULL) / 1000000ULL) << 4);
+-	int raw = (cur & 0x8000) ? (int)cur - 65536 : (int)cur;
+ 	mx_info.soc_x10 = s > 1000 ? 1000 : s;
+ 	mx_info.mv = mv;
+-	mx_info.ma = -(raw * 15625 * 2 / 100000);   /* the register counts charge as negative here (run184: -1.2 A while SOC rose 31 -> 35 %) */
++	mx_info.ma = mx_current_ma(cur); /* log69: raw negative while unplugged and capacity falls */
+ 	mx_info.valid = mv >= 2800 && mv <= 4600;
+ 	{
+ 		/* 0211: the charge registers. Samsung's max77705_fuelgauge.c turns a count into mAh by
+ 		 * ret * fg_resistor / 2, fg_resistor 2 = the 5 mOhm sense 0123 already assumes for the current
+ 		 * (mA = raw * 0.3125), so the count is mAh. Addresses from Samsung's
+ 		 * include/linux/mfd/max77705-private.h (Exy2100-LOS/android_kernel_samsung_p3s, GPL-2.0:
+-		 * reference only, nothing copied). AvgCurrent counts charge as negative like Current (run184). */
++		 * reference only, nothing copied). Use the same polarity for current and average. */
+ 		uint16_t rp = 0, fr = 0, fn = 0, dr = 0, cc = 0, av = 0;
+ 		mx_info.cap_mah = mx_info.full_mah = mx_info.design_mah = mx_info.cycles = 0;
+ 		mx_info.avg_ma = 0;
+@@ -479,8 +487,7 @@
+ 			mx_info.cycles_valid = 1;
+ 		}
+ 		if (!mx_r16(MX_ADDR_FG, 0x0B, &av)) {
+-			int araw = (av & 0x8000) ? (int)av - 65536 : (int)av;
+-			mx_info.avg_ma = -(araw * 15625 * 2 / 100000);
++			mx_info.avg_ma = mx_current_ma(av);
+ 		}
+ 		if (first && mx_info.full_mah) {
+ 			mx_log("chg: gauge rep %u full %u design %u mAh, cycles %u, avg %d mA", mx_info.cap_mah,
+@@ -617,15 +624,42 @@
+ 	}
+ }
+ 
++/* Read only the input/status registers between full polls. Never run the
++ * thermal, charge-write or low-battery guards at the faster cadence. */
++static void
++mx_fast_input(void)
++{
++	uint8_t ok, d1;
++	if (mx_r8(MX_ADDR_CHG, 0xB2, &ok) || mx_r8(MX_ADDR_CHG, 0xB4, &d1)) {
++		return; /* unknown; preserve the last successful state */
++	}
++	int chgin = (ok & 0x40) != 0;
++	int st = d1 & 0x0F;
++	int charging = chgin && st <= 2;
++	int full = chgin && (st == 3 || st == 4);
++	if (chgin != mx_info.chgin || charging != mx_info.charging || full != mx_info.full) {
++		mx_log("chg: fast input chgin %d charging %d full %d dtls01 %02x", chgin, charging, full, d1);
++	}
++	mx_info.chgin = chgin;
++	mx_info.dtls01 = d1;
++	mx_info.charging = charging;
++	mx_info.full = full;
++}
++
+ static void
+ mx_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+ 	if (OSCompareAndSwap(0, 1, &mx_busy)) {
+-		mx_poll();
++		if (++mx_fast_ticks >= MX_FULL_POLL_TICKS) {
++			mx_fast_ticks = 0;
++			mx_poll();
++		} else {
++			mx_fast_input();
++		}
+ 		mx_busy = 0;
+ 	}
+ 	uint64_t dl;
+-	clock_interval_to_deadline(10, NSEC_PER_SEC, &dl);
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &dl);
+ 	thread_call_enter_delayed(mx_tc, dl);
+ }
+ 
+@@ -637,6 +671,7 @@
+ 	}
+ 	mx_started = 1;
+ 	PE_parse_boot_argn("sweetchg", &mx_write_ok, sizeof(mx_write_ok));
++	PE_parse_boot_argn("sweetfginvert", &mx_invert_current, sizeof(mx_invert_current));
+ 	PE_parse_boot_argn("sweetfgstale", &mx_fgstale, sizeof(mx_fgstale));
+ 	PE_parse_boot_argn("sweetbattadc", &mx_battadc, sizeof(mx_battadc));
+ 	if (mx_battadc != 0) {
+@@ -670,11 +705,12 @@
+ 	mx_us(20);
+ 	mx_recover();
+ 	mx_poll();
++	mx_log("chg: 0212 status 1s, full 10s, invert current %d", mx_invert_current);
+ 	mx_log("chg: started (writes %s, cc floor %u mA, ilim floor %u mA, low reset at %u%%)", mx_write_ok ? "on" : "off",
+ 	    mx_cc_ma, mx_ilim_ma, mx_low_pct);
+ 	mx_tc = thread_call_allocate(mx_tick, NULL);
+ 	uint64_t dl;
+-	clock_interval_to_deadline(10, NSEC_PER_SEC, &dl);
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &dl);
+ 	thread_call_enter_delayed(mx_tc, dl);
+ 	return mx_info.valid ? 0 : -1;
+ }
+diff --git a/iokit/Kernel/arm/S21Battery.cpp b/iokit/Kernel/arm/S21Battery.cpp
+--- a/iokit/Kernel/arm/S21Battery.cpp
++++ b/iokit/Kernel/arm/S21Battery.cpp
+@@ -52,7 +52,7 @@
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	int fLastPct, fLastChg;
+-	unsigned fLastCycles;
++	int fLastExt;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void poll(void);
+@@ -150,18 +150,15 @@
+ 	setIsCharging(chg);
+ 	/* 0211: the real warn/critical levels (sweetbatt_warn / sweetbatt_crit; 0 = off, the old never-warn behaviour).
+ 	 * The kernel's low guard (0211) resets into the recovery at sweetbatt_low % before the gauge runs out. */
+-	const bool draining = b.valid && !chg && !full && ma < 0;
++	const bool draining = b.valid && !chg && !full && (!ext || ma < 0);
+ 	setAtWarnLevel(draining && s21_warn > 0u && pct <= s21_warn);
+ 	setAtCriticalLevel(draining && s21_crit > 0u && pct <= s21_crit);
+ 	setVoltage(mv);
+ 	setAmperage(ma);
+ 	setTimeRemaining(s21_time_remaining(b, full, chg, ext, curcap, maxcap));
+-	/* Keep the register diagnostic distinct from an unreadable value, and
+-	 * retain the last cycle count across transient failures. Samsung exposes
+-	 * the raw register; physical-cycle scaling remains to be verified. */
++	/* Log69: 943 -> 945 in minutes, not two full physical cycles.
++	 * Keep raw diagnostic; do not present it as the physical cycle count. */
+ 	if (b.valid && b.cycles_valid) {
+-		fLastCycles = b.cycles;
+-		setCycleCount(fLastCycles);
+ 		putNumber("S21BatteryCycleRaw", b.cycles);
+ 	}
+ 	putBool("S21BatteryCycleValid", b.valid && b.cycles_valid);
+@@ -183,8 +180,8 @@
+ 	OSDictionary *legacy = OSDictionary::withCapacity(7);
+ 	if (legacy) {
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+-		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey, kIOBatteryFlagsKey};
+-		UInt32 values[] = {curcap, maxcap, mv, (UInt32)ma, (UInt32)fLastCycles,
++		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryFlagsKey};
++		UInt32 values[] = {curcap, maxcap, mv, (UInt32)ma,
+ 		    (UInt32)(kIOBatteryInstalled | (ext ? kIOBatteryChargerConnect : 0) | (chg ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+ 			OSNumber *number = OSNumber::withNumber(values[i], 32);
+@@ -197,15 +194,16 @@
+ 		legacy->release();
+ 	}
+ 	updateStatus();
+-	if ((int)pct != fLastPct || (int)chg != fLastChg) {
++	if ((int)pct != fLastPct || (int)chg != fLastChg || (int)ext != fLastExt) {
+ 		char ln[160];
+ 		snprintf(ln, sizeof(ln), "chg: ios battery %u%% %u mV %d mA ext %d charging %d full %d, cap %u/%u mAh warn %u crit %u%s",
+ 		    pct, mv, ma, ext, chg, full, curcap, maxcap, s21_warn, s21_crit, b.valid ? "" : " (no gauge: fallback)");
+-		if (fLastPct < 0 || (fLastPct / 10) != (int)(pct / 10) || (int)chg != fLastChg) {
++		if (fLastPct < 0 || (fLastPct / 10) != (int)(pct / 10) || (int)chg != fLastChg || (int)ext != fLastExt) {
+ 			sweet_mali_log_str(ln);
+ 		}
+ 		fLastPct = (int)pct;
+ 		fLastChg = (int)chg;
++		fLastExt = (int)ext;
+ 	}
+ }
+ 
+@@ -215,7 +213,7 @@
+ 	S21Battery *self = OSDynamicCast(S21Battery, owner);
+ 	if (self) {
+ 		self->poll();
+-		sender->setTimeoutMS(20000);
++		sender->setTimeoutMS(1000);
+ 	}
+ }
+ 
+@@ -227,12 +225,12 @@
+ 	}
+ 	fLastPct = -1;
+ 	fLastChg = -1;
+-	fLastCycles = 0;
++	fLastExt = -1;
+ 	poll();   /* complete source before registerService wakes powerd */
+ 	fLoop = IOWorkLoop::workLoop();
+ 	fTimer = IOTimerEventSource::timerEventSource(this, &S21Battery::timerFired);
+ 	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+-		fTimer->setTimeoutMS(20000);
++		fTimer->setTimeoutMS(1000);
+ 	} else {
+ 		sweet_mali_log_str("chg: battery timer unavailable");
+ 	}
+diff --git a/bsd/dev/s21_eagl.c b/bsd/dev/s21_eagl.c
+--- a/bsd/dev/s21_eagl.c
++++ b/bsd/dev/s21_eagl.c
+@@ -64,6 +64,7 @@
+ 	"/GradientPosterExtension.appex/",
+ 	"/PhotosPosterProvider.appex/",
+ 	"/EmojiPosterExtension.appex/",
++	"/AegirPoster.appex/", /* mode 2 only */
+ };
+ 
+ static int
+@@ -77,13 +78,19 @@
+ 		return 0;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(s21metal_targets) / sizeof(s21metal_targets[0]); i++) {
++		if (i == 3 && s21metal_mode != 2) {
++			continue;
++		}
+ 		if (strnstr(path, s21metal_targets[i], MAXPATHLEN) != NULL) {
+-			if (s21metal_have < 0) {
++			if (s21metal_have != 1) {
+ 				vnode_t vp = NULLVP;
+ 				s21metal_have = vnode_lookup(S21METAL_SHIM, 0, &vp, vfs_context_kernel()) == 0;
+ 				if (s21metal_have) {
+ 					vnode_put(vp);
+ 				}
++			}
++			if (!s21metal_have && s21metal_count++ < S21CI_SAID) {
++				sweet_mali_log_str("S21METAL-kernel: target matched but shim unavailable");
+ 			}
+ 			return s21metal_have;
+ 		}

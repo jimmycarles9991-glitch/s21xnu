@@ -1,0 +1,162 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index b8d3778..8e2f879 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -139,6 +139,8 @@ void redwood_bcm4375_run(const struct redwood_bcm_bus *bus);
+ #define SH_HOST_CAP             84              /* 0003-bcm4375-host-cap.patch */
+ #define SH_ASSERT               0x200           /* 0164: PCIE_SHARED_ASSERT is 0x200 in bcmpcie.h (0x10 was wrong) */
+ #define SH_TRAP_ADDR            4               /* 0164: pciedev_shared_t.trap_addr, the firmware's trap_t */
++#define SH_HOST_TRAP_ADDR       88              /* 0166: host_trap_addr: where the firmware DMAs its extended trap data */
++#define EXT_TRAP_LEN            4096            /* BCMPCIE_EXT_TRAP_DATA_MAXLEN */
+ #define SH_TRAP                 0x400           /* PCIE_SHARED_TRAP */
+ #define CFG_SBMBX               0x98            /* BRCMF_PCIE_REG_SBMBX */
+ #define D2H_DEV_DS_ENTER_REQ    0x2
+@@ -328,6 +330,8 @@ static uint64_t idxbuf_phys;
+ static struct ring rings[RINGS];
+ static uint8_t *ioctl_in;
+ static uint64_t ioctl_in_phys;
++static uint8_t *ext_trap;               /* 0166 */
++static uint64_t ext_trap_phys;
+ static uint8_t *ctl_buf[CTL_BUFS], *rx_buf[RX_BUFS];
+ static uint64_t ctl_phys[CTL_BUFS], rx_phys[RX_BUFS];
+ static uint16_t ioctl_trans;
+@@ -368,6 +372,7 @@ static unsigned rxq_n;
+ /* what the events said of a join */
+ static volatile uint32_t ev_ssid_status, ev_psk_status, ev_down_reason;
+ static volatile bool ev_ssid, ev_link_up, ev_link_down, ev_psk;
++static uint8_t ev_link_addr[6];        /* 0166: the address the link-up event names (the access point) */
+ static volatile int lost_pending;       /* the network joined is gone: the errno, for poll() to pass on */
+ 
+ static bool link_attached;
+@@ -1342,6 +1347,7 @@ event(const uint8_t *frame, uint32_t len)
+ 		break;
+ 	case E_LINK:
+ 		if (flags & E_FLAG_LINK) {
++			memcpy(ev_link_addr, frame + 48, 6);    /* 0166: brcmf_event_msg_be.addr */
+ 			ev_link_up = true;
+ 		} else {
+ 			ev_down_reason = reason;
+@@ -1565,6 +1571,12 @@ eapol_handle(void)
+ 		if (!wpa_on || length <= 14) {
+ 			continue;
+ 		}
++		if (memcmp(wpa.peer, frame + 6, 6) != 0) {
++			/* 0166: the authenticator address in the PTK is the access point's, the source of its EAPOL frames */
++			blog("wpa: the key message comes from %02x:%02x:%02x:%02x:%02x:%02x, not the address the join kept: using it",
++			    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
++			memcpy(wpa.peer, frame + 6, 6);
++		}
+ 		what = lx_wpa_message(&wpa, frame + 14, length - 14, reply + 14, &reply_length, &why);
+ 		blog("wpa: a key message of %u bytes: %s%s%s", length - 14, what == LX_WPA_ANSWER ? "message 1, answered" :
+ 		    what == LX_WPA_KEYS ? "message 3, answered: the keys" : what == LX_WPA_GROUP ? "a new group key" :
+@@ -1707,6 +1719,26 @@ trap_decode(void)
+ 		n += (size_t)snprintf(line + n, sizeof(line) - n, "%x ", w[i]);
+ 	}
+ 	blog("trap: trap_t at %#x: type %u epc %#x | %s", at, w[0], w[1], line);
++	if (ext_trap != NULL) {
++		/* 0166: the extended trap data the firmware DMAs to host_trap_addr (a length word, then TLVs) */
++		uint32_t used = 0;
++
++		for (uint32_t i = 0; i < EXT_TRAP_LEN; i++) {
++			if (ext_trap[i] != 0) {
++				used = i + 1;
++			}
++		}
++		blog("trap: extended trap data: %u bytes used", used);
++		for (uint32_t o = 0; o < used && o < 512; o += 64) {
++			char hex[140];
++			size_t m = 0;
++
++			for (uint32_t k = o; k < o + 64 && k < used; k++) {
++				m += (size_t)snprintf(hex + m, sizeof(hex) - m, "%02x", ext_trap[k]);
++			}
++			blog("trap: ext +%03x %s", o, hex);
++		}
++	}
+ 	sp = w[4 + 13];
+ 	for (unsigned i = 0; i < 16 + 48; i++) {
+ 		uint32_t v = i < 16 ? w[4 + i] : (in_ram(sp + 4 * (i - 16), 4) ? tcm_r32(sp + 4 * (i - 16)) : 0);
+@@ -2244,6 +2276,17 @@ shared(void)
+ 			tcm_w32(shared_addr + SH_HOST_SCB_ADDR + 4, (uint32_t)(scb_phys >> 32));
+ 			hscb = HOSTCAP_HSCB;
+ 		}
++		/* 0166: HOSTCAP_EXTENDED_TRAP_DATA (0x20000) is asked for below, and bcmdhd always gives the firmware
++		 * host_trap_addr (dhd_prot_init: fw_trap_buf, 4096 bytes) for it; without one a trap DMAs to 0 */
++		if (ext_trap == NULL) {
++			ext_trap = pool_alloc(EXT_TRAP_LEN, &ext_trap_phys);
++		}
++		if (ext_trap != NULL) {
++			bzero(ext_trap, EXT_TRAP_LEN);
++			tcm_w32(shared_addr + SH_HOST_TRAP_ADDR, (uint32_t)ext_trap_phys);
++			tcm_w32(shared_addr + SH_HOST_TRAP_ADDR + 4, (uint32_t)(ext_trap_phys >> 32));
++		}
++		blog("shared area: host trap buffer %s (%u bytes)", ext_trap != NULL ? "given" : "NOT given", EXT_TRAP_LEN);
+ 		blog("shared area: flags2 %#x, host scb: asked %u bytes, %s", flags2, scb_size,
+ 		    hscb ? "given" : ((flags2 & SH2_HSCB) ? "NOT given" : "not used"));
+ 		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x20000 | 0x800000 |
+@@ -3036,6 +3079,7 @@ sta_join(const struct redwood_sta_join *what)
+ 	}
+ 	lck_mtx_lock(&ring_lock);
+ 	ev_ssid = ev_link_up = ev_link_down = ev_psk = false;
++	bzero(ev_link_addr, sizeof(ev_link_addr));
+ 	ev_ssid_status = ev_psk_status = ev_down_reason = 0;
+ 	lck_mtx_unlock(&ring_lock);
+ 
+@@ -3102,10 +3146,34 @@ sta_join(const struct redwood_sta_join *what)
+ 		goto fail;
+ 	}
+ 	{
+-		uint8_t bssid[6];
++		/*
++		 * 0166: the flow ring's destination and the handshake's authenticator address. A join to "any
++		 * access point" leaves join_bss.bssid zero; if WLC_GET_BSSID did not answer either, the flow ring
++		 * was made towards 00:00:00:00:00:00 -- a firmware with no station for that address (kits 28-29:
++		 * a write to address 0 after message 2). Taken from WLC_GET_BSSID, else from the link-up event.
++		 */
++		static const uint8_t zero[6];
++		uint8_t bssid[6] = { 0 };
++		int e = ioctl(WLC_GET_BSSID, bssid, sizeof(bssid), sizeof(bssid));
++		const char *from = "WLC_GET_BSSID";
+ 
+-		if (ioctl(WLC_GET_BSSID, bssid, sizeof(bssid), sizeof(bssid)) == 0) {
++		if (e != 0 || memcmp(bssid, zero, 6) == 0) {
++			memcpy(bssid, ev_link_addr, 6);
++			from = "the link-up event";
++		}
++		if (memcmp(bssid, zero, 6) != 0) {
+ 			memcpy(join_bss.bssid, bssid, 6);
++		} else if (memcmp(join_bss.bssid, zero, 6) != 0) {
++			from = "the join request";
++		} else {
++			from = "nowhere";
++		}
++		blog("join: the access point %02x:%02x:%02x:%02x:%02x:%02x (WLC_GET_BSSID %d; from %s)", join_bss.bssid[0],
++		    join_bss.bssid[1], join_bss.bssid[2], join_bss.bssid[3], join_bss.bssid[4], join_bss.bssid[5], e, from);
++		if (memcmp(join_bss.bssid, zero, 6) == 0) {
++			blog("join: no access point address: no flow ring towards 00:00:00:00:00:00");
++			result = EIO;
++			goto fail;
+ 		}
+ 	}
+ 	if (!flow_create(join_bss.bssid)) {
+@@ -3290,8 +3358,18 @@ tx_raw(const uint8_t *frame, size_t length, unsigned *slot_out)
+ 	put_addr(item + 32, tx_phys[slot] + 14);
+ 	data_len = (uint16_t)(length - 14);
+ 	memcpy(item + 42, &data_len, 2);
+-	ring_commit(&flow);
+-	lck_mtx_unlock(&ring_lock);
++	{
++		/* 0166: the work item as the firmware reads it (48 bytes) */
++		char hex[100];
++		size_t m = 0;
++
++		for (unsigned k = 0; k < FLOW_ITEM_LEN; k++) {
++			m += (size_t)snprintf(hex + m, sizeof(hex) - m, "%02x", item[k]);
++		}
++		ring_commit(&flow);
++		lck_mtx_unlock(&ring_lock);
++		blog("tx: item w %u: %s", flow.w_ptr, hex);
++	}
+ 	*slot_out = slot;
+ 	return true;
+ }

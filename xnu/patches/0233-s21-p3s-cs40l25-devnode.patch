@@ -1,0 +1,210 @@
+S21 Ultra (p3s): arm CS40L25A haptics for runtime pulses (s21_cs40_pulse)
+and register /dev/redwood-haptic character device (mode 0666) with rate
+limiting, amplitude mapping, and fault checks. Supports sweethaptic=3
+(silent arm without boot buzz) and sweethaptic=2 (boot verify + arm).
+
+diff --git a/bsd/dev/s21_drop.c b/bsd/dev/s21_drop.c
+index beedf15..f6c18b1 100644
+--- a/bsd/dev/s21_drop.c
++++ b/bsd/dev/s21_drop.c
+@@ -27,6 +27,8 @@
+ #include <sys/kauth.h>
+ #include <sys/proc.h>
+ #include <sys/uio.h>
++#include <sys/conf.h>
++#include <miscfs/devfs/devfs.h>
+ #include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
+@@ -282,6 +284,89 @@ s21_clear_mg_cache_once(vfs_context_t ctx)
+ 	}
+ }
+ 
++/* 0233: /dev/redwood-haptic character device bridged to CS40L25A (s21_cs40_pulse). */
++extern int s21_cs40_pulse(uint32_t dur_ms, uint32_t level_pct);
++
++static int
++s21_haptic_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++s21_haptic_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++s21_haptic_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint8_t buf[256];
++	user_ssize_t avail = uio_resid(uio);
++	if (avail <= 0) {
++		return 0;
++	}
++	int take = (avail > (user_ssize_t)sizeof(buf)) ? (int)sizeof(buf) : (int)avail;
++	int err = uiomove((caddr_t)buf, take, uio);
++	if (err != 0) {
++		return err;
++	}
++	while (uio_resid(uio) > 0) {
++		uint8_t skip[256];
++		user_ssize_t rem = uio_resid(uio);
++		int n = (rem > (user_ssize_t)sizeof(skip)) ? (int)sizeof(skip) : (int)rem;
++		if (uiomove((caddr_t)skip, n, uio) != 0) {
++			break;
++		}
++	}
++	uint32_t peak = 0;
++	if (take == 1) {
++		peak = buf[0] ? ((uint32_t)buf[0] * 100u) / 255u : 0u;
++	} else {
++		for (int i = 0; i + 1 < take; i += 2) {
++			int16_t s = (int16_t)((uint16_t)buf[i] | ((uint16_t)buf[i + 1] << 8));
++			uint32_t a = (s < 0) ? (uint32_t)(-s) : (uint32_t)s;
++			if (a > peak) peak = a;
++		}
++		peak = (peak * 100u) / 32768u;
++	}
++	if (peak >= 8u) {
++		(void)s21_cs40_pulse(15u, peak > 100u ? 100u : peak);
++	}
++	return 0;
++}
++
++static const struct cdevsw s21_haptic_cdevsw = {
++	.d_open       = s21_haptic_dev_open,
++	.d_close      = s21_haptic_dev_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = s21_haptic_dev_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++static void
++s21_haptic_dev_register(void)
++{
++	static int registered;
++	if (registered) return;
++	int maj = cdevsw_add(-1, &s21_haptic_cdevsw);
++	if (maj >= 0) {
++		devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-haptic");
++		registered = 1;
++		dlog("drop: registered /dev/redwood-haptic (major %d, 0233)", maj);
++	}
++}
++
+ void
+ s21_drop_install(void)
+ {
+@@ -363,6 +448,7 @@ s21_drop_install(void)
+ 	dlog("drop: done: %u written, %u already there, %u failed", wrote, same, bad);
+ out:
+ 	s21_clear_mg_cache_once(ctx);
++	s21_haptic_dev_register();
+ 	if (buf) {
+ 		kfree_data(buf, DROP_CHUNK);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 486c5cc..c1bb2d1 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -21,6 +21,8 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <sys/errno.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <libkern/c++/OSString.h>
+ #include <sys/proc.h>
+@@ -297,6 +299,12 @@ struct s21_bbi2c {
+ 	uint32_t scl;
+ 	uint32_t sda;
+ };
++static IOLock *s21_haptic_lock;
++static bool s21_haptic_ready;
++static struct s21_bbi2c s21_haptic_bus;
++static uint32_t s21_haptic_saved_con;
++static uint64_t s21_haptic_last_ns;
++static uint32_t s21_haptic_pulses;
+ 
+ static inline void
+ s21_bb_low(volatile uint32_t *con, volatile uint32_t *dat, uint32_t pin)
+@@ -523,15 +531,62 @@ s21_haptic_probe_run(thread_call_param_t, thread_call_param_t)
+ 	    hstate, amp, freq, lvl, dur);
+ 	sweet_mali_log_str(line);
+ 
+-	if (s21_haptic_mode >= 2 && devid == 0x0040A25AU && (amp & 1u) && !(amp & 0x1eu)) {
+-		bool ok = s21_cs40_wr32(&bus, 0x02800188U, 1u);
+-		snprintf(line, sizeof(line), "haptic: ROM test click trigger -> %s", ok ? "ok" : "fail");
+-		sweet_mali_log_str(line);
+-		IOSleep(200);
++	if (devid == 0x0040A25AU && (amp & 1u) && !(amp & 0x1eu)) {
++		s21_haptic_lock = IOLockAlloc();
++		s21_haptic_bus = bus;
++		s21_haptic_saved_con = saved_con;
++		s21_haptic_ready = (s21_haptic_lock != NULL);
++		sweet_mali_log_str("haptic: S21HAP107 CS40L25A armed for runtime pulses (/dev/redwood-haptic)");
++		if (s21_haptic_mode == 2) {
++			bool ok = s21_cs40_wr32(&bus, 0x02800188U, 1u);
++			snprintf(line, sizeof(line), "haptic: ROM test click trigger -> %s", ok ? "ok" : "fail");
++			sweet_mali_log_str(line);
++			IOSleep(200);
++		}
+ 	}
+ 	*gpp0_con = saved_con;
+ }
+ 
++extern "C" int
++s21_cs40_pulse(uint32_t dur_ms, uint32_t level_pct)
++{
++	if (!s21_haptic_ready || s21_haptic_lock == NULL) {
++		return ENODEV;
++	}
++	uint64_t now_ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++	IOLockLock(s21_haptic_lock);
++	if (now_ns < s21_haptic_last_ns + 30000000ULL) {
++		IOLockUnlock(s21_haptic_lock);
++		return 0;
++	}
++	s21_haptic_last_ns = now_ns;
++	uint32_t amp = 0;
++	bool ok = false;
++	s21_bb_rel(s21_haptic_bus.con, s21_haptic_bus.scl);
++	s21_bb_rel(s21_haptic_bus.con, s21_haptic_bus.sda);
++	IODelay(10);
++	if (s21_cs40_rd32(&s21_haptic_bus, 0x0280018CU, &amp) && (amp & 1u) && !(amp & 0x1eu)) {
++		if (dur_ms < 5u) dur_ms = 5u;
++		if (dur_ms > 120u) dur_ms = 120u;
++		if (level_pct < 20u) level_pct = 20u;
++		if (level_pct > 100u) level_pct = 100u;
++		uint32_t reg_lvl = (level_pct * 0x80u) / 100u;
++		(void)s21_cs40_wr32(&s21_haptic_bus, 0x02800180U, reg_lvl);
++		(void)s21_cs40_wr32(&s21_haptic_bus, 0x02800184U, dur_ms);
++		ok = s21_cs40_wr32(&s21_haptic_bus, 0x02800188U, 1u);
++		if (ok && ++s21_haptic_pulses <= 8) {
++			char line[96];
++			snprintf(line, sizeof(line), "haptic: S21HAP107 pulse #%u dur=%ums lvl=%u%%",
++			    s21_haptic_pulses, dur_ms, level_pct);
++			sweet_mali_log_str(line);
++		}
++	}
++	*s21_haptic_bus.con = s21_haptic_saved_con;
++	IOLockUnlock(s21_haptic_lock);
++	return ok ? 0 : EIO;
++}
++
+ 
+ /*
+  * 0232: Galaxy S21 Ultra (p3s, Exynos 2100) BCM4389 Bluetooth UART1 bring-up probe

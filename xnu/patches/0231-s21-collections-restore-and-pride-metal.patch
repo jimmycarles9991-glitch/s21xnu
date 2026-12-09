@@ -1,0 +1,35 @@
+S21 Ultra (p3s):
+1) Remove CollectionsPoster and ExtragalacticPoster from scoped Metal allowlist:
+   CollectionsPoster decodes HEIC via mediaserverd + CoreAnimation (fb scaler) and
+   rendered black when injected with libs21metalon.dylib (log 115).
+2) Enable scoped Metal for PridePosterExtension (paired with S21AIR107 AIR compiler
+   fixes for sincos/modf/frexp pointer math ops and nested undef aggregate inserts).
+
+diff --git a/bsd/dev/s21_eagl.c b/bsd/dev/s21_eagl.c
+index 20b2223..c766d7c 100644
+--- a/bsd/dev/s21_eagl.c
++++ b/bsd/dev/s21_eagl.c
+@@ -65,8 +65,7 @@ static const char *const s21metal_targets[] = {
+ 	"/PhotosPosterProvider.appex/",
+ 	"/EmojiPosterExtension.appex/",
+ 	"/AegirPoster.appex/", /* mode 2 only */
+-	"/CollectionsPoster.appex/", /* mode 2 only */
+-	"/ExtragalacticPoster.appex/", /* mode 2 only */
++	"/PridePosterExtension.appex/", /* mode 2 only (S21AIR107) */
+ };
+ 
+ static int
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3688,9 +3688,8 @@ sweet_metal_poster_client(IORegistryEntry *entry, char who[32])
+ 	return !strcmp(who, "AegirPoster") ||
+ 	       !strcmp(who, "GradientPosterEx") || !strcmp(who, "GradientPosterExtension") ||
+ 	       !strcmp(who, "PhotosPosterProv") || !strcmp(who, "PhotosPosterProvider") ||
+ 	       !strcmp(who, "EmojiPosterExten") || !strcmp(who, "EmojiPosterExtension") ||
+-	       !strcmp(who, "CollectionsPoste") || !strcmp(who, "CollectionsPoster") ||
+-	       !strcmp(who, "ExtragalacticPos") || !strcmp(who, "ExtragalacticPoster");
++	       !strcmp(who, "PridePosterExten") || !strcmp(who, "PridePosterExtension");
+ }
+ 
+ static const char *

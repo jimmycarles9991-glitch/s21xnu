@@ -1,0 +1,140 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 6950a9a..fbd260f 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -331,7 +331,8 @@ static struct ring rings[RINGS];
+ static uint8_t *ioctl_in;
+ static uint64_t ioctl_in_phys;
+ static uint8_t *ext_trap;               /* 0166 */
+-static uint64_t last_tx_at;             /* 0167: mach_absolute_time() of the last frame put on the flow ring */
++static uint64_t last_tx_at;
++static bool host_sfhllc;                /* 0168: the firmware's "host_sfhllc" capability */             /* 0167: mach_absolute_time() of the last frame put on the flow ring */
+ static uint64_t ext_trap_phys;
+ static uint8_t *ctl_buf[CTL_BUFS], *rx_buf[RX_BUFS];
+ static uint64_t ctl_phys[CTL_BUFS], rx_phys[RX_BUFS];
+@@ -2488,6 +2489,25 @@ setup(void)
+ 	log_text("ver", 256);
+ 	/* the firmware's features: "idsup" (its own WPA2 supplicant), "sae" (WPA3-Personal in the firmware), "mfp" */
+ 	log_text("cap", 1024);
++	{
++		/*
++		 * 0168: with "host_sfhllc" in its capabilities, bcmdhd (HOST_SFH_LLC, dhd_prot_init:
++		 * FW_SUPPORTED(dhd, host_sfhllc)) hands every frame over as 802.3 + LLC/SNAP and flags the work
++		 * item BCMPCIE_TXPOST_FLAGS_HOST_SFH_LLC. Kits 28-30: an Ethernet II frame made this firmware
++		 * halt in a headroom check of its transmit path (0x2da448: needed 92 bytes less the header
++		 * where the host-converted frame needs 22) right after message 2.
++		 */
++		char *cap = kalloc_data(1024, Z_WAITOK | Z_ZERO);
++
++		if (cap != NULL && iovar(false, "cap", cap, 1023) == 0) {
++			cap[1023] = '\0';
++			host_sfhllc = strnstr(cap, "host_sfhllc", 1023) != NULL;
++		}
++		if (cap != NULL) {
++			kfree_data(cap, 1024);
++		}
++		blog("host_sfhllc: %s", host_sfhllc ? "the firmware has it: frames go out as 802.3 + LLC/SNAP" : "not offered");
++	}
+ 	err = iovar(false, "cur_etheraddr", mac, sizeof(mac));
+ 	blog("cur_etheraddr: %d %02x:%02x:%02x:%02x:%02x:%02x", err, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+ 	clm_load();
+@@ -3359,15 +3379,54 @@ sta_channels(struct redwood_sta_channel *channels, unsigned most)
+ 	return n;
+ }
+ 
++/*
++ * 0168: the data part of a transmit work item. Without host_sfhllc as before (brcmfmac): the Ethernet header
++ * in the item, the payload after it. With it as dhd_prot_txdata() under HOST_SFH_LLC: the item keeps the
++ * Ethernet II header, the buffer becomes DA SA length | AA AA 03 OUI type | payload
++ * (dhd_ether_to_8023_hdr(), OUI 00:00:f8 for the two bridge-tunnel types) and the whole of it goes, flag 0x10.
++ */
++static void
++tx_fill(uint8_t *item, unsigned slot, size_t length, uint8_t flags)
++{
++	uint8_t *f = tx_buf[slot];
++	uint16_t data_len;
++
++	memcpy(item + 8, f, 14);
++	if (host_sfhllc) {
++		uint16_t type = (uint16_t)(f[12] << 8 | f[13]);
++		uint16_t plen = (uint16_t)(length - 14 + 8);
++
++		memmove(f + 22, f + 14, length - 14);
++		f[12] = (uint8_t)(plen >> 8);
++		f[13] = (uint8_t)plen;
++		f[14] = 0xaa;
++		f[15] = 0xaa;
++		f[16] = 0x03;
++		f[17] = 0x00;
++		f[18] = 0x00;
++		f[19] = (type == 0x80f3 || type == 0x8137) ? 0xf8 : 0x00;
++		f[20] = (uint8_t)(type >> 8);
++		f[21] = (uint8_t)type;
++		item[22] = flags | 0x10;        /* BCMPCIE_TXPOST_FLAGS_HOST_SFH_LLC */
++		put_addr(item + 32, tx_phys[slot]);
++		data_len = (uint16_t)(length + 8);
++	} else {
++		item[22] = flags;
++		put_addr(item + 32, tx_phys[slot] + 14);
++		data_len = (uint16_t)(length - 14);
++	}
++	item[23] = 1;
++	memcpy(item + 42, &data_len, 2);
++}
++
+ /* one frame out on the flow ring, from a buffer of ours (the handshake's replies) */
+ static bool
+ tx_raw(const uint8_t *frame, size_t length, unsigned *slot_out)
+ {
+ 	uint8_t *item;
+ 	unsigned slot;
+-	uint16_t data_len;
+ 
+-	if (!flow_up || length < 14 || length > TX_BUF_SIZE) {
++	if (!flow_up || length < 14 || length > TX_BUF_SIZE - 8) {
+ 		return false;
+ 	}
+ 	lck_mtx_lock(&ring_lock);
+@@ -3382,15 +3441,8 @@ tx_raw(const uint8_t *frame, size_t length, unsigned *slot_out)
+ 	memcpy(tx_buf[slot], frame, length);
+ 	tx_busy |= 1ULL << slot;
+ 	put_hdr(item, MSG_TX_POST, PKTID_TX(slot));
+-	memcpy(item + 8, tx_buf[slot], 14);
+-	/* 0164: priority 0, as the flow ring's: it was made with tid 0 (bcmdhd's AC map: best effort), and
+-	 * bcmdhd puts a packet only on the flow ring of its own priority; priority 7 on a tid 0 ring was
+-	 * followed by the firmware's trap (a write to address 0) right after the handshake's message 2 */
+-	item[22] = 0x01;                        /* 802.3, priority 0 */
+-	item[23] = 1;
+-	put_addr(item + 32, tx_phys[slot] + 14);
+-	data_len = (uint16_t)(length - 14);
+-	memcpy(item + 42, &data_len, 2);
++	/* 0164: priority 0, as the flow ring's (tid 0, bcmdhd's AC map: best effort) */
++	tx_fill(item, slot, length, 0x01);     /* 802.3, priority 0; 0168: host_sfhllc */
+ 	{
+ 		/* 0166: the work item as the firmware reads it (48 bytes) */
+ 		char hex[100];
+@@ -3457,9 +3509,8 @@ link_transmit(mbuf_t packet, size_t length)
+ {
+ 	uint8_t *item;
+ 	unsigned slot;
+-	uint16_t data_len;
+ 
+-	if (!flow_up || length < 14 || length > TX_BUF_SIZE) {
++	if (!flow_up || length < 14 || length > TX_BUF_SIZE - 8) {
+ 		tx_dropped++;
+ 		return false;
+ 	}
+@@ -3482,12 +3533,7 @@ link_transmit(mbuf_t packet, size_t length)
+ 	/* struct msgbuf_tx_msghdr: the Ethernet header 8, flags 22, seg_cnt 23, metadata 24, data 32, metadata_len 40,
+ 	 * data_len 42 */
+ 	put_hdr(item, MSG_TX_POST, PKTID_TX(slot));
+-	memcpy(item + 8, tx_buf[slot], 14);
+-	item[22] = 0x01;                        /* BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3, priority 0 */
+-	item[23] = 1;
+-	put_addr(item + 32, tx_phys[slot] + 14);
+-	data_len = (uint16_t)(length - 14);
+-	memcpy(item + 42, &data_len, 2);
++	tx_fill(item, slot, length, 0x01);     /* BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3, priority 0; 0168: host_sfhllc */
+ 	ring_commit(&flow);
+ 	tx_frames++;
+ 	lck_mtx_unlock(&ring_lock);

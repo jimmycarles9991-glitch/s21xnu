@@ -1,0 +1,58 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 0193dd1..1da338d 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -128,8 +128,14 @@ void redwood_bcm4375_run(const struct redwood_bcm_bus *bus);
+ #define SH_RING_INFO            48
+ #define SH_SCRATCH_LEN          52
+ #define SH_SCRATCH_ADDR         56
+-#define SH_RINGUPD_LEN          64
++#define SH_RINGUPD_LEN          64              /* shared version 5 only (brcmfmac's ring update buffer) */
+ #define SH_RINGUPD_ADDR         68
++#define SH_HOST_SCB_ADDR        64              /* 0162: version 6/7, pciedev_shared_t.host_scb_addr (bcmdhd) */
++#define SH_HOST_SCB_SIZE        72              /* 0162: host_scb_size, written by the firmware */
++#define SH_FLAGS2               80              /* 0162: flags2 */
++#define SH2_HSCB                0x800           /* PCIE_SHARED2_HSCB */
++#define HOSTCAP_HSCB            0x02000000      /* bcmpcie.h */
++#define HOST_SCB_MAX            (4u << 20)
+ #define SH_HOST_CAP             84              /* 0003-bcm4375-host-cap.patch */
+ #define SH_ASSERT               0x10            /* PCIE_SHARED_ASSERT (bcmdhd) */
+ #define SH_TRAP                 0x400           /* PCIE_SHARED_TRAP */
+@@ -1099,6 +1105,12 @@ scratch_init(void)
+ 	tcm_w32(shared_addr + SH_SCRATCH_ADDR, (uint32_t)phys);
+ 	tcm_w32(shared_addr + SH_SCRATCH_ADDR + 4, (uint32_t)(phys >> 32));
+ 	tcm_w32(shared_addr + SH_SCRATCH_LEN, 8);
++	if (shared_version >= 6) {
++		/* 0162: from version 6 on, offsets 64..75 are host_scb_addr and host_scb_size (bcmdhd
++		 * writes no ring update buffer); writing brcmfmac's buffer there gave the firmware a
++		 * bogus host scb address. */
++		return true;
++	}
+ 	if (pool_alloc(1024, &phys) == NULL) {
+ 		return false;
+ 	}
+@@ -2165,8 +2177,23 @@ shared(void)
+ 	rx_dataoffset = tcm_r32(shared_addr + SH_RX_DATAOFFSET);
+ 	h2d_phase = ca7;        /* 0155: the BCM4389 checks the H2D phase bit */
+ 	if (shared_version >= 6) {
++		/* 0162: dhd_alloc_host_scbs(): with PCIE_SHARED2_HSCB the firmware asks for host_scb_size
++		 * bytes of host memory for its station blocks; the host writes their address and HOSTCAP_HSCB */
++		uint32_t flags2 = tcm_r32(shared_addr + SH_FLAGS2);
++		uint32_t scb_size = tcm_r32(shared_addr + SH_HOST_SCB_SIZE);
++		uint32_t hscb = 0;
++		uint64_t scb_phys = 0;
++
++		if ((flags2 & SH2_HSCB) && scb_size != 0 && scb_size <= HOST_SCB_MAX &&
++		    pool_alloc(scb_size, &scb_phys) != NULL) {
++			tcm_w32(shared_addr + SH_HOST_SCB_ADDR, (uint32_t)scb_phys);
++			tcm_w32(shared_addr + SH_HOST_SCB_ADDR + 4, (uint32_t)(scb_phys >> 32));
++			hscb = HOSTCAP_HSCB;
++		}
++		blog("shared area: flags2 %#x, host scb: asked %u bytes, %s", flags2, scb_size,
++		    hscb ? "given" : ((flags2 & SH2_HSCB) ? "NOT given" : "not used"));
+ 		tcm_w32(shared_addr + SH_HOST_CAP, shared_version | 0x400 | 0x1000 | 0x20000 | 0x800000 |
+-		    (h2d_phase ? HOSTCAP_H2D_VALID_PHASE : 0));
++		    (h2d_phase ? HOSTCAP_H2D_VALID_PHASE : 0) | hscb);
+ 	}
+ 	blog("shared area: flags %#x (version %u, %s indices), max rx buffers %u, rx data offset %u, console %#x (%u bytes), host_cap %#x",
+ 	    shared_flags, shared_version, dma_idx_sz ? (dma_idx_sz == 2 ? "2-byte DMA" : "4-byte DMA") : "TCM", max_rxbufpost,

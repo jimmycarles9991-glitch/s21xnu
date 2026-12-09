@@ -1,0 +1,30 @@
+name: kit68-metal-sdr
+on:
+  push:
+    branches: [codex/ci-kit68]
+    paths: [metal/s21metalon.c, metal/s21poster_sdr.h, metal/test_sdr.c, .github/workflows/kit68-shim.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and validate scoped Metal shim
+        run: |
+          set -euo pipefail
+          mkdir -p out/kit68
+          xcrun -sdk macosx clang -std=c11 -Wall -Wextra -Werror metal/test_sdr.c -o /tmp/test_sdr
+          /tmp/test_sdr
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Werror -dynamiclib metal/s21metalon.c -install_name /usr/bin/libs21metalon.dylib -framework CoreFoundation -framework IOKit -lobjc -Wl,-undefined,error -o out/kit68/libs21metalon.dylib
+          codesign -f -s - out/kit68/libs21metalon.dylib
+          codesign --verify --strict out/kit68/libs21metalon.dylib
+          file out/kit68/libs21metalon.dylib
+          otool -L out/kit68/libs21metalon.dylib
+          strings out/kit68/libs21metalon.dylib | grep S21SDR68
+          (cd out/kit68 && shasum -a 256 libs21metalon.dylib > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit68-metal-sdr
+          path: out/kit68/

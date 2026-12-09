@@ -1,0 +1,139 @@
+S21 Ultra (p3s): BO create/map/free lines become counts (boot-arg sweetbolog=1 logs each as before), and the TE gate
+counts how often HW_TE_CNT moves while the trigger is masked. One log line per BO create, map and free filled the
+128 KiB log ring in ~25 s of use: log 27 kept only 140-165 s and the boot, and lost the middle with the TE register
+lines and the first crash of each process (the one with a backtrace). The gpucomp summary (every 300 panel copies)
+now prints "gpucomp bo: N created (MB), mapped, freed (MB); live, MB". For the TE gate of 0184: HW_TE_CNT (DECON
+0x38) is read when the mask is set and just before it is cleared, and each summary prints its value, how much its low
+16 bits moved since the last summary, and in how many masked copies it moved: if it counts TEs, that is the panel's
+TE rate and the refreshes the mask skipped; if it never moves, it is not a counter. No change to what the GPU or the
+panel does.
+
+diff --git a/iokit/Kernel/arm/SweetMali.cpp b/iokit/Kernel/arm/SweetMali.cpp
+index fcd23f2..0555544 100644
+--- a/iokit/Kernel/arm/SweetMali.cpp
++++ b/iokit/Kernel/arm/SweetMali.cpp
+@@ -256,6 +256,14 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+  * longest of each kind is kept for the gpucomp summary.
+  */
+ static uint64_t sm_hold_max_ns, sm_wait_max_ns, sm_long_dropped;
++/*
++ * 0185: one line per BO create, map and free filled the 128 KiB log ring in ~25 s of use (log 27: 140-165 s kept, the
++ * middle of the session lost with the TE and crash lines in it). With boot-arg sweetbolog=0 (default) those lines
++ * are counted instead and the gpucomp summary prints the counts; sweetbolog=1 logs each one as before. Errors are
++ * still logged. Updated with sm_lock held.
++ */
++static int sm_bolog = 0;
++static uint64_t sm_bo_created, sm_bo_created_pages, sm_bo_mapped, sm_bo_freed, sm_bo_freed_pages;
+ static bool
+ sm_long_budget(void)
+ {
+@@ -331,6 +339,15 @@ static int smb_te = -1;
+ static volatile uint32_t *smb_decon;
+ static uint64_t smb_te_n, smb_te_wait_ns, smb_te_wait_max_ns, smb_te_timeouts, smb_te_idle_seen;
+ static bool smb_te_nowait;
++/*
++ * 0185: does a TE that falls inside the masked copy get skipped? HW_TE_CNT (0x38) is read when the mask is set and
++ * again just before it is cleared; the summary prints its value, how much its low 16 bits moved since the last
++ * summary, and in how many masked copies it moved. If it counts TEs, the first is the panel's TE rate and the
++ * second the refreshes the mask cost; if it never moves, it is not a counter and these lines say so.
++ */
++static uint32_t smb_te_cnt_mask, smb_te_cnt_last;
++static uint64_t smb_te_moved, smb_te_moved_by, smb_te_n_last;
++static bool smb_te_cnt_have;
+ #define SMB_DECON_GLOBAL_CON  (0x20 / 4)
+ #define SMB_DECON_TRIG_CON    (0x30 / 4)
+ #define SMB_DECON_HW_TE_CNT   (0x38 / 4)
+@@ -367,6 +384,11 @@ smb_te_mask(void)
+ 		return;
+ 	}
+ 	uint32_t g0 = smb_decon[SMB_DECON_GLOBAL_CON], te0 = smb_decon[SMB_DECON_HW_TE_CNT];
++	smb_te_cnt_mask = te0;
++	if (!smb_te_cnt_have) {
++		smb_te_cnt_have = true;
++		smb_te_cnt_last = te0;
++	}
+ 	smb_decon[SMB_DECON_TRIG_CON] = smb_decon[SMB_DECON_TRIG_CON] | SMB_TRIG_MASK_DECON;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	uint64_t t0 = mach_absolute_time(), now = t0, end = 0, ns = 0;
+@@ -405,6 +427,11 @@ smb_te_unmask(void)
+ 		return;
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
++	uint32_t te1 = smb_decon[SMB_DECON_HW_TE_CNT];
++	if (te1 != smb_te_cnt_mask) {
++		smb_te_moved++;
++		smb_te_moved_by += (uint16_t)(te1 - smb_te_cnt_mask);
++	}
+ 	smb_decon[SMB_DECON_TRIG_CON] = smb_decon[SMB_DECON_TRIG_CON] & ~SMB_TRIG_MASK_DECON;
+ 	smb_decon[SMB_DECON_SHD_UP_REQ] = smb_decon[SMB_DECON_SHD_UP_REQ] | (1U << 31);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -696,6 +723,7 @@ SweetMali::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetflushro", &sm_flush_ro, sizeof(sm_flush_ro));
+ 	PE_parse_boot_argn("sweetfastflush", &sm_fastflush, sizeof(sm_fastflush));
+ 	PE_parse_boot_argn("sweetmalilock", &sm_vm_unlocked, sizeof(sm_vm_unlocked));
++	PE_parse_boot_argn("sweetbolog", &sm_bolog, sizeof(sm_bolog));
+ 	{
+ 		int metal = 0;
+ 		if (PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal)) && metal != 0) {
+@@ -770,8 +798,12 @@ SweetMaliUserClient::freeBo(uint32_t i)
+ 	if (b->md == NULL) {
+ 		return;
+ 	}
+-	sm_log("bo free h=%llu va=%llx pages=%llu ctx=%llu", (uint64_t)i + 1,
+-	    b->va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
++	sm_bo_freed++;
++	sm_bo_freed_pages += b->pages;
++	if (sm_bolog) {
++		sm_log("bo free h=%llu va=%llx pages=%llu ctx=%llu", (uint64_t)i + 1,
++		    b->va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
++	}
+ 	if (b->mapped) {
+ 		for (uint32_t k = 0; k < b->pages; k++) {
+ 			sweet_mali_ctx_unmap(fCtx, b->va + ((uint64_t)k << 12));
+@@ -1050,8 +1082,12 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		args->scalarOutput[0] = slot + 1;
+ 		args->scalarOutput[1] = pa;
+ 		args->scalarOutputCount = 2;
+-		sm_log("bo create h=%llu size=%llx pages=%llu pa=%llx",
+-		    (uint64_t)slot + 1, size, (uint64_t)fBo[slot].pages, pa);
++		sm_bo_created++;
++		sm_bo_created_pages += fBo[slot].pages;
++		if (sm_bolog) {
++			sm_log("bo create h=%llu size=%llx pages=%llu pa=%llx",
++			    (uint64_t)slot + 1, size, (uint64_t)fBo[slot].pages, pa);
++		}
+ 		ret = kIOReturnSuccess;
+ 		break;
+ 	}
+@@ -1095,8 +1131,11 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		if (ret == kIOReturnSuccess) {
+ 			b->va = va;
+ 			b->mapped = true;
+-			sm_log("bo map h=%llu va=%llx pages=%llu ctx=%llu",
+-			    h, va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
++			sm_bo_mapped++;
++			if (sm_bolog) {
++				sm_log("bo map h=%llu va=%llx pages=%llu ctx=%llu",
++				    h, va, (uint64_t)b->pages, (uint64_t)(int64_t)fCtx);
++			}
+ 			/* the bzero at create went through the kernel's cached mapping: write it back once, so a client that maps
+ 			 * the BO write-combined (and so never flushes it) cannot have zero lines evicted over GPU data later */
+ 			sm_flush_md(b->md, b->pages);
+@@ -1813,7 +1852,17 @@ sweet_mali_blit(IOMemoryDescriptor *srcmd, uint64_t srcoff, uint32_t srcbpr, uin
+ 				sm_log("gpucomp te: %llu masked, idle %llu, timeouts %llu, wait avg %llu us max %llu us", smb_te_n,
+ 				    smb_te_idle_seen, smb_te_timeouts, smb_te_wait_ns / 1000 / (smb_te_n ? smb_te_n : 1),
+ 				    smb_te_wait_max_ns / 1000);
++				uint32_t tc = smb_decon[SMB_DECON_HW_TE_CNT];
++				sm_log("gpucomp te: HW_TE_CNT %x (%x at the last summary, +%u in 16 bits over %llu copies); it moved during "
++				    "%llu masked copies (+%llu in all); GLOBAL_CON %x TRIG_CON %x", tc, smb_te_cnt_last,
++				    (uint32_t)(uint16_t)(tc - smb_te_cnt_last), smb_te_n - smb_te_n_last, smb_te_moved, smb_te_moved_by,
++				    smb_decon[SMB_DECON_GLOBAL_CON], smb_decon[SMB_DECON_TRIG_CON]);
++				smb_te_cnt_last = tc;
++				smb_te_n_last = smb_te_n;
+ 			}
++			sm_log("gpucomp bo: %llu created (%llu MB), %llu mapped, %llu freed (%llu MB); %llu live, %llu MB",
++			    sm_bo_created, sm_bo_created_pages >> 8, sm_bo_mapped, sm_bo_freed, sm_bo_freed_pages >> 8,
++			    sm_bo_created - sm_bo_freed, (sm_bo_created_pages - sm_bo_freed_pages) >> 8);
+ 			sm_log("gpucomp: sm_lock longest hold %llu ms, longest wait %llu ms, long lines dropped %llu",
+ 			    sm_hold_max_ns / 1000000ULL, sm_wait_max_ns / 1000000ULL, sm_long_dropped);
+ 		}

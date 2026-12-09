@@ -1,0 +1,100 @@
+diff --git a/bsd/dev/redwood_bcm4375.c b/bsd/dev/redwood_bcm4375.c
+index 99e70a7..b8d3778 100644
+--- a/bsd/dev/redwood_bcm4375.c
++++ b/bsd/dev/redwood_bcm4375.c
+@@ -137,7 +137,8 @@ void redwood_bcm4375_run(const struct redwood_bcm_bus *bus);
+ #define HOSTCAP_HSCB            0x02000000      /* bcmpcie.h */
+ #define HOST_SCB_MAX            (4u << 20)
+ #define SH_HOST_CAP             84              /* 0003-bcm4375-host-cap.patch */
+-#define SH_ASSERT               0x10            /* PCIE_SHARED_ASSERT (bcmdhd) */
++#define SH_ASSERT               0x200           /* 0164: PCIE_SHARED_ASSERT is 0x200 in bcmpcie.h (0x10 was wrong) */
++#define SH_TRAP_ADDR            4               /* 0164: pciedev_shared_t.trap_addr, the firmware's trap_t */
+ #define SH_TRAP                 0x400           /* PCIE_SHARED_TRAP */
+ #define CFG_SBMBX               0x98            /* BRCMF_PCIE_REG_SBMBX */
+ #define D2H_DEV_DS_ENTER_REQ    0x2
+@@ -1684,6 +1685,52 @@ bcm_poll(void)
+ 	return done + n;
+ }
+ 
++static bool fw_trapped;          /* 0164: after a trap the firmware answers nothing: no more 2 s waits */
++
++/*
++ * 0164: the firmware's trap_t (hnd_trap.h: type, epc, cpsr, spsr, r0..r15) and, for each register or
++ * stack word pointing into its RAM at printable text, that text: the names a trap leaves around.
++ */
++static void
++trap_decode(void)
++{
++	uint32_t at = tcm_r32(shared_addr + SH_TRAP_ADDR), w[20], sp;
++	char line[200];
++	size_t n = 0;
++
++	if (!in_ram(at, sizeof(w))) {
++		blog("trap: trap_t at %#x, not in RAM", at);
++		return;
++	}
++	for (unsigned i = 0; i < 20; i++) {
++		w[i] = tcm_r32(at + 4 * i);
++		n += (size_t)snprintf(line + n, sizeof(line) - n, "%x ", w[i]);
++	}
++	blog("trap: trap_t at %#x: type %u epc %#x | %s", at, w[0], w[1], line);
++	sp = w[4 + 13];
++	for (unsigned i = 0; i < 16 + 48; i++) {
++		uint32_t v = i < 16 ? w[4 + i] : (in_ram(sp + 4 * (i - 16), 4) ? tcm_r32(sp + 4 * (i - 16)) : 0);
++		char text[49];
++		unsigned k = 0;
++
++		if (v == 0 || !in_ram(v, 48)) {
++			continue;
++		}
++		while (k < 48) {
++			uint8_t c = tcm_r8(v + k);
++
++			if (c < 0x20 || c > 0x7e) {
++				break;
++			}
++			text[k++] = (char)c;
++		}
++		text[k] = '\0';
++		if (k >= 4) {
++			blog("trap: %s%u %#x -> \"%s\"", i < 16 ? "r" : "sp+", i < 16 ? i : 4 * (i - 16), v, text);
++		}
++	}
++}
++
+ /* brcmf_msgbuf_tx_ioctl() [msgbuf]431 and the wait for its completion: 0, or the firmware's error (negative) */
+ static int
+ ioctl(uint32_t cmd, void *buf, uint32_t len, uint32_t in_len)
+@@ -1693,6 +1740,9 @@ ioctl(uint32_t cmd, void *buf, uint32_t len, uint32_t in_len)
+ 	uint64_t deadline;
+ 	int status;
+ 
++	if (fw_trapped) {
++		return -1003;
++	}
+ 	lck_mtx_lock(&ioctl_lock);
+ 	ioctl_owner = current_thread();
+ 	lck_mtx_lock(&ring_lock);
+@@ -1732,6 +1782,10 @@ ioctl(uint32_t cmd, void *buf, uint32_t len, uint32_t in_len)
+ 		    (flags & SH_ASSERT) ? " ASSERT" : "", (flags & SH_TRAP) ? " TRAP" : "", rings[RING_CTRL_SUBMIT].w_ptr,
+ 		    rings[RING_CTRL_SUBMIT].r_ptr, idx_read(rings[RING_CTRL_SUBMIT].r_idx_addr));
+ 		console_dump("(an ioctl timed out)");
++		if ((flags & SH_TRAP) && !fw_trapped) {
++			fw_trapped = true;
++			trap_decode();
++		}
+ 		ioctl_owner = THREAD_NULL;
+ 		lck_mtx_unlock(&ioctl_lock);
+ 		return -1001;
+@@ -3228,7 +3282,10 @@ tx_raw(const uint8_t *frame, size_t length, unsigned *slot_out)
+ 	tx_busy |= 1ULL << slot;
+ 	put_hdr(item, MSG_TX_POST, PKTID_TX(slot));
+ 	memcpy(item + 8, tx_buf[slot], 14);
+-	item[22] = 0x01 | (7 << 5);             /* 802.3, priority 7 (brcmf sends EAPOL at the highest) */
++	/* 0164: priority 0, as the flow ring's: it was made with tid 0 (bcmdhd's AC map: best effort), and
++	 * bcmdhd puts a packet only on the flow ring of its own priority; priority 7 on a tid 0 ring was
++	 * followed by the firmware's trap (a write to address 0) right after the handshake's message 2 */
++	item[22] = 0x01;                        /* 802.3, priority 0 */
+ 	item[23] = 1;
+ 	put_addr(item + 32, tx_phys[slot] + 14);
+ 	data_len = (uint16_t)(length - 14);

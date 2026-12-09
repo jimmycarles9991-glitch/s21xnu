@@ -1,0 +1,75 @@
+S21 Ultra (p3s): implement AppleKeyStore kAKSWrapKey (10) and kAKSUnwrapKey (11)
+with keyclass return (following pixel3-ios 0111 + 0181, MIT/APSL).
+Without wrap/unwrap, securityd cannot persist Keychain items (such as multiple
+saved Wi-Fi network passwords, Safari logins, or app tokens across reboots).
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -161,6 +161,55 @@ sweet_aks_device_state(IOExternalMethodArguments *args)
+ 	return sweet_aks_struct_out(args, buf, n);
+ }
+ 
++/*
++ * 0222: Key wrapping (selectors 10/11, aks_wrap_key / aks_unwrap_key) so
++ * securityd can persist Keychain items (saved Wi-Fi networks/passwords, etc.).
++ * Without a SEP, wrapping prepends an 8-byte magic tag and returns the
++ * requested protection class in scalarOutput[0] so securityd matches the
++ * metadata key on subsequent boots.
++ */
++static const uint8_t sweet_aks_wrap_magic[8] = { 'S', '2', '1', 'W', 'R', 'A', 'P', '1' };
++
++static uint32_t
++sweet_aks_struct_in(IOExternalMethodArguments *args, uint8_t *buf, uint32_t max)
++{
++	if (args->structureInputDescriptor != NULL) {
++		uint32_t n = (uint32_t)MIN((uint64_t)max, args->structureInputDescriptor->getLength());
++		return (uint32_t)args->structureInputDescriptor->readBytes(0, buf, n);
++	}
++	uint32_t n = MIN(max, args->structureInputSize);
++	if (args->structureInput != NULL) {
++		memcpy(buf, args->structureInput, n);
++	}
++	return n;
++}
++
++static IOReturn
++sweet_aks_wrap(IOExternalMethodArguments *args, bool wrap)
++{
++	uint8_t in[256], out[264];
++	uint32_t n = sweet_aks_struct_in(args, in, sizeof(in));
++	uint32_t m;
++	if (wrap) {
++		memcpy(out, sweet_aks_wrap_magic, 8);
++		memcpy(out + 8, in, n);
++		m = n + 8;
++	} else {
++		if (n < 8 || memcmp(in, sweet_aks_wrap_magic, 8) != 0) {
++			return kIOReturnError;
++		}
++		memcpy(out, in + 8, n - 8);
++		m = n - 8;
++	}
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (wrap && args->scalarOutputCount >= 1 && args->scalarInputCount >= 2) {
++		args->scalarOutput[0] = args->scalarInput[1];
++	}
++	return sweet_aks_struct_out(args, out, m);
++}
++
+ static uint32_t
+ sweet_aks_struct_out_size(IOExternalMethodArguments *args)
+ {
+@@ -225,6 +274,10 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutput[0] = 0;
+ 		args->scalarOutputCount = 1;
+ 		break;
++	case kAKSWrapKey:
++	case kAKSUnwrapKey:
++		ret = sweet_aks_wrap(args, selector == kAKSWrapKey);
++		break;
+ 	case kAKSGetDeviceState:
+ 	case kAKSGetExtDeviceState:
+ 		args->scalarOutputCount = 0;
