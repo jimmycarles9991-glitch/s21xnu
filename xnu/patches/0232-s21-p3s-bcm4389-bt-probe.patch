@@ -1,0 +1,258 @@
+S21 Ultra (p3s): Exynos 2100 BCM4389 Bluetooth UART1 (0x10840000) bring-up probe
+(boot-arg sweetbt=1). Configures CMU_PERIC1 UART_BT (OSCCLK 26 MHz), SYSREG_PERIC1
+USI UART mode, gpq0/gpp14-0/gpm8-0 pins, cycles BT_EN, and runs HCI_Reset +
+Read_Local_Version + Read_BD_ADDR.
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 20beb47..486c5cc 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -532,6 +532,234 @@ s21_haptic_probe_run(thread_call_param_t, thread_call_param_t)
+ 	*gpp0_con = saved_con;
+ }
+ 
++
++/*
++ * 0232: Galaxy S21 Ultra (p3s, Exynos 2100) BCM4389 Bluetooth UART1 bring-up probe
++ * (boot-arg sweetbt=1). Verified Exynos 2100 hardware map (exynos2100.dts, p3s_r22.dts,
++ * pinctrl-exynos-arm64.c, cal-if/exynos2100/cmucal-sfr.c):
++ *   CMU_PERIC1    0x10700000: MUX_UART_BT +0x1000 (sel 0 = OSCCLK 26 MHz),
++ *                             DIV_UART_BT +0x1800 (div 0 -> /1 = 26 MHz),
++ *                             gates +0x2008 / +0x203c / +0x2058 (bit 21 CG_VAL | bit 20 MANUAL),
++ *                             QCH +0x302c
++ *   SYSREG_PERIC1 0x10721000: +0x00 = 1 (USI UART mode)
++ *   UART1 (USI2)  0x10840000: 256-byte FIFOs, SPI 533 (intid 565)
++ *   UART1 pins    ALIVE 0x15850000 + 0x000 (gpq0-0 RXD, -1 TXD, -2 RTS low, -3 CTS)
++ *   BT_EN         CMGP  0x14E30000 + 0x100 (gpm8-0, active high)
++ *   BT_WAKE       PERIC0 0x10430000 + 0x0e0 (gpp14-0, active high)
++ */
++static int s21_bt_mode;
++static thread_call_t s21_bt_tc;
++
++static inline uint32_t
++s21_bt_rd(volatile uint8_t *base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++s21_bt_wr(volatile uint8_t *base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++static void
++s21_gpio_cfg(volatile uint8_t *bank, uint32_t pin, uint32_t func, uint32_t pud)
++{
++	volatile uint32_t *con = (volatile uint32_t *)(bank + 0x00);
++	volatile uint32_t *p = (volatile uint32_t *)(bank + 0x08);
++	*con = (*con & ~(0xfu << (pin * 4))) | ((func & 0xfu) << (pin * 4));
++	*p = (*p & ~(0x3u << (pin * 2))) | ((pud & 0x3u) << (pin * 2));
++}
++
++static void
++s21_gpio_out(volatile uint8_t *bank, uint32_t pin, uint32_t val)
++{
++	volatile uint32_t *con = (volatile uint32_t *)(bank + 0x00);
++	volatile uint32_t *dat = (volatile uint32_t *)(bank + 0x04);
++	*dat = (*dat & ~(1u << pin)) | ((val & 1u) << pin);
++	*con = (*con & ~(0xfu << (pin * 4))) | (1u << (pin * 4));
++}
++
++static uint32_t
++s21_bt_uart_drain(volatile uint8_t *uart, uint8_t *buf, uint32_t cap)
++{
++	uint32_t got = 0;
++	for (int iter = 0; iter < 512; iter++) {
++		uint32_t st = s21_bt_rd(uart, 0x18); /* UFSTAT */
++		uint32_t cnt = (st & 0xffu) + ((st & (1u << 8)) ? 256u : 0u);
++		if (cnt == 0) {
++			break;
++		}
++		uint8_t b = (uint8_t)s21_bt_rd(uart, 0x24); /* URXH */
++		if (buf != NULL && got < cap) {
++			buf[got++] = b;
++		}
++	}
++	return got;
++}
++
++static bool
++s21_bt_uart_tx(volatile uint8_t *uart, const uint8_t *data, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i++) {
++		int wait = 0;
++		while ((s21_bt_rd(uart, 0x18) & (1u << 24)) && wait < 50000) {
++			IODelay(10);
++			wait++;
++		}
++		if (wait >= 50000) {
++			return false;
++		}
++		s21_bt_wr(uart, 0x20, data[i]); /* UTXH */
++	}
++	for (int wait = 0; wait < 20000 && !(s21_bt_rd(uart, 0x10) & (1u << 2)); wait++) {
++		IODelay(10);
++	}
++	return true;
++}
++
++static uint32_t
++s21_bt_hci_cmd(volatile uint8_t *uart, const uint8_t *cmd, uint32_t cmd_len,
++    uint8_t *rx, uint32_t rx_cap, uint32_t timeout_ms)
++{
++	(void)s21_bt_uart_drain(uart, NULL, 0);
++	if (!s21_bt_uart_tx(uart, cmd, cmd_len)) {
++		return 0;
++	}
++	uint32_t got = 0;
++	uint32_t expected = 0;
++	for (uint32_t ms = 0; ms < timeout_ms; ms += 5) {
++		IOSleep(5);
++		uint32_t n = s21_bt_uart_drain(uart, rx + got, rx_cap - got);
++		got += n;
++		if (got >= 3 && rx[0] == 0x04 && expected == 0) {
++			expected = 3u + rx[2];
++		}
++		if (expected > 0 && got >= expected) {
++			break;
++		}
++	}
++	return got;
++}
++
++static void
++s21_bt_probe_run(thread_call_param_t, thread_call_param_t)
++{
++	char line[192];
++	IOSleep(2500);
++	volatile uint8_t *cmu = (volatile uint8_t *)ml_io_map(0x10700000U, 0x4000);
++	volatile uint8_t *sw  = (volatile uint8_t *)ml_io_map(0x10721000U, 0x1000);
++	volatile uint8_t *uart = (volatile uint8_t *)ml_io_map(0x10840000U, 0x1000);
++	volatile uint8_t *alive = (volatile uint8_t *)ml_io_map(0x15850000U, 0x1000);
++	volatile uint8_t *cmgp  = (volatile uint8_t *)ml_io_map(0x14E30000U, 0x1000);
++	volatile uint8_t *peric0 = (volatile uint8_t *)ml_io_map(0x10430000U, 0x1000);
++	if (!cmu || !sw || !uart || !alive || !cmgp || !peric0) {
++		sweet_mali_log_str("bt: S21BT107 ml_io_map failed");
++		return;
++	}
++
++	/* 1) Enable CMU_PERIC1 UART_BT gates & select OSCCLK 26 MHz / 1 */
++	static const uint32_t gates[] = { 0x2008U, 0x203cU, 0x2058U };
++	for (unsigned i = 0; i < 3; i++) {
++		s21_bt_wr(cmu, gates[i], s21_bt_rd(cmu, gates[i]) | (1u << 21) | (1u << 20));
++	}
++	s21_bt_wr(cmu, 0x1000U, s21_bt_rd(cmu, 0x1000U) & ~0x3u);
++	for (int i = 0; i < 1000 && (s21_bt_rd(cmu, 0x1000U) & (1u << 16)); i++) {
++		IODelay(1);
++	}
++	s21_bt_wr(cmu, 0x1800U, s21_bt_rd(cmu, 0x1800U) & ~0xfu);
++	for (int i = 0; i < 1000 && (s21_bt_rd(cmu, 0x1800U) & (1u << 16)); i++) {
++		IODelay(1);
++	}
++	snprintf(line, sizeof(line), "bt: S21BT107 CMU mux=%08x div=%08x g=%08x/%08x/%08x qch=%08x",
++	    s21_bt_rd(cmu, 0x1000U), s21_bt_rd(cmu, 0x1800U),
++	    s21_bt_rd(cmu, 0x2008U), s21_bt_rd(cmu, 0x203cU), s21_bt_rd(cmu, 0x2058U),
++	    s21_bt_rd(cmu, 0x302cU));
++	sweet_mali_log_str(line);
++
++	/* 2) Configure USI v2 in UART mode with continuous clock request */
++	s21_bt_wr(sw, 0x00U, 1u);
++	s21_bt_wr(uart, 0xc4U, 1u); /* USI_CON reset */
++	IODelay(10);
++	s21_bt_wr(uart, 0xc4U, 0u);
++	IODelay(10);
++	s21_bt_wr(uart, 0xc8U, 1u << 1); /* USI_OPTION clkreq-on */
++
++	/* 3) Configure pins: gpq0 (ALIVE+0x000), gpp14-0 BT_WAKE (PERIC0+0x0e0), gpm8-0 BT_EN (CMGP+0x100) */
++	volatile uint8_t *gpq0 = alive + 0x000;
++	volatile uint8_t *gpp14 = peric0 + 0x0e0;
++	volatile uint8_t *gpm8 = cmgp + 0x100;
++	s21_gpio_cfg(gpq0, 0, 2, 3); /* RXD func 2 + pull-up */
++	s21_gpio_cfg(gpq0, 1, 2, 0); /* TXD func 2 */
++	s21_gpio_out(gpq0, 2, 0);    /* RTS held low (always ready) */
++	s21_gpio_cfg(gpq0, 3, 2, 3); /* CTS func 2 + pull-up */
++	s21_gpio_out(gpp14, 0, 1);   /* BT_WAKE high */
++
++	/* 4) Configure UART1 115200 8N1 at 26 MHz (div=226 -> UBRDIV=13, UFRACVAL=2) */
++	s21_bt_wr(uart, 0x38U, 0xfu); /* UINTM mask all */
++	s21_bt_wr(uart, 0x30U, 0xfu); /* UINTP clear */
++	s21_bt_wr(uart, 0x00U, 3u);   /* ULCON 8N1 */
++	s21_bt_wr(uart, 0x04U, (1u << 0) | (1u << 2) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (3u << 12));
++	s21_bt_wr(uart, 0x08U, (1u << 0) | (4u << 4) | (1u << 8)); /* UFCON */
++	s21_bt_wr(uart, 0x08U, s21_bt_rd(uart, 0x08U) | (3u << 1)); /* reset FIFOs */
++	for (int i = 0; i < 1000 && (s21_bt_rd(uart, 0x08U) & (3u << 1)); i++) {
++		IODelay(1);
++	}
++	s21_bt_wr(uart, 0x0cU, 1u << 4); /* UMCON CTS AFC */
++	s21_bt_wr(uart, 0x28U, 13u);     /* UBRDIV */
++	s21_bt_wr(uart, 0x2cU, 2u);      /* UFRACVAL */
++
++	/* 5) Power-cycle BT_EN (gpm8-0): low 50 ms -> high 200 ms */
++	s21_gpio_out(gpm8, 0, 0);
++	IOSleep(50);
++	s21_gpio_out(gpm8, 0, 1);
++	IOSleep(200);
++
++	uint32_t umstat = s21_bt_rd(uart, 0x1cU);
++	uint32_t ufstat = s21_bt_rd(uart, 0x18U);
++	uint32_t gpq0_dat = *(volatile uint32_t *)(gpq0 + 0x04);
++	snprintf(line, sizeof(line), "bt: S21BT107 post-reset umstat=%02x ufstat=%08x gpq0_dat=%02x",
++	    umstat & 0xff, ufstat, gpq0_dat & 0xff);
++	sweet_mali_log_str(line);
++
++	/* 6) Send HCI_Reset (01 03 0c 00) */
++	static const uint8_t hci_reset[4] = { 0x01, 0x03, 0x0c, 0x00 };
++	uint8_t rx[32];
++	bzero(rx, sizeof(rx));
++	uint32_t got = s21_bt_hci_cmd(uart, hci_reset, sizeof(hci_reset), rx, sizeof(rx), 500);
++	if (got == 0) {
++		s21_bt_wr(uart, 0x0cU, 0u);
++		got = s21_bt_hci_cmd(uart, hci_reset, sizeof(hci_reset), rx, sizeof(rx), 500);
++	}
++	snprintf(line, sizeof(line), "bt: S21BT107 HCI_Reset rx=%u [%02x %02x %02x %02x %02x %02x %02x] umstat=%02x err=%02x",
++	    got, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6],
++	    s21_bt_rd(uart, 0x1cU) & 0xff, s21_bt_rd(uart, 0x14U) & 0xff);
++	sweet_mali_log_str(line);
++
++	if (got >= 7 && rx[0] == 0x04 && rx[1] == 0x0e && rx[4] == 0x03 && rx[5] == 0x0c && rx[6] == 0x00) {
++		sweet_mali_log_str("bt: S21BT107 BCM4389 HCI_Reset OK!");
++		static const uint8_t rd_ver[4] = { 0x01, 0x01, 0x10, 0x00 };
++		bzero(rx, sizeof(rx));
++		uint32_t vn = s21_bt_hci_cmd(uart, rd_ver, sizeof(rd_ver), rx, sizeof(rx), 500);
++		if (vn >= 15 && rx[6] == 0x00) {
++			uint16_t hci_sub = (uint16_t)rx[8] | ((uint16_t)rx[9] << 8);
++			uint16_t mfr = (uint16_t)rx[11] | ((uint16_t)rx[12] << 8);
++			uint16_t lmp_sub = (uint16_t)rx[13] | ((uint16_t)rx[14] << 8);
++			snprintf(line, sizeof(line), "bt: S21BT107 version hci=%u.%04x lmp=%u.%04x mfr=0x%04x",
++			    rx[7], hci_sub, rx[10], lmp_sub, mfr);
++			sweet_mali_log_str(line);
++		}
++		static const uint8_t rd_bd[4] = { 0x01, 0x09, 0x10, 0x00 };
++		bzero(rx, sizeof(rx));
++		uint32_t bn = s21_bt_hci_cmd(uart, rd_bd, sizeof(rd_bd), rx, sizeof(rx), 500);
++		if (bn >= 13 && rx[6] == 0x00) {
++			snprintf(line, sizeof(line), "bt: S21BT107 BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x",
++			    rx[12], rx[11], rx[10], rx[9], rx[8], rx[7]);
++			sweet_mali_log_str(line);
++		}
++	}
++}
++
+ class AppleKeyStore : public IOService {
+ 	OSDeclareDefaultStructors(AppleKeyStore);
+ 
+@@ -568,6 +796,13 @@ AppleKeyStore::start(IOService *provider)
+ 			thread_call_enter(s21_haptic_tc);
+ 		}
+ 	}
++	(void)PE_parse_boot_argn("sweetbt", &s21_bt_mode, sizeof(s21_bt_mode));
++	if (s21_bt_mode > 0) {
++		s21_bt_tc = thread_call_allocate(s21_bt_probe_run, NULL);
++		if (s21_bt_tc != NULL) {
++			thread_call_enter(s21_bt_tc);
++		}
++	}
+ 	return true;
+ }
+ 

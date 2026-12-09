@@ -115,7 +115,7 @@ same_ptr(const struct air_ptr *a, const struct air_ptr *b)
           nir_src_as_uint(nir_src_for_ssa(b->offset));
 }
 
-static struct air_val *
+struct air_val *
 air_val_agg(struct air_ctx *c, unsigned n)
 {
    struct air_val *v = rzalloc(c->mem_ctx, struct air_val);
@@ -336,7 +336,18 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
          unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
          struct air_val *v = air_val_agg(c, n);
-         /* fields stay NONE until insertvalue puts something there */
+         /* S21AIR107: recursively build nested aggregate shells so multi-index
+          * insertvalue/extractvalue into undef nested structs/arrays works,
+          * while leaf scalar/vector slots stay NULL until written. */
+         for (unsigned i = 0; i < n; i++) {
+            const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+            if (et && (et->kind == AIR_TYPE_STRUCT || et->kind == AIR_TYPE_ARRAY)) {
+               struct air_constant u = { .base = { .kind = AIR_VALUE_CONSTANT, .type = et },
+                                         .ckind = k->ckind };
+               if (!(v->elems[i] = air_constant_val(c, &u)))
+                  return NULL;
+            }
+         }
          return v;
       }
       if (t->kind == AIR_TYPE_POINTER) {
@@ -2396,6 +2407,38 @@ agg_slot(struct air_ctx *c, struct air_val *agg, const uint32_t *idx, unsigned n
    return slot;
 }
 
+static struct air_val **
+agg_slot_insert(struct air_ctx *c, struct air_val *agg, const struct air_type *t,
+                const uint32_t *idx, unsigned n)
+{
+   if (!n) {
+      air_error(c, "instruction: an aggregate access with no index");
+      return NULL;
+   }
+   struct air_val **slot = &agg;
+   const struct air_type *cur = t;
+   for (unsigned i = 0; i < n; i++) {
+      if (!*slot && cur && (cur->kind == AIR_TYPE_STRUCT || cur->kind == AIR_TYPE_ARRAY)) {
+         unsigned cn = cur->kind == AIR_TYPE_STRUCT ? cur->num_members : cur->count;
+         *slot = air_val_agg(c, cn);
+      }
+      if (!*slot || (*slot)->kind != AIR_VAL_AGG || idx[i] >= (*slot)->num_elems) {
+         air_error(c, "S21AIR107 instruction: an aggregate index out of its value (depth %u/%u idx %u kind %d elems %u)",
+                   i, n, idx[i], *slot ? (int)(*slot)->kind : -1,
+                   (*slot && (*slot)->kind == AIR_VAL_AGG) ? (*slot)->num_elems : 0);
+         return NULL;
+      }
+      slot = &(*slot)->elems[idx[i]];
+      if (cur && cur->kind == AIR_TYPE_STRUCT && idx[i] < cur->num_members)
+         cur = cur->members[idx[i]];
+      else if (cur && cur->kind == AIR_TYPE_ARRAY)
+         cur = cur->elem;
+      else
+         cur = NULL;
+   }
+   return slot;
+}
+
 static struct air_val *
 clone_val(struct air_ctx *c, const struct air_val *v)
 {
@@ -2620,7 +2663,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (!agg || !val)
          return false;
       struct air_val *copy = clone_val(c, agg);
-      struct air_val **slot = agg_slot(c, copy, in->indices, in->num_indices);
+      struct air_val **slot = agg_slot_insert(c, copy, in->operands[0]->type,
+                                              in->indices, in->num_indices);
       if (!slot)
          return false;
       *slot = val;

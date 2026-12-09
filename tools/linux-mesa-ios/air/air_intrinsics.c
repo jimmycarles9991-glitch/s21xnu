@@ -179,6 +179,72 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
 
 /* -- the families ------------------------------------------------------- */
 
+/* S21AIR107: math intrinsics that take an out-pointer (or return a 2-field struct):
+ * sincos, sincospi, modf, frexp (and fast_* variants). Handled before math_op so
+ * their pointer argument is never passed to air_get_ssa(). */
+static bool
+ptr_math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
+{
+   const char *op = n->part[0];
+   unsigned argc = in->num_operands - 1;
+   bool is_sincos = !strcmp(op, "sincos") || !strcmp(op, "fast_sincos");
+   bool is_sincospi = !strcmp(op, "sincospi") || !strcmp(op, "fast_sincospi");
+   bool is_modf = !strcmp(op, "modf") || !strcmp(op, "fast_modf");
+   bool is_frexp = !strcmp(op, "frexp") || !strcmp(op, "fast_frexp");
+
+   if (!is_sincos && !is_sincospi && !is_modf && !is_frexp) {
+      *handled = false;
+      return true;
+   }
+   *handled = true;
+   if (argc < 1)
+      return air_error(c, "intrinsic: air.%s with no arguments", op);
+
+   nir_def *x = air_get_ssa(c, in->operands[1]);
+   if (!x)
+      return false;
+
+   bool was_exact = AIR_EXACT_GET(&c->b);
+   AIR_EXACT_SET(&c->b, false);
+   nir_def *primary = NULL, *secondary = NULL;
+
+   if (is_sincos || is_sincospi) {
+      nir_def *ang = x;
+      if (is_sincospi)
+         ang = nir_fmul_imm(&c->b, x, 3.14159265358979323846);
+      primary = nir_fsin(&c->b, ang);
+      secondary = nir_fcos(&c->b, ang);
+   } else if (is_modf) {
+      secondary = nir_ftrunc(&c->b, x);
+      primary = nir_fsub(&c->b, x, secondary);
+   } else { /* frexp */
+      primary = nir_frexp_sig(&c->b, x);
+      secondary = nir_frexp_exp(&c->b, x);
+   }
+   AIR_EXACT_SET(&c->b, was_exact);
+
+   if (argc >= 2) {
+      struct air_val *dst = air_get(c, in->operands[2]);
+      if (!dst)
+         return false;
+      if (dst->kind != AIR_VAL_PTR)
+         return air_error(c, "intrinsic: air.%s second argument is not a pointer", op);
+      if (!air_store_ptr(c, dst->ptr, secondary, 0))
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, primary));
+      return true;
+   }
+   if (in->base.type && in->base.type->kind == AIR_TYPE_STRUCT &&
+       in->base.type->num_members == 2) {
+      struct air_val *agg = air_val_agg(c, 2);
+      agg->elems[0] = air_val_ssa(c, primary);
+      agg->elems[1] = air_val_ssa(c, secondary);
+      air_set(c, &in->base, agg);
+      return true;
+   }
+   return air_error(c, "intrinsic: air.%s unexpected signature (%u args)", op, argc);
+}
+
 static bool
 math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
 {
@@ -197,9 +263,17 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    }
 
    nir_def *a[4] = { 0 };
-   for (unsigned i = 0; i < argc && i < 4; i++)
-      if (!(a[i] = air_get_ssa(c, in->operands[1 + i])))
+   for (unsigned i = 0; i < argc && i < 4; i++) {
+      struct air_val *av = air_get(c, in->operands[1 + i]);
+      if (!av)
          return false;
+      if (av->kind != AIR_VAL_SSA)
+         return air_error(c, "S21AIR107 intrinsic air.%s arg %u: %s where a number belongs",
+                          op, i,
+                          av->kind == AIR_VAL_PTR ? "a pointer" :
+                          av->kind == AIR_VAL_PTR_SELECT ? "a chosen pointer" : "an aggregate");
+      a[i] = av->def;
+   }
 
    bool is_float = air_type_is_float(air_type_scalar(in->base.type));
    /* the sign of an integer operation is the last-but-one part: air.min.s.i32 */
@@ -2017,6 +2091,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
     * lane number or nothing at all, and air.simd_sum falls through to it
     */
    if (!simd_op(c, in, &n, &handled))
+      return false;
+   if (handled)
+      return true;
+
+   if (!ptr_math_op(c, in, &n, &handled))
       return false;
    if (handled)
       return true;
